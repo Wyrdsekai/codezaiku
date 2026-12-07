@@ -1,5 +1,6 @@
 package org.codezaiku;
 
+import org.codezaiku.exec.Programs;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
@@ -43,13 +44,11 @@ public final class ResearchZoshoInstall {
 
     /** The installed command, or null when none is on the path. */
     public static Path installed() {
-        String path = System.getenv("PATH");
-        if (path == null) return null;
-        for (String dir : path.split(File.pathSeparator)) {
-            for (String name : windows() ? new String[]{"researchzosho.bat", "researchzosho.cmd"} : new String[]{"researchzosho"}) {
-                Path p = Path.of(dir, name);
-                if (Files.isRegularFile(p)) return p;
-            }
+        // on the PATH where no job writes (Programs): a researchzosho a job put in a folder of the PATH (a project's .venv/bin, a "."
+        // entry) is not the installed one, and is never run outside the sandbox
+        for (String name : windows() ? new String[]{"researchzosho.bat", "researchzosho.cmd"} : new String[]{"researchzosho"}) {
+            Programs.Found f = Programs.find(null, name);
+            if (f.found()) return f.path();
         }
         Path home = defaultLauncher();
         return Files.isRegularFile(home) ? home : null;
@@ -85,7 +84,7 @@ public final class ResearchZoshoInstall {
     /** The version {@code launcher --version} names, or null when it does not say. */
     static String installedVersion(Path launcher) {
         try {
-            Process p = new ProcessBuilder(launcher.toString(), "--version").redirectErrorStream(true).start();
+            Process p = Programs.builder(null, launcher.toString(), "--version").redirectErrorStream(true).start();
             String o = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             p.waitFor();
             var m = Pattern.compile("researchzosho\\s+(\\d+\\.\\d+\\.\\d+)").matcher(o);
@@ -198,7 +197,7 @@ public final class ResearchZoshoInstall {
 
             Path unpack = tmp.resolve("x");
             Files.createDirectories(unpack);
-            Process p = new ProcessBuilder("tar", "xzf", tarPath.toString(), "-C", unpack.toString()).redirectErrorStream(true).start();
+            Process p = Programs.builder(null, "tar", "xzf", tarPath.toString(), "-C", unpack.toString()).redirectErrorStream(true).start();
             String o = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             if (p.waitFor() != 0) throw new IOException("could not unpack " + tar + ": " + o.strip());
             Path unpacked = unpack.resolve("researchzosho");
@@ -271,7 +270,7 @@ public final class ResearchZoshoInstall {
 
     static void addToUserPath(Path bin, PrintStream out) {
         try {
-            Process p = new ProcessBuilder("powershell", "-NoProfile", "-Command",
+            Process p = Programs.builder(null, "powershell", "-NoProfile", "-Command",
                     "$b='" + bin + "'; $u=[Environment]::GetEnvironmentVariable('Path','User'); if ($u -notlike \"*$b*\") { [Environment]::SetEnvironmentVariable('Path', \"$b;$u\", 'User'); 'added' } else { 'present' }")
                     .redirectErrorStream(true).start();
             String o = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
@@ -318,7 +317,7 @@ public final class ResearchZoshoInstall {
         int rc;
         try {
             List<String> cmd = new ArrayList<>(List.of(launcher.toString(), "setup"));
-            Process p = new ProcessBuilder(cmd).inheritIO().start();
+            Process p = Programs.builder(null, cmd).inheritIO().start();
             rc = p.waitFor();
         } catch (Exception e) {
             out.println("codezaiku: could not start setup (" + e.getMessage() + "); run: " + launcher + " setup");
@@ -383,10 +382,11 @@ public final class ResearchZoshoInstall {
         try { Config.set("CODEZAIKU_LIBRARIAN_TOKEN", token); } catch (Exception e) { out.println("codezaiku: could not store the token: " + e.getMessage()); return 1; }
         out.println("codezaiku: a new token for CodeZaiku is stored as CODEZAIKU_LIBRARIAN_TOKEN");
         LibraryBridge.reprobe();
-        LibraryBridge.Seen s = LibraryBridge.seen();
+        LibraryBridge.Seen s = LibraryBridge.seenPatiently();
         switch (s.door()) {
             case IN -> { out.println("codezaiku: the library at " + LibraryBridge.url() + " lets CodeZaiku in"); return 0; }
             case REFUSED -> { out.println("codezaiku: " + LibraryBridge.refusedLine(s.why(), true)); return 1; }
+            case BUSY -> { out.println("codezaiku: " + LibraryBridge.busyLine() + "; the token is kept"); return 0; }
             default -> { out.println("codezaiku: " + s.why() + "; the token is kept for when it answers"); return 0; }
         }
     }
@@ -414,7 +414,7 @@ public final class ResearchZoshoInstall {
 
     private static String run(Path launcher, String... args) throws Exception {
         List<String> cmd = new ArrayList<>(); cmd.add(launcher.toString()); cmd.addAll(List.of(args));
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        Process p = Programs.builder(null, cmd).redirectErrorStream(true).start();
         String o = new String(p.getInputStream().readAllBytes());
         if (p.waitFor() != 0) throw new IllegalStateException(String.join(" ", args) + ": " + o.strip());
         return o;
@@ -438,7 +438,7 @@ public final class ResearchZoshoInstall {
         }
         try {
             List<String> cmd = new ArrayList<>(); cmd.add(launcher.toString()); cmd.addAll(List.of(args));
-            return new ProcessBuilder(cmd).inheritIO().start().waitFor();
+            return Programs.builder(null, cmd).inheritIO().start().waitFor();
         } catch (Exception e) {
             out.println("codezaiku: could not run " + launcher + ": " + e.getMessage());
             return 1;

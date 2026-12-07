@@ -61,37 +61,84 @@ public record SandboxRules(List<Path> readWrite, List<Path> readOnly, List<Path>
                                   Collection<Path> moreWrite, Collection<Path> homes, boolean mac, boolean socketsClosed) {
         List<Path> home = new ArrayList<>();
         for (Path h : homes) if (h != null && !home.contains(real(h))) home.add(real(h));
+        // the folders a job's commands can write, settled for the job before its first command (RulePaths): every rule is made of them
+        // as they were settled, and every other path is walked against them, so that a link a command put inside one of them opens nothing
+        RulePaths.Settled settled = project == null ? null : RulePaths.of(project);
+        List<Path> writable = new ArrayList<>(settled == null ? List.of() : settled.writable());
+        for (Path p : List.of(folders.dir(), folders.tmp(), folders.cache())) if (!writable.contains(p)) writable.add(p);   // a caller's own (writableBy)
+        Taker take = new Taker(project, writable);
         LinkedHashSet<Path> rw = new LinkedHashSet<>();
-        if (project != null) {
-            rw.add(real(project));
-            rw.addAll(gitDirs(project));
+        List<Path> readOnlyGit = new ArrayList<>();
+        boolean reading = project != null && Sandbox.readOnlyProject(project);
+        Path proj = settled == null ? null : settled.project();
+        if (reading) {
+            // a job that writes nothing (a review, a plan): the project and every git folder of it only readable, and so are the
+            // project's environment folder (its installs, and the commands' home) and the caches, which later jobs run from
+            readOnlyGit.add(proj);
+            readOnlyGit.addAll(gitDirs(project));
+            // as they are: a reading job makes neither, and a rule for a folder that is not there would refuse the command
+            if (Files.exists(folders.dir())) readOnlyGit.add(folders.dir());
+            if (Files.exists(folders.cache())) readOnlyGit.add(folders.cache());
+        } else if (project != null) {
+            rw.add(proj);
+            List<Path> git = gitDirs(project);
+            if (git.size() == 2 && Sandbox.refsClosed(project)) {
+                // a job in a linked worktree whose refs are closed (--no-commit, or one that may commit, run.WorktreeBranch): the
+                // worktree's own folder (its HEAD, index and logs) and the repository's stores by content (its objects, and Git LFS's
+                // store when there is one) are writable, the rest of the shared .git (branches, tags, packed-refs, the stash, the
+                // settings, notes, rerere's record, other worktrees) only readable
+                rw.add(git.get(0));
+                Path objects = take.path(git.get(1).resolve("objects"));   // a link there (left by a job with the refs open) opens nothing
+                if (objects != null) rw.add(objects);
+                Path lfs = GitFolders.of(project).lfs();   // as it was at the reading: the job cannot make it, the shared folder being closed
+                if (lfs != null) rw.add(lfs);
+                readOnlyGit.add(git.get(1));
+            } else {
+                rw.addAll(git);
+            }
         }
-        rw.add(real(folders.dir()));
-        rw.add(real(folders.tmp()));
-        rw.add(real(folders.cache()));
+        if (!reading) rw.add(folders.dir());
+        rw.add(folders.tmp());                                // a job that writes nothing writes its temporary folder alone
+        if (!reading) rw.add(folders.cache());
         if (!mac) rw.add(Path.of("/dev/shm"));               // POSIX semaphores and shared memory: Python's process pools make them
-        for (Path p : moreWrite) if (p != null && Files.exists(p)) rw.add(real(p));
+        for (Path p : moreWrite) {
+            if (p == null || !Files.exists(p)) continue;
+            Path t = take.path(p, true);
+            if (t != null) rw.add(t);
+        }
 
         LinkedHashSet<Path> ro = new LinkedHashSet<>();
         List<String> system = mac ? SYSTEM_MAC : SYSTEM_LINUX;
         // macOS matches a rule against the real path, so a link in the list (Xcode.app can be one) is followed first
-        for (String s : system) if (Files.exists(Path.of(s))) ro.add(mac ? real(Path.of(s)) : Path.of(s));
+        for (String s : system) {
+            if (!Files.exists(Path.of(s))) continue;
+            Path t = take.candidate(Path.of(s));
+            if (t != null) ro.add(mac ? t : Path.of(s));
+        }
         if (mac) {
             // git, python3 and cc are shims that run the tools of the Xcode the machine has selected, wherever that one is
-            Path selected = real(Path.of("/private/var/db/xcode_select_link"));
+            Path selected = take.path(Path.of("/private/var/db/xcode_select_link"));
             for (Path p = selected; p != null && p.getFileName() != null; p = p.getParent()) {
-                if (p.getFileName().toString().endsWith(".app") && Files.isDirectory(p)) { ro.add(p); break; }
+                if (p.getFileName().toString().endsWith(".app") && Files.isDirectory(p)) { Path t = take.candidate(p); if (t != null) ro.add(t); break; }
             }
         }
         if (!mac) {
             // name lookups: /etc/resolv.conf is a link out of /etc on most systems, and without it every download fails
-            Path resolv = real(Path.of("/etc/resolv.conf"));
-            if (!resolv.startsWith("/etc") && resolv.getParent() != null && Files.isRegularFile(resolv)) ro.add(resolv.getParent());
+            Path resolv = take.path(Path.of("/etc/resolv.conf"));
+            if (resolv != null && !resolv.startsWith("/etc") && resolv.getParent() != null && Files.isRegularFile(resolv)) {
+                Path t = take.candidate(resolv.getParent());
+                if (t != null) ro.add(t);
+            }
         }
-        for (String dir : env.getOrDefault("PATH", "").split(File.pathSeparator)) addFromPath(ro, dir, home);
-        for (String name : HOMES) addHome(ro, env.get(name), home);
-        for (String[] manager : SandboxEnv.MANAGERS) addHome(ro, env.get(manager[0]), home);
-        for (Path p : moreRead) if (p != null && Files.exists(p)) ro.add(real(p));
+        for (String dir : env.getOrDefault("PATH", "").split(File.pathSeparator)) addFromPath(ro, dir, home, take);
+        for (String name : HOMES) addHome(ro, env.get(name), home, take);
+        for (String[] manager : SandboxEnv.MANAGERS) addHome(ro, env.get(manager[0]), home, take);
+        for (Path p : moreRead) {
+            if (p == null || !Files.exists(p)) continue;
+            Path t = take.candidate(p);
+            if (t != null) ro.add(t);
+        }
+        ro.addAll(readOnlyGit);
 
         LinkedHashSet<Path> dev = new LinkedHashSet<>();
         for (String d : mac ? DEVICES_MAC : DEVICES_LINUX) if (Files.exists(Path.of(d))) dev.add(Path.of(d));
@@ -107,17 +154,13 @@ public record SandboxRules(List<Path> readWrite, List<Path> readOnly, List<Path>
         // a project opened through a link (a folder of the person's reached by a link, as /var and /tmp are on macOS): the rules hold
         // real paths, and a command that names the project as it was opened walks the links on the way, which macOS's sandbox refuses
         // unless it may read their metadata (a trial: "deny(1) file-read-metadata <the link>", and a cd there "Not a directory")
-        List<Path> spelling = new ArrayList<>();
+        LinkedHashSet<Path> way = new LinkedHashSet<>();
         if (project != null) {
             Path given = project.toAbsolutePath().normalize();
-            // each entry on the way as written and in its real folder: macOS names a link by the folder it lies in, resolved
-            // ("deny(1) file-read-metadata /private/var/…/the-link" for a project opened as /var/…/the-link)
-            if (!given.equals(real(project))) for (Path p = given; p != null && p.getParent() != null; p = p.getParent()) {
-                spelling.add(p);
-                Path in = real(p.getParent()).resolve(p.getFileName());
-                if (!spelling.contains(in)) spelling.add(in);
-            }
+            if (!given.equals(real(project))) way(given, way);
         }
+        way.addAll(take.ways);   // and the way to every other path taken through a link (a toolchain's)
+        List<Path> spelling = new ArrayList<>(way);
         return new SandboxRules(write, pruned(ro, write), new ArrayList<>(dev), socketsClosed, spelling);
     }
 
@@ -132,65 +175,98 @@ public record SandboxRules(List<Path> readWrite, List<Path> readOnly, List<Path>
         return false;
     }
 
+    /**
+     * How every path a rule could be made of is taken (RulePaths, rule 3): walked against the folders a job's commands can write; refused
+     * where a link inside one of them is on the way (no rule, and said once); a path inside one of them needs no rule of its own.
+     */
+    static final class Taker {
+        private final Path project;
+        private final List<Path> writable;
+        /**
+         * The way to each path taken through a link (a toolchain's folder named by a link: sdkman's {@code current}, a JAVA_HOME that is
+         * one): every entry on it as written and in its real folder. macOS's sandbox matches a rule against the real path, and a command
+         * that names the path as written must also read the metadata of each link on the way, or it is refused ("Operation not
+         * permitted", 0.3.21 as now, found on a Mac in round 8). Metadata only: nothing more of them is opened.
+         */
+        final LinkedHashSet<Path> ways = new LinkedHashSet<>();
+
+        Taker(Path project, List<Path> writable) { this.project = project; this.writable = writable; }
+
+        /** The path's real form; null when a link on the way refuses it. */
+        Path path(Path p) { return path(p, false); }
+
+        /** As above; {@code write}: a path to be written (its sentence names the write setting). */
+        Path path(Path p, boolean write) {
+            RulePaths.Walked w = RulePaths.walk(p, writable);
+            if (w.refused()) { if (project != null) RulePaths.refused(project, p, w.link(), write); return null; }
+            Path given = p.toAbsolutePath().normalize();
+            if (!given.equals(w.real())) way(given, ways);
+            return w.real();
+        }
+
+        /** As {@link #path}, and null too where the path lies inside a folder the job can write: that folder's rule covers it. */
+        Path candidate(Path p) {
+            Path t = path(p);
+            return t == null || RulePaths.inside(t, writable) ? null : t;
+        }
+    }
+
+    /**
+     * Each entry on the way to {@code given} as written and in its real folder: macOS names a link by the folder it lies in, resolved
+     * ("deny(1) file-read-metadata /private/var/…/the-link" for a project opened as /var/…/the-link).
+     */
+    static void way(Path given, Set<Path> into) {
+        for (Path p = given; p != null && p.getParent() != null; p = p.getParent()) {
+            into.add(p);
+            into.add(real(p.getParent()).resolve(p.getFileName()));
+        }
+    }
+
     /** A PATH entry: the folder itself, and when it is a toolchain's {@code bin}, the toolchain's folders beside it. */
-    private static void addFromPath(Set<Path> ro, String entry, List<Path> homes) {
+    private static void addFromPath(Set<Path> ro, String entry, List<Path> homes, Taker take) {
         if (entry == null || entry.isBlank()) return;
-        Path dir;
-        try { dir = Path.of(entry); } catch (RuntimeException e) { return; }
-        if (!dir.isAbsolute() || !Files.isDirectory(dir)) return;
-        dir = real(dir);
+        Path given;
+        try { given = Path.of(entry); } catch (RuntimeException e) { return; }
+        if (!given.isAbsolute() || !Files.isDirectory(given)) return;
+        Path dir = take.path(given);
+        if (dir == null) return;
         if (holdsAHome(dir, homes)) return;
-        ro.add(dir);
+        if (!RulePaths.inside(dir, take.writable)) ro.add(dir);
         Path parent = dir.getParent();
         String name = dir.getFileName() == null ? "" : dir.getFileName().toString();
         if (parent == null || parent.getParent() == null || !BIN_NAMES.contains(name)) return;
         if (holdsAHome(parent, homes)) return;
-        if (!inAHome(parent, homes)) { ro.add(parent); return; }       // a toolchain outside the home: all of it
+        if (!inAHome(parent, homes)) { if (!RulePaths.inside(parent, take.writable)) ro.add(parent); return; }       // a toolchain outside the home: all of it
         boolean shared = false;                                        // ~/.local/share and ~/.local/etc hold the person's own data
         for (Path home : homes) if (parent.equals(home.resolve(".local"))) shared = true;
         for (String beside : BESIDE_BIN) {
             if (shared && (beside.equals("share") || beside.equals("etc"))) continue;
             Path p = parent.resolve(beside);
-            if (Files.exists(p)) ro.add(real(p));
+            if (!Files.exists(p)) continue;
+            Path t = take.candidate(p);
+            if (t != null) ro.add(t);
         }
     }
 
     /** A folder a variable names as a toolchain's home: all of it, unless it is the person's home or holds it. */
-    private static void addHome(Set<Path> ro, String value, List<Path> homes) {
+    private static void addHome(Set<Path> ro, String value, List<Path> homes, Taker take) {
         if (value == null || value.isBlank()) return;
-        Path dir;
-        try { dir = Path.of(value); } catch (RuntimeException e) { return; }
-        if (!dir.isAbsolute() || !Files.isDirectory(dir)) return;
-        dir = real(dir);
+        Path given;
+        try { given = Path.of(value); } catch (RuntimeException e) { return; }
+        if (!given.isAbsolute() || !Files.isDirectory(given)) return;
+        Path dir = take.candidate(given);
+        if (dir == null) return;
         if (holdsAHome(dir, homes)) return;
         ro.add(dir);
     }
 
     /**
-     * For a git worktree or a submodule, whose {@code .git} is a file: the folder it points at and the repository
-     * that folder belongs to. Git keeps the worktree's index and HEAD in the first and the objects and branches in
-     * the second, and writes both on a commit.
+     * For a git worktree or a submodule, whose {@code .git} is a file: the folder it points at and the repository that folder
+     * belongs to. Git keeps the worktree's index and HEAD in the first and the objects and branches in the second, and writes both on
+     * a commit. As read once, before the job's first command, and believed only as git's own structure shows they are this project's
+     * ({@link GitFolders}): never read from the tree again at a launch.
      */
-    static List<Path> gitDirs(Path project) {
-        List<Path> out = new ArrayList<>();
-        Path dotGit = project.resolve(".git");
-        try {
-            if (!Files.isRegularFile(dotGit) || Files.size(dotGit) > 4096) return out;
-            String text = Files.readString(dotGit, StandardCharsets.UTF_8).strip();
-            if (!text.startsWith("gitdir:")) return out;
-            Path gitDir = project.resolve(text.substring("gitdir:".length()).strip()).normalize();
-            if (!Files.isDirectory(gitDir)) return out;
-            out.add(real(gitDir));
-            Path common = gitDir.resolve("commondir");
-            if (Files.isRegularFile(common) && Files.size(common) <= 4096) {
-                Path shared = gitDir.resolve(Files.readString(common, StandardCharsets.UTF_8).strip()).normalize();
-                if (Files.isDirectory(shared)) out.add(real(shared));
-            }
-        } catch (IOException | RuntimeException e) {
-            // not a worktree we can read: git in the sandbox will say so itself
-        }
-        return out;
-    }
+    static List<Path> gitDirs(Path project) { return GitFolders.of(project).outside(); }
 
     /**
      * A path with the links in it followed, as the operating system's rules see it. For a path that is not there yet,

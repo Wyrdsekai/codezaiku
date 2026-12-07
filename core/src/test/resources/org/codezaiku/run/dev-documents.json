@@ -1,0 +1,184 @@
+{
+ "ctx": {
+  "workspacePath": "<PROJECT>",
+  "files": [
+   "calc.py"
+  ],
+  "status": "untested",
+  "testsPassed": 0,
+  "testsFailed": 0,
+  "testsRan": false,
+  "testsCounted": false,
+  "filesComplete": true,
+  "filesSource": "ledger",
+  "turns": 4,
+  "summary": "Added add(a, b) to calc.py.",
+  "model": "stand-in",
+  "host": "127.0.0.1",
+  "usage": {
+   "prompt": 4000,
+   "cached": 0,
+   "written": 0,
+   "completion": 200
+  }
+ },
+ "reported": {
+  "workspacePath": "<PROJECT>",
+  "files": [
+   "calc.py"
+  ],
+  "status": "untested",
+  "testsPassed": 0,
+  "testsFailed": 0,
+  "testsRan": false,
+  "testsCounted": false,
+  "filesComplete": true,
+  "filesSource": "ledger",
+  "turns": 4,
+  "summary": "Added add(a, b) to calc.py.",
+  "model": "stand-in",
+  "host": "127.0.0.1",
+  "usage": {
+   "prompt": 4000,
+   "cached": 0,
+   "written": 0,
+   "completion": 200
+  }
+ },
+ "incomplete": {
+  "workspacePath": "<PROJECT>",
+  "files": [],
+  "status": "incomplete",
+  "testsPassed": 0,
+  "testsFailed": 0,
+  "testsRan": false,
+  "testsCounted": false,
+  "filesComplete": true,
+  "filesSource": "ledger",
+  "turns": 2,
+  "summary": "max turns (2) reached without task_done",
+  "model": "stand-in",
+  "host": "127.0.0.1",
+  "usage": {
+   "prompt": 2000,
+   "cached": 0,
+   "written": 0,
+   "completion": 100
+  }
+ },
+ "success": {
+  "workspacePath": "<PROJECT>",
+  "files": [
+   "calc.py"
+  ],
+  "status": "success",
+  "testsPassed": 1,
+  "testsFailed": 0,
+  "testsRan": true,
+  "testsCounted": true,
+  "filesComplete": true,
+  "filesSource": "ledger",
+  "turns": 4,
+  "summary": "Added add(a, b) to calc.py.",
+  "model": "stand-in",
+  "host": "127.0.0.1",
+  "usage": {
+   "prompt": 4000,
+   "cached": 0,
+   "written": 0,
+   "completion": 200
+  }
+ },
+ "failed": {
+  "workspacePath": "<PROJECT>",
+  "files": [
+   "calc.py"
+  ],
+  "status": "failed",
+  "testsPassed": 0,
+  "testsFailed": 0,
+  "testsRan": true,
+  "testsCounted": false,
+  "filesComplete": true,
+  "filesSource": "ledger",
+  "turns": 8,
+  "summary": "Added add(a, b) to calc.py.",
+  "model": "stand-in",
+  "host": "127.0.0.1",
+  "usage": {
+   "prompt": 8000,
+   "cached": 0,
+   "written": 0,
+   "completion": 400
+  }
+ },
+ "confined": {
+  "workspacePath": "<PROJECT>",
+  "files": [
+   "calc.py"
+  ],
+  "status": "success",
+  "testsPassed": 1,
+  "testsFailed": 0,
+  "testsRan": true,
+  "testsCounted": true,
+  "filesComplete": false,
+  "filesSource": "ledger (shell ran; no git to reconcile)",
+  "turns": 5,
+  "summary": "Added add(a, b) to calc.py.",
+  "model": "stand-in",
+  "host": "127.0.0.1",
+  "usage": {
+   "prompt": 5000,
+   "cached": 0,
+   "written": 0,
+   "completion": 250
+  }
+ },
+ "swap": {
+  "workspacePath": "<PROJECT>",
+  "files": [
+   "calc.py"
+  ],
+  "status": "untested",
+  "testsPassed": 0,
+  "testsFailed": 0,
+  "testsRan": false,
+  "testsCounted": false,
+  "filesComplete": true,
+  "filesSource": "ledger",
+  "turns": 4,
+  "summary": "Added add(a, b) to calc.py.",
+  "model": "stand-in",
+  "host": "127.0.0.1",
+  "usage": {
+   "prompt": 4000,
+   "cached": 0,
+   "written": 0,
+   "completion": 200
+  }
+ },
+ "htmlprops": {
+  "workspacePath": "<PROJECT>",
+  "files": [
+   "calc.py"
+  ],
+  "status": "untested",
+  "testsPassed": 0,
+  "testsFailed": 0,
+  "testsRan": false,
+  "testsCounted": false,
+  "filesComplete": true,
+  "filesSource": "ledger",
+  "turns": 4,
+  "summary": "Added add(a, b) to calc.py.",
+  "model": "stand-in",
+  "host": "127.0.0.1",
+  "usage": {
+   "prompt": 4000,
+   "cached": 0,
+   "written": 0,
+   "completion": 200
+  }
+ }
+}

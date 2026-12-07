@@ -53,6 +53,28 @@ class DoctorLibraryTest {
         assertFalse((in + refused + none).contains("not installed"));
     }
 
+    /**
+     * A library that answered its health address and not CodeZaiku's request in time (2026-11-26, the first doctor after an update on
+     * two machines): until 0.3.22 doctor said "not installed" where nothing else was set, and "nothing answers … the library is
+     * installed but not running: `researchzosho service install` starts it" where ResearchZosho was installed.
+     */
+    @Test
+    void aLibraryThatIsRunningButDidNotAnswerInTimeIsNeverNotInstalledNorNotRunning() {
+        Seen busy = new Seen(Door.BUSY, "no answer within 5 s; again on a second try: no answer within 15 s", true);
+        for (String have : new String[]{null, "0.8.3"}) {
+            String t = text(Doctor.libraryChecks(have, null, busy, false, HERE, false, true));
+            assertTrue(t.contains("-- research library at " + HERE + ": running, but did not answer in time | its health address answered; CodeZaiku's request got "
+                    + "no answer within 5 s; again on a second try: no answer within 15 s. It may be busy | try again in a moment: codezaiku doctor\n"), t);
+            assertFalse(t.contains("not installed") || t.contains("service install") || t.contains("not running"), t);
+        }
+        String failed = text(Doctor.libraryChecks(null, null, new Seen(Door.BUSY, "it answered HTTP 500: the shelf could not be read", true), false, HERE, false, true));
+        assertTrue(failed.contains(": running, but its answer failed | its health address answered; CodeZaiku's request got it answered HTTP 500"), failed);
+        // a library that answers its health address with "not now" (503) is not missing either
+        String notNow = text(Doctor.libraryChecks(null, null, new Seen(Door.NONE, "the library at " + HERE + " does not take requests now: its lease is held elsewhere", true), false, HERE, false, true));
+        assertTrue(notNow.startsWith("-- research library at " + HERE + ": answers, but cannot be used now | the library at " + HERE + " does not take requests now"), notNow);
+        assertFalse(notNow.contains("not installed") || notNow.contains("service install"), notNow);
+    }
+
     @Test
     void anInstallHereKeepsItsUpdateNoticeAndItsNotRunningLine() {
         String t = text(Doctor.libraryChecks("0.8.3", "0.8.4", new Seen(Door.NONE, ""), false, HERE, false, false));

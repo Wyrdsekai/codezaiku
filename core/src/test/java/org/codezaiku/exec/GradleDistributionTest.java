@@ -1,5 +1,6 @@
 package org.codezaiku.exec;
 
+import org.codezaiku.Config;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -116,6 +117,38 @@ class GradleDistributionTest {
         wrapper(project, URL, null);
         said = GradleDistribution.prepare(project, home, net);
         assertTrue(said.startsWith("gradle: the Gradle 9.7.0 distribution could not be fetched") && said.contains("404"), said);
+    }
+
+    /** Round 6b, 4: the staging folder in CodeZaiku's own home goes when the check or the placing fails, as when all goes well. */
+    @Test
+    void theStagingFolderIsRemovedWhenTheCheckOrThePlacingFails(@TempDir Path project, @TempDir Path cache, @TempDir Path person) throws Exception {
+        String was = System.getProperty("user.home");
+        System.setProperty("user.home", person.toString());   // a scratch home: CodeZaiku's own folders go there
+        Config.invalidate();
+        try {
+            Path staging = person.resolve(".codezaiku/sandbox/staging");
+            byte[] zip = distribution("gradle-9.7.0", Map.of());
+            wrapper(project, URL, "0".repeat(64));
+            String said = GradleDistribution.prepareFrom(GradleDistribution.settingsOf(project), cache, new Net(Map.of(URL, zip)), p -> true, (made, dir) -> { });
+            assertTrue(said.contains("did not match"), said);
+            assertEquals(List.of(), left(staging), "nothing left in staging after a checksum that did not match");
+            wrapper(project, URL, sha256(zip));
+            said = GradleDistribution.prepareFrom(GradleDistribution.settingsOf(project), cache, new Net(Map.of(URL, zip)), p -> true,
+                    (made, dir) -> { throw new IOException("the placing failed"); });
+            assertTrue(said.contains("could not be fetched") && said.contains("the placing failed"), said);
+            assertEquals(List.of(), left(staging), "nothing left in staging after a placing that failed");
+            said = GradleDistribution.prepareFrom(GradleDistribution.settingsOf(project), cache, new Net(Map.of()), p -> true, (made, dir) -> { });
+            assertTrue(said.contains("404"), said);
+            assertEquals(List.of(), left(staging), "nothing left in staging after a fetch that failed");
+        } finally {
+            System.setProperty("user.home", was);
+            Config.invalidate();
+        }
+    }
+
+    static List<String> left(Path dir) throws IOException {
+        if (!Files.isDirectory(dir)) return List.of();
+        try (var l = Files.list(dir)) { return l.map(p -> p.getFileName().toString()).toList(); }
     }
 
     @Test

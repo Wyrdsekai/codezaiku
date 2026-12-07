@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.codezaiku.Config;
 import org.codezaiku.ResearchZoshoInstall;
+import org.codezaiku.tools.WebLedger;
 import org.researchzosho.client.LibrarianClient;
 import org.researchzosho.client.LibraryException;
 
@@ -38,15 +39,34 @@ public final class LibraryBridge {
 
     private static volatile long probedAt;
     private static volatile Seen seen = new Seen(Door.NONE, "");
+    /** Whether the look remembered now was a patient one ({@link #seenPatiently}). */
+    private static volatile boolean seenPatiently;
+
+    /**
+     * How long the status request is waited for: at first, and on the one more try a library whose health address answered gets when
+     * a person asked (doctor, /librarian, /research). The look before a chat turn makes the first try only. Tests shorten them.
+     */
+    static volatile Duration statusWait = Duration.ofSeconds(5), statusWaitAgain = Duration.ofSeconds(15);
+    /** How long a look is remembered: 20 seconds, and 5 for a library that is running and was too busy to answer, so it is asked again soon. */
+    static volatile long rememberedMs = 20_000, busyRememberedMs = 5_000;
 
     /** Tests point the bridge at a fake daemon, and give it a token of their own. */
     static volatile String urlOverride, tokenOverride;
 
-    /** What the library is to this program: no library answers; it answers and lets CodeZaiku in; it answers and refuses CodeZaiku. */
-    public enum Door { NONE, IN, REFUSED }
+    /**
+     * What the library is to this program: no library answers; it answers and lets CodeZaiku in; it answers and refuses CodeZaiku; it
+     * is running (its health address answered) and did not answer CodeZaiku's request in time, or failed it. Until 0.3.22 the last was
+     * said as "nothing answers", with the advice to start a service that was running.
+     */
+    public enum Door { NONE, IN, REFUSED, BUSY }
 
-    /** {@code why}: for NONE what answered or did not, for REFUSED the library's own words; "" when CodeZaiku is let in. */
-    public record Seen(Door door, String why) { }
+    /**
+     * {@code why}: for NONE what answered or did not, for REFUSED the library's own words, for BUSY what the requests got; "" when
+     * CodeZaiku is let in. {@code answered}: something answered HTTP at the address, so it is never said to be "not installed".
+     */
+    public record Seen(Door door, String why, boolean answered) {
+        public Seen(Door door, String why) { this(door, why, door != Door.NONE); }
+    }
 
     /** Where the daemon is: CODEZAIKU_LIBRARIAN_URL, or 127.0.0.1 on CODEZAIKU_LIBRARIAN_PORT (4649). */
     public static String url() {
@@ -69,18 +89,33 @@ public final class LibraryBridge {
     /** Whether a library answers on {@link #url()} and lets this program read it: the one question the silent uses ask. */
     public static boolean answers() { return seen().door() == Door.IN; }
 
-    /** What the library is to this program; looked at at most once every 20 seconds. */
-    public static Seen seen() {
-        long now = System.currentTimeMillis();
-        if (now - probedAt < 20_000) return seen;
-        Seen s = look();
-        seen = s; probedAt = now;
+    /**
+     * What the library is to this program, for the uses nobody asked for (the look before a chat turn, before a research job): one
+     * status request of at most {@link #statusWait}. Looked at at most once every 20 seconds, or 5 for a library too busy to answer.
+     */
+    public static Seen seen() { return seen(false); }
+
+    /**
+     * The same for what a person asked (doctor, /librarian, /research, the install): a library that answered its health address and
+     * not its status is given one more try of at most {@link #statusWaitAgain}. A busy library a turn's look found is looked at again.
+     */
+    public static Seen seenPatiently() { return seen(true); }
+
+    private static synchronized Seen seen(boolean patient) {
+        Seen s = seen;
+        long keep = s.door() == Door.BUSY ? busyRememberedMs : rememberedMs;
+        if (System.currentTimeMillis() - probedAt < keep && (!patient || s.door() != Door.BUSY || seenPatiently)) return s;
+        s = look(patient);
+        seen = s; seenPatiently = patient; probedAt = System.currentTimeMillis();
         return s;
     }
 
     /** The look itself: the health address with no token, then {@code /v1/status} through the client, which sends the token. */
-    static Seen look() {
+    static Seen look() { return look(false); }
+
+    static Seen look(boolean patient) {
         String u = url();
+        boolean healthy;
         try {
             var c = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
             var r = c.send(HttpRequest.newBuilder(URI.create(u + "/healthz")).timeout(Duration.ofSeconds(3)).GET().build(),
@@ -88,26 +123,59 @@ public final class LibraryBridge {
             if (r.statusCode() == 503) {   // a ResearchZosho that is up and does not take people now, and says why
                 String why = "";
                 try { why = new ObjectMapper().readTree(r.body()).path("why").asText(""); } catch (Exception notJson) { }
-                return new Seen(Door.NONE, "the library at " + u + " does not take requests now" + (why.isBlank() ? "" : ": " + why));
+                return new Seen(Door.NONE, "the library at " + u + " does not take requests now" + (why.isBlank() ? "" : ": " + why), true);
             }
             // 200 is a ResearchZosho from 0.7.0 that is up; anything else may be an older one, which has no health address: its status says
+            healthy = r.statusCode() == 200;
         } catch (Exception nothing) {
             String words = systemWords(nothing);
             return new Seen(Door.NONE, words.isEmpty() ? "nothing answers at " + u : "could not reach " + u + ": " + words);
         }
+        Seen first = status(u, statusWait, healthy);
+        if (first.door() != Door.BUSY || !patient) return first;
+        Seen again = status(u, statusWaitAgain, true);   // a library's first answer after a while can be slow: one more, longer try
+        return again.door() == Door.BUSY ? new Seen(Door.BUSY, first.why() + "; again on a second try: " + again.why(), true) : again;
+    }
+
+    /**
+     * The status request, waited for {@code wait}. A failure that is not a refusal is BUSY when the health address had answered: the
+     * library is running and did not answer in time, or failed this request; otherwise, as in 0.3.21, no library answers.
+     */
+    private static Seen status(String u, Duration wait, boolean healthy) {
         try {
-            JsonNode st = new LibrarianClient(URI.create(u), token(), "codezaiku", Duration.ofSeconds(5)).status();
-            return st.has("library_id") ? new Seen(Door.IN, "") : new Seen(Door.NONE, "what answers at " + u + " is not a ResearchZosho");
+            JsonNode st = new LibrarianClient(URI.create(u), token(), "codezaiku", wait).status();
+            return st.has("library_id") ? new Seen(Door.IN, "") : new Seen(Door.NONE, "what answers at " + u + " is not a ResearchZosho", true);
         } catch (LibraryException e) {
             if (e.status == 401 || e.status == 403) return new Seen(Door.REFUSED, e.getMessage() == null ? "" : e.getMessage());
-            return new Seen(Door.NONE, "the library at " + u + " did not answer: " + e.getMessage());
+            if (healthy) return new Seen(Door.BUSY, e.status == 0 ? failed(e, wait) : "it answered HTTP " + e.status + ": " + e.getMessage(), true);
+            return new Seen(Door.NONE, "the library at " + u + " did not answer: " + e.getMessage());   // no health address answered: as in 0.3.21
         } catch (RuntimeException e) {
+            if (healthy) return new Seen(Door.BUSY, failed(e, wait), true);
             return new Seen(Door.NONE, "the library at " + u + " did not answer: " + e.getMessage());
         }
     }
 
+    /** A request that got no answer: "no answer within 5 s" for a timeout, else the system's words after the client's own. */
+    private static String failed(RuntimeException e, Duration wait) {
+        String m = e.getMessage() == null ? "" : e.getMessage();
+        if (m.contains("timed out")) return "no answer within " + seconds(wait);
+        int at = m.indexOf(": ");   // the client says "The Librarian did not answer at <address>: <why>"
+        return "the request failed: " + (at >= 0 ? m.substring(at + 2) : m.isEmpty() ? e.getClass().getSimpleName() : m);
+    }
+
+    private static String seconds(Duration d) {
+        long ms = d.toMillis();
+        return ms % 1000 == 0 ? ms / 1000 + " s" : String.format(Locale.ROOT, "%.1f s", ms / 1000.0);
+    }
+
+    /** A library that is running and did not answer: what it is, and that the thing to do is to try again. */
+    public static String busyLine() {
+        return "the library at " + url() + " is running (its health address answered), but did not answer CodeZaiku (" + seen.why()
+                + "); it may be busy: try again in a moment";
+    }
+
     /** Forget the probe result (after an install, a service start, a new token). */
-    public static void reprobe() { probedAt = 0; }
+    public static void reprobe() { probedAt = 0; seenPatiently = false; }
 
     /**
      * Whether the library CodeZaiku is set to use is on another machine: its address names a host that is not this machine's loopback.
@@ -168,6 +236,8 @@ public final class LibraryBridge {
     /** No library answers: what to do about it here, or on the machine that keeps it. */
     public static String noneLine() {
         String why = seen.why(), said = why.startsWith("could not reach") ? " (" + why + ")" : "";
+        // something answered there (a library that does not take requests now says why): it is not a library to install or start
+        if (seen.answered() && !why.isBlank()) return why.replaceFirst("^the library at \\S+ ", "the library at " + url() + " answers, but cannot be used now: it ");
         return elsewhere()
                 ? "no library answers at " + url() + ", the one CodeZaiku is set to use (CODEZAIKU_LIBRARIAN_URL)" + said
                   + ": check that the address is right, that the computer that keeps the library is on, and that its library is running there"
@@ -176,10 +246,11 @@ public final class LibraryBridge {
 
     /** For the commands a person types to use the library: why it cannot be used now, in the words of the case; "" when it can. */
     public static String unusable(boolean keptHere) {
-        Seen s = seen();
+        Seen s = seenPatiently();
         return switch (s.door()) {
             case IN -> "";
             case REFUSED -> refusedLine(s.why(), keptHere);
+            case BUSY -> busyLine();
             case NONE -> noneLine();
         };
     }
@@ -202,6 +273,7 @@ public final class LibraryBridge {
     public static String push(String question, int k) {
         if (!answers()) return "";
         try {
+            WebLedger.sent(URI.create(url()), question);   // a question that leaves for the library, for a job's web account
             JsonNode r = client().ask(question, k);
             if (r.path("holds_nothing").asBoolean(false)) return "";
             String s = r.path("rendered").asText("");

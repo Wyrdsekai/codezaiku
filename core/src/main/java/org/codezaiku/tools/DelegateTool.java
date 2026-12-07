@@ -5,11 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 
 import org.codezaiku.chat.ChatTasks;
 import org.codezaiku.drive.DriveClient;
+import org.codezaiku.exec.Descent;
 import org.codezaiku.library.Library;
 import org.codezaiku.loop.FamiliarLoop;
 
@@ -91,8 +91,7 @@ public final class DelegateTool implements Tool {
         String driveUrl = Config.get("CODEZAIKU_DELEGATE_DRIVE", chatDriveUrl);
         String model = Config.get("CODEZAIKU_DELEGATE_MODEL", chatModel);
 
-        Path out = Files.createDirectories(projectRoot.resolve(".codezaiku"))
-                .resolve("delegate-" + System.currentTimeMillis() + ".log");
+        Path out = projectRoot.resolve(".codezaiku").resolve("delegate-" + System.currentTimeMillis() + ".log");
         String finalLabel = label;
         // The job is registered before the thread starts so the id exists to return.
         final ChatTasks.Job[] jobRef = new ChatTasks.Job[1];
@@ -125,11 +124,9 @@ public final class DelegateTool implements Tool {
             } catch (Exception e) {
                 summary = "sub-agent crashed: " + e.getMessage();
             }
-            try {
-                Files.writeString(out, summary + "\n", StandardCharsets.UTF_8);
-            } catch (Exception ignored) {
-                // the digest still carries the summary
-            }
+            // a file of the project's: written by descent, only where no link stands on the way nor at its name (Descent); where one
+            // does, nothing is written, and the digest still carries the summary
+            Descent.writeNoLinkIn(projectRoot, out, (summary + "\n").getBytes(StandardCharsets.UTF_8));
             tasks.complete(jobRef[0], ok, summary.length() > 500
                     ? summary.substring(0, 500) + "…" : summary);
         }, "cz-delegate");

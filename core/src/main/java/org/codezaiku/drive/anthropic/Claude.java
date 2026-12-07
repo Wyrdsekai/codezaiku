@@ -3,6 +3,7 @@ package org.codezaiku.drive.anthropic;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.codezaiku.drive.SendGate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,7 +69,10 @@ public final class Claude {
         HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(idle);
         headers.forEach(b::header);
         b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
-        HttpResponse<InputStream> r = HTTP.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> r;
+        long t0 = System.nanoTime();
+        try { r = HTTP.send(b.build(), HttpResponse.BodyHandlers.ofInputStream()); }   // it returns once the answer's headers are in
+        catch (IOException e) { throw SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000); }
         InputStream in = r.body();
         if (r.statusCode() / 100 != 2 || onLine == null) { try (in) { return new Answer(r.statusCode(), new String(in.readAllBytes(), StandardCharsets.UTF_8)); } }
         // The request's own time limit ends when the headers arrive; after that a read waits for ever. A stream that sends
@@ -94,6 +98,11 @@ public final class Claude {
     private final Transport transport;
     private final Supplier<String> key;
     private final LongConsumer pause;
+    /** What each request of a reply passes as it is sent: the run's ceiling, when the drive has one. */
+    private volatile SendGate gate = SendGate.OPEN;
+
+    /** Every request of a reply passes {@code g} as it is about to be sent, and tells it when an answer says nothing was generated. */
+    public Claude gate(SendGate g) { this.gate = g == null ? SendGate.OPEN : g; return this; }
 
     public Claude(String base, Supplier<String> key) { this(base, key, REAL, ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }); }
 
@@ -144,11 +153,15 @@ public final class Claude {
         for (int attempt = 1; ; attempt++) {
             Messages.Reply reply = new Messages.Reply();
             Answer a;
-            try { a = transport.send("POST", URI.create(base + "/v1/messages"), headers, payload, idle, line -> { if (line.startsWith("data:")) reply.take(line.substring(5).strip(), onText, onThinking); }); }
+            String sent = gate.sending(payload);   // the request as it goes, held to the run's ceiling: each one, a resend too
+            try { a = transport.send("POST", URI.create(base + "/v1/messages"), headers, sent, idle, line -> { if (line.startsWith("data:")) reply.take(line.substring(5).strip(), onText, onThinking); }); }
             catch (Exception e) {
+                if (!reply.started() && SendGate.neverReached(e)) gate.generatedNothing();   // it reached no server: it costs nothing
                 if (reply.started()) throw new Refused(0, "The Claude API stopped in the middle of a reply (" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()) + ").");
                 throw new Refused(0, "The Claude API at " + base + " could not be reached, or did not answer within " + idle.toSeconds() + " seconds: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
             }
+            // an error status, or an error event before the reply's first block: nothing was generated, and nothing is counted for it
+            if (!reply.started() && (a.status() / 100 != 2 || reply.error() != null)) gate.generatedNothing();
             boolean busy = a.status() == 429 || a.status() >= 500 || "overloaded_error".equals(reply.errorType()) || "rate_limit_error".equals(reply.errorType());
             // nothing of the reply has been shown yet, so asking again repeats nothing
             if (busy && !reply.started() && attempt < 5) { log.info("the Claude API is busy ({}); waiting and asking again ({}/5)", a.status() / 100 == 2 ? reply.errorType() : "HTTP " + a.status(), attempt + 1); pause.accept(1500L * attempt * attempt); continue; }

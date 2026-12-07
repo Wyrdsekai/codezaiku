@@ -36,6 +36,7 @@ public final class ScholarSearchTool implements Tool {
         String query = args.path("query").asText("");
         if (query.isBlank()) return "ERROR: empty query";
         int limit = Math.min(Math.max(args.path("limit").asInt(8), 1), 20);
+        WebLedger.searched(query.strip());   // a search asked, for the job's document; its two requests are recorded where they leave
         List<ScholarSearch.Row> rows = ScholarSearch.merged(query, limit);
         if (rows.isEmpty()) return "no works found for: " + query + " (Crossref and OpenAlex answered with nothing, or did not answer)";
         ScholarSearch.SCHOLAR_USED.incrementAndGet();

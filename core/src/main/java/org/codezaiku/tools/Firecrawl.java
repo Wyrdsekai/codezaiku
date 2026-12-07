@@ -47,6 +47,7 @@ public final class Firecrawl {
         try {
             var body = M.createObjectNode().put("url", url).put("onlyMainContent", true).put("timeout", (int) Math.min(timeout.toMillis(), 60_000));
             body.putArray("formats").add("markdown");
+            WebLedger.sent(URI.create(BASE.get("scrape")), url, true);   // the page's address goes to the reading service: a request of its own
             HttpResponse<String> resp = HTTP.send(HttpRequest.newBuilder(URI.create(BASE.get("scrape"))).timeout(timeout.plusSeconds(10))
                     .header("Authorization", "Bearer " + key.strip()).header("Content-Type", "application/json").header("Accept", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(M.writeValueAsString(body))).build(), HttpResponse.BodyHandlers.ofString());

@@ -28,6 +28,7 @@ import java.io.InputStreamReader;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -111,13 +112,30 @@ public final class DriveClient {
     private void stopIfAborted() { if (aborted || Thread.currentThread().isInterrupted()) throw new Aborted(); }
 
     private HttpResponse<String> send(HttpRequest req) throws IOException, InterruptedException {
-        try { return http.send(req, HttpResponse.BodyHandlers.ofString()); }
-        catch (IOException e) {
-            if (!staleConnection(e)) throw e;
-            STALE_RETRIES.incrementAndGet();
-            log.info("the connection to {} had been closed while idle, so the request is sent again on a new one ({})", baseUrl, e.getMessage());
-            return http.send(req, HttpResponse.BodyHandlers.ofString());
+        boolean writes = req.method().equals("POST") && req.uri().getPath().endsWith("/chat/completions");   // a request that makes the model write
+        for (int attempt = 1; ; attempt++) {
+            Ceiling.Entry entry = inFlight.get();
+            long t0 = System.nanoTime();
+            boolean[] answered = new boolean[1];
+            try {
+                return http.send(req, info -> { answered[0] = true; return HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8); });
+            } catch (IOException e) {
+                if (!answered[0]) SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000);
+                // under a ceiling, the send is settled now: nothing when it never reached a server, else at its most
+                if (writes) settleOpen(SendGate.neverReached(e) ? Ceiling.Ended.NOTHING_GENERATED : Ceiling.Ended.UNKNOWN);
+                if (attempt > 1 || !staleConnection(e)) throw e;
+                STALE_RETRIES.incrementAndGet();
+                log.info("the connection to {} had been closed while idle, so the request is sent again on a new one ({})", baseUrl, e.getMessage());
+                if (writes) sentAgain(entry);
+            }
         }
+    }
+
+    /** Under a ceiling, a request sent again on a new connection: an entry of its own at the first's most, or not sent ({@link Ceiling.Reached}). */
+    private void sentAgain(Ceiling.Entry first) {
+        Ceiling c = ceiling;
+        if (c == null || first == null) return;
+        inFlight.set(c.again(first));
     }
     // Tolerant reader for SALVAGED tool calls (text-mode recovery, below): the re-emitted JSON can still
     // carry single quotes / unescaped control chars / a trailing comma. Mirrors the loop's parseArgs reader.
@@ -134,12 +152,12 @@ public final class DriveClient {
         this.http = SHARED_HTTP;
         // drive = bedrock: the person's own AWS account, through Converse, instead of an OpenAI-style server
         this.bedrock = Bedrock.is(this.baseUrl)
-                ? new Bedrock(Bedrock.settings(this.baseUrl, Config::get, System.getenv())) : null;
+                ? new Bedrock(Bedrock.settings(this.baseUrl, Config::get, System.getenv())).gate(gate) : null;
         // drive = https://api.anthropic.com: the Claude API in its own format, which has the effort setting and prompt caching
         final String here = this.baseUrl;
-        this.claude = Claude.is(this.baseUrl) ? new Claude(this.baseUrl, () -> keyFor(here)) : null;
+        this.claude = Claude.is(this.baseUrl) ? new Claude(this.baseUrl, () -> keyFor(here)).gate(gate) : null;
         // drive = https://api.openai.com: OpenAI's Responses API, the way to its current models (chat completions refuses them tools)
-        this.openai = OpenAI.is(this.baseUrl) ? new OpenAI(this.baseUrl, () -> keyFor(here)) : null;
+        this.openai = OpenAI.is(this.baseUrl) ? new OpenAI(this.baseUrl, () -> keyFor(here)).gate(gate) : null;
     }
 
     /** Amazon Bedrock behind this client, or null for every other drive. */
@@ -153,6 +171,176 @@ public final class DriveClient {
     private volatile String effort;
     /** A saved model's own effort, which wins over the setting. Blank or null: the setting. */
     public DriveClient effort(String e) { this.effort = e == null || e.isBlank() ? null : e.strip(); return this; }
+
+    /** The run's ceiling on spend ({@code run --max-usd}) and this model's prices for it ({@link Ceiling#FREE} when its calls cost nothing); null: none. */
+    private volatile Ceiling ceiling;
+    private volatile double[] ceilingPrices;
+    /** Characters per prompt token, as the server counted the last request of this drive; 0 until one was counted. */
+    private volatile double countedCharsPerToken;
+    private volatile int lastRequestChars;
+
+    /** Every call of this drive is held to {@code c}, at {@code prices} per million tokens (in, out, cache read). */
+    public DriveClient ceiling(Ceiling c, double[] prices) { this.ceiling = c; this.ceilingPrices = prices; return this; }
+
+    /** The calls of this drive from now until {@link #lastCallOver} are the run's last, asked for after its end: each request held to what is left of the ceiling, made if it fits. */
+    public void lastCallUnderCeiling() { Ceiling c = ceiling; if (c != null) c.lastCall(); }
+
+    /** The run's last call is over ({@link #lastCallUnderCeiling}). */
+    public void lastCallOver() { Ceiling c = ceiling; if (c != null) c.lastCallOver(); }
+
+    /** The request of this drive in flight on each thread under a ceiling, until what it cost is settled. */
+    private final ThreadLocal<Ceiling.Entry> inFlight = new ThreadLocal<>();
+
+    /**
+     * The one place a request of this drive meets the run's ceiling, whichever path made it (a turn, its stream, a decision, the recovery
+     * of a malformed call, the one token that loads a model) and whichever API it goes to (this client's own requests, and those of the
+     * Claude, OpenAI and Bedrock clients, which call it through {@link #gate}): the body as it is about to be sent, after everything
+     * that shapes it (a hosted API's shape, the Messages, Responses or Converse form, a template's own switch from
+     * {@code CODEZAIKU_DRIVE_TEMPLATE_KWARGS}), once for every request that goes out, a resend too. The completion limit is read from
+     * the body itself ({@code max_tokens}, {@code max_completion_tokens}, {@code max_output_tokens}, {@code inferenceConfig.maxTokens}),
+     * the prompt is counted from the body itself ({@link #promptTokensAsCounted}), and a limit the ceiling does not allow is lowered in
+     * the body, or the request is not sent ({@link Ceiling.Reached}). So no shaping after this point exists to raise a limit past what
+     * was allowed. A request of this thread still open (it went out and its cost never came back) is counted at its most first.
+     */
+    String sending(String body) {
+        Ceiling c = ceiling;
+        if (c == null) return body;
+        settleOpen(Ceiling.Ended.UNKNOWN);
+        ObjectNode read;
+        try {
+            JsonNode n = json.readTree(body);
+            if (!(n instanceof ObjectNode o)) throw new IllegalStateException("a request that is no JSON object cannot be held to the run's ceiling");
+            read = o;
+        } catch (IOException e) { throw new IllegalStateException("a request that is no JSON object cannot be held to the run's ceiling", e); }
+        int asked = limitIn(read);
+        if (asked < 0) throw new IllegalStateException("a request without a completion limit cannot be held to the run's ceiling");
+        lastRequestChars = body.length();
+        int floor = Math.max(1, Config.getInt("CODEZAIKU_RUN_CEILING_FLOOR", 4096));
+        Ceiling.Entry e = c.open(boundPrices(), promptTokensAsCounted(body, countedCharsPerToken), asked, floor);
+        inFlight.set(e);
+        lastMaxTokens = e.allowed();
+        if (e.allowed() >= asked) return body;
+        limitTo(read, e.allowed());
+        if (c.firstLowering())
+            log.info("the run's ceiling: a call's completion limit is lowered from {} to {} tokens so that its most cost fits what is left "
+                    + "(${} of ${} spent); calls go on so while at least {} tokens are left for an answer", asked, e.allowed(),
+                    String.format(Locale.ROOT, "%.4f", c.spent()), String.format(Locale.ROOT, "%.4f", c.amount()), Math.min(floor, asked));
+        try { return json.writeValueAsString(read); }
+        catch (IOException x) { throw new IllegalStateException(x); }
+    }
+
+    /** The completion limits a request can carry, in each API's own field. */
+    private static final String[] LIMITS = {"max_tokens", "max_completion_tokens", "max_output_tokens"};
+
+    /** The largest completion limit a request carries, in any of the fields an API reads it from; -1 when it carries none. */
+    static int limitIn(ObjectNode body) {
+        int most = -1;
+        for (String f : LIMITS) if (body.path(f).isNumber()) most = Math.max(most, body.path(f).asInt());
+        JsonNode converse = body.path("inferenceConfig").path("maxTokens");
+        if (converse.isNumber()) most = Math.max(most, converse.asInt());
+        return most;
+    }
+
+    /** Every completion limit the request carries, held to {@code allowed}. */
+    static void limitTo(ObjectNode body, int allowed) {
+        for (String f : LIMITS) if (body.path(f).isNumber() && body.path(f).asInt() > allowed) body.put(f, allowed);
+        if (body.path("inferenceConfig").path("maxTokens").isNumber() && body.path("inferenceConfig").path("maxTokens").asInt() > allowed)
+            ((ObjectNode) body.get("inferenceConfig")).put("maxTokens", allowed);
+    }
+
+    /**
+     * The request of this thread in flight ends {@code how}: for {@link Ceiling.Ended#UNKNOWN} (it went out and nothing said what it
+     * cost: no answer, a broken connection, an answer without usage, an error after generation began) counted at its most.
+     */
+    private void settleOpen(Ceiling.Ended how) {
+        Ceiling.Entry e = inFlight.get();
+        if (e == null) return;
+        inFlight.remove();
+        Ceiling c = ceiling;
+        if (c == null || e.settled()) return;
+        c.settle(e, how, 0);
+        if (how == Ceiling.Ended.UNKNOWN && e.most() > 0)
+            log.info("the run's ceiling: a call's cost did not come back; its worst case, ${}, is counted as spent", String.format(Locale.ROOT, "%.4f", e.most()));
+    }
+
+    /** The answer to the request of this thread in flight says nothing was generated: it is not counted. */
+    private void generatedNothing() { settleOpen(Ceiling.Ended.NOTHING_GENERATED); }
+
+    /**
+     * Whether an answer says nothing was generated: any status but a 2xx, except a server error whose body says the model's own output
+     * would not parse (llama.cpp's 500 on a malformed tool call), which comes after the model wrote.
+     */
+    static boolean nothingGenerated(int status, String body) {
+        if (status / 100 == 2) return false;
+        return !(status >= 500 && looksLikeToolCallParseError(body));
+    }
+
+    /** The gate the Claude, OpenAI and Bedrock clients send each request of this drive through: {@link #sending}. */
+    private final SendGate gate = new SendGate() {
+        @Override public String sending(String body) { return DriveClient.this.sending(body); }
+        @Override public void generatedNothing() { DriveClient.this.generatedNothing(); }
+    };
+
+    /**
+     * The prices the ceiling bounds a call by: every prompt token at the dearer of input and a cache write (a write can be billed above
+     * input: the fourth saved price; on the Claude API with none saved, twice the input price, an over-count that keeps the bound true),
+     * and the output price. Null for a model whose calls cost nothing.
+     */
+    private double[] boundPrices() {
+        double[] p = ceilingPrices;
+        if (p == null) return null;
+        return new double[]{Math.max(p[0], writePrice(p)), p[1]};
+    }
+
+    /** What a token written to the host's prompt cache costs: the fourth saved price; on the Claude API with none, twice the input price. */
+    private double writePrice(double[] p) { return writePrice(p, claude != null); }
+
+    static double writePrice(double[] p, boolean claudeApi) { return p.length > 3 ? p[3] : claudeApi ? 2 * p[0] : p[0]; }
+
+    /** The completion limit the last call of this drive was sent with: the one asked for, or lower under a ceiling. */
+    private volatile int lastMaxTokens;
+    public int lastMaxTokens() { return lastMaxTokens; }
+
+    /**
+     * The prompt's tokens as counted before a call, on the safe side: three ASCII characters to a token (code and paths are denser than
+     * prose, so three is the safe side of the usual four) and two tokens for every other character (a character of Japanese, Chinese or
+     * Korean is about one token or more); once this server has counted a request, also its own ratio of characters to tokens with a
+     * tenth more; the larger of the two.
+     */
+    static long promptTokensAsCounted(String text, double countedCharsPerToken) {
+        long ascii = 0, other = 0;
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            if (cp < 128) ascii++; else other++;
+            i += Character.charCount(cp);
+        }
+        long tokens = (long) Math.ceil(ascii / 3.0) + 2 * other;
+        if (countedCharsPerToken > 0) tokens = Math.max(tokens, (long) Math.ceil(text.length() / countedCharsPerToken * 1.1));
+        return tokens;
+    }
+
+    /** After a call: what it cost, the host's own figure where the answer carries one, else its tokens at the prices. */
+    private void spentUnderCeiling(JsonNode u) {
+        Ceiling c = ceiling;
+        if (c == null || u == null || !u.isObject()) return;   // no usage: the request stays open, and is counted at its most when it closes
+        long prompt = u.path("prompt_tokens").asLong(0);
+        if (prompt > 0 && lastRequestChars > 0) countedCharsPerToken = (double) lastRequestChars / prompt;
+        double[] p = ceilingPrices;
+        double dollars;
+        if (p == null) dollars = 0;
+        else if (u.path("cost").isNumber()) dollars = u.path("cost").asDouble();
+        else {
+            long cached = Math.max(u.path("cache_read_input_tokens").asLong(0), u.path("prompt_tokens_details").path("cached_tokens").asLong(0));
+            long written = Math.max(0, u.path("cache_creation_input_tokens").asLong(0));   // within prompt_tokens, as the Claude client counts them
+            double cacheRead = p.length > 2 ? p[2] : p[0];
+            dollars = (Math.max(0, prompt - cached - written) * p[0] + cached * cacheRead + written * writePrice(p)
+                    + Math.max(0, u.path("completion_tokens").asLong(0)) * p[1]) / 1e6;
+        }
+        Ceiling.Entry e = inFlight.get();
+        if (e == null) { c.spend(dollars); return; }   // an answer of no request this drive sent under the ceiling: counted all the same
+        inFlight.remove();
+        c.settle(e, Ceiling.Ended.COUNTED, dollars);
+    }
     /** The effort this drive sends, or null when the model's own default is left alone. */
     public String effort() { return effort; }
     /** Tests set this to say whether the drive has a thinking switch; null asks the host. */
@@ -464,10 +652,89 @@ public final class DriveClient {
      *  guessing HIGH overflows the window mid-run, and only one of those is recoverable. */
     private static final int FALLBACK_CTX = 8192;
 
+    /** Whether the last {@link #contextWindow} was the fallback, assumed because no server reported one: a later ask may learn it. */
+    private volatile boolean windowAssumed;
+    public boolean contextWindowAssumed() { return windowAssumed; }
+
+    /** Tests: CODEZAIKU_CTX is not read, so that a window is asked of the stand-in (the test task sets the setting for every test). */
+    public static volatile boolean WINDOW_SETTING_IGNORED_FOR_TESTS;
+
+    /** How long one probe of a /props page waits. Tests shorten it. */
+    static volatile Duration PROPS_LIMIT = Duration.ofSeconds(10);
+
+    /** True while the window is asked on the way into a job that calls the model anyway: a probe may then load the model. */
+    private volatile boolean loadingForJob;
+
+    /** The window, asked on the way into a job (the work loop): as {@link #contextWindow}, and a server that loads its model on demand may be made to load it. */
+    public int contextWindowForJob() {
+        loadingForJob = true;
+        try { return contextWindow(); } finally { loadingForJob = false; }
+    }
+
+    /**
+     * How many requests at once the server says it serves (llama.cpp's {@code /props}: {@code total_slots}), as read when its properties
+     * were asked; null when it said nothing, or was not asked.
+     */
+    private volatile Integer servesAtOnce;
+
+    /** The window read ahead of the job's loop ({@link #readServer}), taken once by the next ask of the window: the same request, earlier. */
+    private volatile Integer readAhead;
+    private volatile boolean readAheadAssumed;
+
+    /**
+     * How many requests at once the server says it serves, asked in a way that loads no model: its {@code /props} page, which a llama.cpp
+     * server answers and a server that loads models on demand refuses without loading one. Only for a job that asked for the server's own
+     * number ({@code auto}); null where it does not say, and for the APIs that have no such page.
+     */
+    public Integer serverSaysAtOnce() {
+        if (bedrock != null || claude != null || openai != null) return null;
+        if (servesAtOnce == null) propsAt(baseUrl + "/props", null, null, null);
+        return servesAtOnce;
+    }
+
+    /**
+     * For a job that holds every place of its server's count while its number is not known: what the server says once the job's model is
+     * loaded. The window is read ahead as the job's loop reads it first ({@link #readServer}: no request more); where the window is the
+     * setting's, which asks the server nothing, its properties are asked the way the loop would ask them, which may load the model.
+     */
+    public Integer learnAtOnce() {
+        if (servesAtOnce != null || bedrock != null || claude != null || openai != null) return servesAtOnce;
+        boolean set = !WINDOW_SETTING_IGNORED_FOR_TESTS && Config.getInt("CODEZAIKU_CTX", 0) > 0;
+        if (!set) readServer();
+        else {
+            loadingForJob = true;
+            try { fromLlamaCppProps(); } catch (RuntimeException e) { /* it does not say */ } finally { loadingForJob = false; }
+        }
+        return servesAtOnce;
+    }
+
+    /**
+     * Asks the server what the job's loop would ask it first (its window, and with it how many requests at once it serves), now: for a job
+     * that holds every place of its server's count and learns the server's number. The loop's own ask then takes this answer, so the
+     * server is asked nothing it would not have been asked, in the same order. A server that cannot be asked now is left to the loop, which
+     * says so as before.
+     */
+    public void readServer() {
+        if (readAhead != null) return;
+        try {
+            int n = contextWindowForJob();
+            readAheadAssumed = windowAssumed;
+            readAhead = n;
+        } catch (RuntimeException e) {
+            // the loop asks again, and fails as it always did
+        }
+    }
+
+    /** How many requests at once the server said it serves; null when it said nothing. */
+    public Integer servesAtOnce() { return servesAtOnce; }
+
     public int contextWindow() {
+        Integer ahead = readAhead;
+        if (ahead != null) { readAhead = null; windowAssumed = readAheadAssumed; return ahead; }
+        windowAssumed = false;
         // An explicit setting wins: the operator knows what they launched the server with, and a
         // server's self-report can be the model's maximum rather than the context it was started with.
-        int forced = Config.getInt("CODEZAIKU_CTX", 0);
+        int forced = WINDOW_SETTING_IGNORED_FOR_TESTS ? 0 : Config.getInt("CODEZAIKU_CTX", 0);
         if (forced > 0) return forced;
         // Bedrock has no way to ask a model for its window: a setting, or what is known of the model's family
         if (bedrock != null) return Bedrock.contextWindow(model, Config.getInt("CODEZAIKU_BEDROCK_CONTEXT", 0));
@@ -511,6 +778,7 @@ public final class DriveClient {
         }
         log.warn("no server reported a context window at {} — assuming {}. Set CODEZAIKU_CTX if your "
                 + "server's window differs; too small only costs an early compaction.", baseUrl, FALLBACK_CTX);
+        windowAssumed = true;
         return FALLBACK_CTX;
     }
 
@@ -558,32 +826,54 @@ public final class DriveClient {
 
     /** llama.cpp: {@code /props → default_generation_settings.n_ctx}. The most accurate source. */
     Integer fromLlamaCppProps() {
-        try {
-            Integer n = propsAt(baseUrl + "/props");
-            if (n != null) return n;
-            // llama-swap routes by model name and answers /props with "no model id could be identified"; the upstream
-            // server's own properties are at /upstream/<model>/props (every `model serve install` sits behind llama-swap,
-            // and the fallback of 8192 had the loop compacting at a quarter of the real window, 2026-09-14)
-            if (model != null && !model.isBlank()) {
-                String upstream = baseUrl + "/upstream/" + URLEncoder.encode(model, StandardCharsets.UTF_8).replace("+", "%20") + "/props";
-                n = propsAt(upstream);
-                if (n != null) { log.info("context window {} (from llama-swap's upstream /props for {})", n, model); return n; }
-                // llama-swap loads a model on its first request: before that the upstream has no /props, and a run that asked then
-                // assumed 8192 and compacted at a twelfth of the real window (2026-10-04). One request of one token loads it.
-                if (looksLikeLlamaSwap() && warmUp()) {
-                    n = propsAt(upstream);
-                    if (n != null) { log.info("context window {} (from llama-swap's upstream /props for {}, after loading it)", n, model); return n; }
-                }
-            }
-            return null;
-        } catch (Exception e) {
-            // not fatal on its own: the window is not known, and the request that follows says what failed, at which address
-            return null;
+        String[] said = new String[1];
+        boolean[] ended = new boolean[1];
+        Integer n = propsAt(baseUrl + "/props", said, null, ended);
+        if (n != null) return n;
+        // where dev's look ended, this one ends: a server that did not answer at all (nothing listens, the address is blackholed, it did
+        // not answer in time), a 200 page that is not the server's properties, an address that is no URI. One probe, nothing after it
+        if (ended[0]) return null;
+        // llama-swap routes by model name and answers /props with "no model id could be identified"; the upstream
+        // server's own properties are at /upstream/<model>/props (every `model serve install` sits behind llama-swap,
+        // and the fallback of 8192 had the loop compacting at a quarter of the real window, 2026-09-14)
+        if (model == null || model.isBlank()) return null;
+        String upstream = baseUrl + "/upstream/" + URLEncoder.encode(model, StandardCharsets.UTF_8).replace("+", "%20") + "/props";
+        boolean[] timedOut = new boolean[1], upstreamEnded = new boolean[1];
+        n = propsAt(upstream, null, timedOut, upstreamEnded);
+        if (n != null) { log.info("context window {} (from llama-swap's upstream /props for {})", n, model); return n; }
+        // llama-swap loads a model on its first request: before that the upstream has no /props (2026-10-04), or its /upstream route
+        // starts the model and holds the request while it loads, past this probe's limit. One request of one token loads the model,
+        // and waits as long as a load takes. Dev's way, kept as dev has it: an upstream page that answered without a window, and a
+        // server that shows itself to be llama-swap by its /running page, is loaded at any address (a person's own server reached by a
+        // public name is theirs). The two ways added since (an upstream probe that ran out of time, which used to end the look and
+        // assume 8192 for a 98,304-token window, a 27B on 2026-12-05; a proxy known by its /props page alone) load only a server on this
+        // machine or its own network, and only on the way into a job that calls the model anyway (contextWindowForJob): doctor and the
+        // other commands that only look load nothing those ways.
+        boolean devWay = !upstreamEnded[0] && looksLikeLlamaSwap(null, true);
+        boolean newWay = !devWay && loadingForJob && ownNetwork() && (timedOut[0] || looksLikeLlamaSwap(said[0], false));
+        if ((devWay || newWay) && warmUp()) {
+            n = propsAt(upstream, null, null, null);
+            if (n != null) { log.info("context window {} (from llama-swap's upstream /props for {}, after loading it)", n, model); return n; }
         }
+        return null;
     }
 
-    /** Whether the server is llama-swap: its /props answers with its own name, and it serves /running. */
-    private boolean looksLikeLlamaSwap() {
+    /** Tests: whether the drive's address is taken for this machine or its own network; null reads the address. */
+    static volatile Boolean OWN_NETWORK_FOR_TESTS;
+
+    /** Whether the drive is on this machine or its own network, and none of the metered APIs. */
+    private boolean ownNetwork() {
+        Boolean forced = OWN_NETWORK_FOR_TESTS;
+        return forced != null ? forced : Ceiling.ownNetwork(baseUrl) && !SavedModels.hosted(baseUrl);
+    }
+
+    /**
+     * Whether the server is llama-swap: it serves /running, or its own /props answers in its words ({@code said}, the base /props
+     * body: "no model id could be identified", or its name).
+     */
+    private boolean looksLikeLlamaSwap(String said, boolean askRunning) {
+        if (said != null && (said.contains("llama-swap") || said.contains("no model id could be identified"))) return true;
+        if (!askRunning) return false;
         try {
             HttpRequest req = auth(HttpRequest.newBuilder(URI.create(baseUrl + "/running"))).timeout(Duration.ofSeconds(10)).GET().build();
             HttpResponse<String> resp = send(req);
@@ -598,26 +888,63 @@ public final class DriveClient {
             ObjectNode one = json.createObjectNode().put("model", model);
             one.putArray("messages").addObject().put("role", "user").put("content", "hi");
             one.put("max_tokens", 1);
-            String body = routed(json.writeValueAsString(one));   // a router is told which providers to leave out, on this one token too
+            try {
+            String body = routed(json.writeValueAsString(one));   // a router is told which providers to leave out, on this one token too; held to a ceiling as any call
             HttpRequest req = auth(HttpRequest.newBuilder(URI.create(baseUrl + "/v1/chat/completions"))).timeout(Duration.ofMinutes(10))
                     .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body)).build();
             HttpResponse<String> resp = send(req);
+            if (nothingGenerated(resp.statusCode(), resp.body())) generatedNothing();
             boolean ok = resp.statusCode() == 200 && resp.body().contains("\"choices\"");
+            if (ok) {
+                try {
+                    JsonNode u = json.readTree(resp.body()).path("usage");
+                    spentUnderCeiling(u);
+                    long[] acc = COUNT.get();   // the job's tokens too, as its spend is: the one token that loaded its model
+                    if (acc != null && u.isObject()) { acc[0] += u.path("prompt_tokens").asLong(0); acc[3] += u.path("completion_tokens").asLong(0); }
+                } catch (Exception unread) { /* no usage to count */ }
+            }
             log.info("the model server loads {} on demand: a one-token request {} in {} s", model, ok ? "loaded it" : "did not load it (" + resp.statusCode() + ")", (System.currentTimeMillis() - t0) / 1000);
             return ok;
+            } finally { settleOpen(Ceiling.Ended.UNKNOWN); }
         } catch (Exception e) {
             log.info("the model server loads {} on demand: the one-token request failed ({})", model, e.getMessage());
             return false;
         }
     }
 
-    /** {@code default_generation_settings.n_ctx} from a llama.cpp /props page at {@code url}, or null. */
-    private Integer propsAt(String url) throws Exception {
-        HttpRequest req = auth(HttpRequest.newBuilder(URI.create(url))).timeout(Duration.ofSeconds(10)).GET().build();
-        HttpResponse<String> resp = send(req);
-        if (resp.statusCode() != 200) return null;
-        JsonNode n = json.readTree(resp.body()).path("default_generation_settings").path("n_ctx");
-        return n.isInt() ? n.asInt() : null;
+    /**
+     * {@code default_generation_settings.n_ctx} from a llama.cpp /props page at {@code url}, or null: for any answer without it, and when
+     * the page could not be asked. {@code said}: where the body of a page that gave none is put, when not null; {@code timedOut}: set when
+     * the probe ran out of time; {@code ended}: set where dev's look ended (its probe threw): nothing answered at all (no answer in time,
+     * or no connection), the address is no URI, or a 200 page could not be read as the server's properties.
+     */
+    private Integer propsAt(String url, String[] said, boolean[] timedOut, boolean[] ended) {
+        HttpResponse<String> resp;
+        try {
+            resp = send(auth(HttpRequest.newBuilder(URI.create(url))).timeout(PROPS_LIMIT).GET().build());
+        } catch (HttpTimeoutException e) {
+            if (timedOut != null) timedOut[0] = true;
+            if (ended != null) ended[0] = true;
+            return null;
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (ended != null) ended[0] = true;
+            return null;
+        } catch (RuntimeException e) {
+            if (ended != null) ended[0] = true;   // an address that is no URI: not fatal, and the request that follows says what failed
+            return null;
+        }
+        if (resp.statusCode() != 200) { if (said != null) said[0] = resp.body(); return null; }
+        try {
+            JsonNode props = json.readTree(resp.body());
+            JsonNode slots = props.path("total_slots");
+            if (slots.isInt() && slots.asInt() > 0) servesAtOnce = slots.asInt();   // how many requests at once it serves
+            JsonNode n = props.path("default_generation_settings").path("n_ctx");
+            return n.isInt() ? n.asInt() : null;   // the server's properties, with or without a window
+        } catch (IOException | RuntimeException e) {
+            if (ended != null) ended[0] = true;   // a 200 page that is not the server's properties
+            return null;
+        }
     }
 
     /** Ollama: {@code /api/show → model_info["<family>.context_length"]}, keyed by model family. */
@@ -759,6 +1086,60 @@ public final class DriveClient {
         return claude != null;
     }
 
+    /**
+     * The drives (address and model) whose chat template takes thinking off only with its own level "off" beside
+     * {@code enable_thinking: false}, and raises on any other level there, the server's own included. A model released on 2026-12-04
+     * has such a template: llama.cpp answers HTTP 500 "Conflicting thinking settings: enable_thinking=false with reasoning_effort=low"
+     * to every no-thinking request when the server was started with a level (as the 27B's servers are started), and CodeZaiku sent
+     * {@code enable_thinking: false} alone. Learnt from that refusal, once for a drive in this process: the request is sent again
+     * with the level "off", and every later request of the drive that switches thinking off says it. The template's text is not
+     * read for it: words that name "off" cannot tell a template that takes it from one that names it to refuse it.
+     */
+    private static final Set<String> OFF_LEVEL = ConcurrentHashMap.newKeySet();
+
+    /** Tests: forget which drives take thinking off only with the level "off". */
+    public static void forgetOffLevel() { OFF_LEVEL.clear(); }
+
+    private String offLevelKey() { return baseUrl + "\n" + model; }
+
+    /** Whether a model server's error is a chat template refusing thinking off beside a level other than "off" (llama.cpp's HTTP 500). */
+    public static boolean refusesThinkingOffAtThatLevel(int status, String said) {
+        return status == 500 && said != null && said.contains("Conflicting thinking settings") && said.contains("enable_thinking=false");
+    }
+
+    /** Whether a request switches the thinking off: its template settings say {@code enable_thinking: false}. */
+    private static boolean switchesThinkingOff(JsonNode body) {
+        JsonNode on = body.path("chat_template_kwargs").path("enable_thinking");
+        return on.isBoolean() && !on.asBoolean();
+    }
+
+    /**
+     * A request that switches thinking off, of a drive whose template takes that only with the level "off" ({@link #OFF_LEVEL}): it
+     * says "off", in place of a level set for the drive in CODEZAIKU_DRIVE_TEMPLATE_KWARGS too (such a template refuses that level
+     * beside thinking off; the drive's turns that think keep it). Any other request, of any other drive, is left as it is.
+     */
+    private boolean offLevel(ObjectNode body) {
+        if (!OFF_LEVEL.contains(offLevelKey()) || !switchesThinkingOff(body)) return false;
+        ((ObjectNode) body.get("chat_template_kwargs")).put("reasoning_effort", "off");
+        return true;
+    }
+
+    /**
+     * The model server refused a request that switches thinking off because its chat template takes that only with its level "off"
+     * ({@link #refusesThinkingOffAtThatLevel}): remembered for the drive. True: ask again, once; the request then says "off". A
+     * hosted API, a request that said "off" already and any other error are left as they were.
+     */
+    private boolean learnOffLevel(ObjectNode body, int status, String said) {
+        if (!refusesThinkingOffAtThatLevel(status, said) || !switchesThinkingOff(body)) return false;
+        if (bedrock != null || claude != null || openai != null || hostedApi()) return false;
+        String level = body.path("chat_template_kwargs").path("reasoning_effort").asText("");
+        if (level.equals("off")) return false;
+        if (OFF_LEVEL.add(offLevelKey()))
+            log.info("the model at {} ({}) refused thinking off beside {}: its chat template takes thinking off only with its level \"off\"; every request of it that switches thinking off says \"off\" from now on",
+                    baseUrl, model, level.isEmpty() ? "the server's own reasoning_effort" : "reasoning_effort \"" + level + "\"");
+        return true;
+    }
+
     /** A 400 that is about tool_choice: the server's own statement that it will not force a tool call. */
     public static boolean refusesForcedToolChoice(String body) {
         if (body == null) return false;
@@ -786,8 +1167,10 @@ public final class DriveClient {
     private ObjectNode chat(ArrayNode messages, ArrayNode tools, int maxTokens, String wantToolChoice,
                             double temperature, boolean noThink) {
         if (AtEnd.ending()) throw new Aborted();   // the program is ending: a call now would never be answered nor counted
+        lastMaxTokens = maxTokens;   // the limit asked for; under a ceiling, the one each request went with (sending)
         Call c = callOpens();
-        try { return chatCall(messages, tools, maxTokens, wantToolChoice, temperature, noThink); } finally { callCloses(c); }
+        try { return chatCall(messages, tools, maxTokens, wantToolChoice, temperature, noThink); }
+        finally { callCloses(c); settleOpen(Ceiling.Ended.UNKNOWN); }   // a request whose cost never came back: counted at its most
     }
 
     private ObjectNode chatCall(ArrayNode messages, ArrayNode tools, int maxTokens, String wantToolChoice,
@@ -853,6 +1236,7 @@ public final class DriveClient {
                     : body.putObject("chat_template_kwargs");
             kw.put("enable_thinking", false);
         }
+        offLevel(body);   // thinking off, to a template that takes that only with its level "off"
         if (bedrock != null) {
             // Converse is asked for the whole reply at once: a chat shows it when it arrives, not as it is written
             log.info("drive → bedrock {} in {}: {} msgs, max_tokens={}, tools={}, tool_choice={}", model, bedrock.settings().region(), messages.size(), maxTokens, tools == null ? 0 : tools.size(), toolChoice);
@@ -903,7 +1287,8 @@ public final class DriveClient {
             log.info("drive → {} msgs, {} req-chars, max_tokens={}, tools={}, tool_choice={}",
                     messages.size(), payload.length(), maxTokens,
                     tools == null ? 0 : tools.size(), toolChoice);
-            HttpRequest req = chatRequest(callLimit(maxTokens, payload.length()), payload);
+            Duration limit = callLimit(maxTokens, payload.length());
+            HttpRequest req = chatRequest(limit, payload);
             long sentAt = System.nanoTime();
             // Retry a 5xx: llama.cpp (--jinja) returns HTTP 500 when the MODEL emits a malformed tool call
             // (bad JSON args — an unescaped quote/newline), and that's the model's sampling, not a real
@@ -911,6 +1296,9 @@ public final class DriveClient {
             // tool call must NOT abort the run — the loop also catches, as a backstop.)
             // A 429 is waited out for as long as retry-after says (a hosted API's rate limit), up to six times.
             HttpResponse<String> resp = send(req);
+            if (nothingGenerated(resp.statusCode(), resp.body())) generatedNothing();
+            // the template refused thinking off beside a level other than its "off": asked again at once with it, never retried as it was
+            if (learnOffLevel(body, resp.statusCode(), resp.body())) return chat(messages, tools, maxTokens, wantToolChoice, temperature, noThink);
             for (int attempt = 2, waited = 0; (attempt <= 4 && resp.statusCode() >= 500) || (waited < 6 && limited(resp)); attempt++) {
                 String b = resp.body();
                 long ms = 300L;
@@ -919,8 +1307,10 @@ public final class DriveClient {
                         b.length() > 200 ? b.substring(0, 200) : b);
                 try { Thread.sleep(ms); } catch (InterruptedException stopped) { throw new Aborted(); }
                 stopIfAborted();
+                req = chatRequest(limit, payload);   // a request of its own: held to the ceiling and counted on its own
                 sentAt = System.nanoTime();
                 resp = send(req);
+                if (nothingGenerated(resp.statusCode(), resp.body())) generatedNothing();
             }
             if (resp.statusCode() == 400 && "required".equals(toolChoice) && refusesForcedToolChoice(resp.body())) {
                 // The server will not force a tool call for this model. It said so; from here every request asks with "auto",
@@ -931,6 +1321,7 @@ public final class DriveClient {
                 return chat(messages, tools, maxTokens, wantToolChoice, temperature, noThink);
             }
             if (resp.statusCode() != 200) {
+                notServedAtThePrice(resp.statusCode(), resp.body());   // nobody at or under the ceiling's prices
                 notServed(resp.statusCode(), resp.body());   // the router's own word that nobody it may use is left, said in CodeZaiku's words
                 // RECOVERY (A): a 5xx whose body says the MODEL's tool call wouldn't parse is a known
                 // llama.cpp --jinja bug (ggml-org #20359/#22948): the grammar tool-call parser emits/rejects
@@ -1004,6 +1395,7 @@ public final class DriveClient {
         SESSION_CACHE_READ_TOKENS.addAndGet(cacheRead);
         SESSION_CACHE_WRITTEN_TOKENS.addAndGet(cacheWritten);
         SESSION_PROMPT_TOKENS.addAndGet(u.path("prompt_tokens").asLong(0));
+        spentUnderCeiling(u);
         long[] acc = COUNT.get();
         if (acc != null) {
             // an OpenAI-style server says what it read from its cache under prompt_tokens_details
@@ -1081,9 +1473,45 @@ public final class DriveClient {
      * field {@code provider.ignore} (a provider's slug covers each of its variants and regions). Every body this client sends for a
      * completion passes here, whichever path made it (a turn, its stream, a decision, the recovery of a malformed call, the one token
      * that loads a model), so no request reaches the router without it. When the router's own list says that nobody else serves the
-     * model, the request is not sent at all ({@link NotServed}). Any other host's body is not read.
+     * model, the request is not sent at all ({@link NotServed}). Any other host's body is not read. Last, under a ceiling, the body
+     * as it now goes is held to it ({@link #sending}): every caller sends what this gives at once.
      */
-    String routed(String payload) throws IOException { return routed(baseUrl, payload, model); }
+    String routed(String payload) throws IOException { return sending(withMaxPrice(routed(baseUrl, payload, model))); }
+
+    /**
+     * A run with a ceiling, through OpenRouter: the request carries the saved prices as {@code provider.max_price} (dollars per million
+     * prompt and completion tokens), beside what the provider object already says. The router serves a model through several providers
+     * at different prices, and one that charges more than the saved prices would make the most a call can cost, as worked out before
+     * it, too low; with the field the router sends the request to a provider at those prices or under, or to none ("Max Price", OpenRouter's
+     * provider-routing page). Any other host, and a run without a ceiling, is sent the body as it was.
+     */
+    private String withMaxPrice(String payload) throws IOException {
+        Ceiling c = ceiling;
+        double[] p = ceilingPrices;
+        if (c == null || p == null || !openRouter()) return payload;
+        JsonNode read;
+        try { read = JSON.readTree(payload); } catch (IOException notJson) { return payload; }
+        if (read == null || !read.isObject()) return payload;
+        ObjectNode body = (ObjectNode) read;
+        ObjectNode provider = body.path("provider").isObject() ? (ObjectNode) body.get("provider") : body.putObject("provider");
+        provider.putObject("max_price").put("prompt", p[0]).put("completion", p[1]);
+        return JSON.writeValueAsString(body);
+    }
+
+    /**
+     * The router's refusal of a request that carried {@code max_price}: no provider at or under the saved prices took it. Said as that
+     * ({@link NotServed}); nothing for any other answer, or a request that carried no such price.
+     */
+    void notServedAtThePrice(int status, String body) {
+        if (ceiling == null || ceilingPrices == null || !openRouter() || (status != 400 && status != 404) || body == null) return;
+        String said = body;
+        try { JsonNode m = JSON.readTree(body).path("error").path("message"); if (m.isTextual()) said = m.asText(); } catch (IOException | RuntimeException notJson) { /* as it came */ }
+        // only an answer that speaks of the price is the price's refusal: every other 400 or 404 (a context too long among them, which
+        // the loop sends again smaller) goes where it went before there was a ceiling
+        if (!said.toLowerCase(Locale.ROOT).contains("price")) return;
+        throw new NotServed("no provider at or under the saved prices served this call ($" + SavedModels.Entry.trim(ceilingPrices[0]) + " in, $"
+                + SavedModels.Entry.trim(ceilingPrices[1]) + " out per million tokens; the router said: " + (said.length() > 300 ? said.substring(0, 300) + "…" : said.strip()) + ")");
+    }
 
     /** The same for a body a caller writes as text and sends itself, to {@code url}; {@code model} when the body names none. */
     public static String routed(String url, String payload, String model) throws IOException {
@@ -1298,8 +1726,9 @@ public final class DriveClient {
      */
     public String classify(ArrayNode messages, int maxTokens) {
         if (AtEnd.ending()) return "";   // as a decision that failed
+        lastMaxTokens = maxTokens;   // the limit asked for; under a ceiling, the one each request went with (sending)
         Call c = callOpens();
-        try { return classifyCall(messages, maxTokens); } finally { callCloses(c); }
+        try { return classifyCall(messages, maxTokens); } finally { callCloses(c); settleOpen(Ceiling.Ended.UNKNOWN); }
     }
 
     private String classifyCall(ArrayNode messages, int maxTokens) {
@@ -1310,16 +1739,19 @@ public final class DriveClient {
         // CODEZAIKU_TEMP=none: the model rejects any temperature (the hosted Claude models do), here as in chat()
         if (!"none".equalsIgnoreCase(Config.get("CODEZAIKU_TEMP"))) body.put("temperature", 0.0);
         body.putObject("chat_template_kwargs").put("enable_thinking", false);
+        offLevel(body);   // to a template that takes thinking off only with its level "off"
         body.put("stream", false);
         if (bedrock != null) {
             try {
                 ObjectNode msg = accept(bedrock.chat(model, body, driveTimeout()), "bedrock");
                 String content = msg.path("content").asText("");
                 return content.isBlank() ? msg.path("reasoning_content").asText("") : content;
-            } catch (RuntimeException e) { log.warn("classify() failed against bedrock: {}", e.getMessage()); return ""; }
+            } catch (Ceiling.Reached e) { throw e; }   // not made: the run ends at its ceiling
+            catch (RuntimeException e) { log.warn("classify() failed against bedrock: {}", e.getMessage()); return ""; }
         }
         if (openai != null) {
             try { return accept(openai.chat(model, body, driveTimeout()), "openai").path("content").asText(""); }
+            catch (Ceiling.Reached e) { throw e; }   // not made: the run ends at its ceiling
             catch (RuntimeException e) { log.warn("classify() failed against openai: {}", e.getMessage()); return ""; }
         }
         if (hostedApi()) hostedShape(body, baseUrl);
@@ -1327,7 +1759,8 @@ public final class DriveClient {
             try {
                 ObjectNode msg = accept(claude.chat(model, body, driveTimeout(), null, null), "claude");
                 return msg.path("content").asText("");
-            } catch (RuntimeException e) { log.warn("classify() failed against the Claude API: {}", e.getMessage()); return ""; }
+            } catch (Ceiling.Reached e) { throw e; }   // not made: the run ends at its ceiling
+            catch (RuntimeException e) { log.warn("classify() failed against the Claude API: {}", e.getMessage()); return ""; }
         }
         try {
             String payload = json.writeValueAsString(body);
@@ -1338,6 +1771,8 @@ public final class DriveClient {
                     .POST(HttpRequest.BodyPublishers.ofString(routed(payload))).build();
             long sentAt = System.nanoTime();
             HttpResponse<String> resp = send(req);
+            if (nothingGenerated(resp.statusCode(), resp.body())) generatedNothing();
+            if (learnOffLevel(body, resp.statusCode(), resp.body())) return classifyCall(messages, maxTokens);   // asked again at once with the level "off"
             if (resp.statusCode() != 200) {
                 String nobody = nobodyServes(baseUrl, model, resp.statusCode(), resp.body());
                 if (nobody != null) { log.warn("classify: {}", nobody); return ""; }
@@ -1351,6 +1786,7 @@ public final class DriveClient {
             // A decision's tokens are the job's tokens too: counted like a turn's (they were not, so an overseer's plan and reviews, all
             // decisions, had no cost on the model line or in the ledger, 2026-10-18)
             answered();
+            spentUnderCeiling(parsed.path("usage"));
             { JsonNode u = parsed.path("usage"); long[] acc = COUNT.get();
               if (acc != null && u.isObject()) { acc[0] += u.path("prompt_tokens").asLong(0); acc[1] += u.path("prompt_tokens_details").path("cached_tokens").asLong(0); acc[3] += u.path("completion_tokens").asLong(0); }
               if (!u.isObject()) unreportedForJob(); }   // no figure from the server: nothing counted, and the job knows one is missing
@@ -1366,6 +1802,8 @@ public final class DriveClient {
             log.warn("the model server did not finish a no-thinking call within {} s; the next call waits up to {} s", lastCallLimit == null ? "?" : lastCallLimit.toSeconds(),
                     callLimit(driveTimeout(), driveTimeoutMax(), generatedPerSecond, promptPerSecond, maxTokens, 0, timeoutsInARow).toSeconds());
             return "";
+        } catch (Ceiling.Reached e) {
+            throw e;   // not made: the run ends at its ceiling
         } catch (NotServed e) {
             // nothing was sent: a decision has no answer, and the job's next turn says why in the person's words
             log.warn("classify: {}", e.getMessage());
@@ -1450,8 +1888,9 @@ public final class DriveClient {
             body.put("stream", false);
             HttpRequest req = askWhoServes(auth(HttpRequest.newBuilder(URI.create(baseUrl + "/v1/chat/completions"))))
                     .timeout(driveTimeout()).header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(routed(json.writeValueAsString(body)))).build();   // with the router's list too: this request went without one before
+                    .POST(HttpRequest.BodyPublishers.ofString(routed(json.writeValueAsString(body)))).build();   // with the router's list too: this request went without one before; a request of its own under a ceiling
             HttpResponse<String> resp = send(req);
+            if (nothingGenerated(resp.statusCode(), resp.body())) generatedNothing();
             if (resp.statusCode() != 200) {
                 log.warn("recovery re-request returned HTTP {} — cannot salvage", resp.statusCode());
                 return null;
@@ -1466,6 +1905,8 @@ public final class DriveClient {
             if (synth != null) log.info("recovered malformed tool call via text-mode re-request");
             else log.warn("recovery re-request succeeded (HTTP 200) but no tool call salvaged from prose");
             return synth;
+        } catch (Ceiling.Reached e) {
+            throw e;   // not made: the run ends at its ceiling
         } catch (Exception e) {
             log.warn("tool-call recovery attempt failed: {}", e.toString());
             return null;
@@ -1532,11 +1973,18 @@ public final class DriveClient {
         Consumer<String> sink = piece -> { shown.append(piece); screen.accept(piece); };
         try {
             HttpRequest req = chatRequest(driveTimeout(), payload);
-            HttpResponse<InputStream> resp =
-                    http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            HttpResponse<InputStream> resp;
+            long t0 = System.nanoTime();
+            try { resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream()); }   // it returns once the answer's headers are in
+            catch (IOException e) {
+                SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000);
+                settleOpen(SendGate.neverReached(e) ? Ceiling.Ended.NOTHING_GENERATED : Ceiling.Ended.UNKNOWN);   // under a ceiling: settled now
+                throw e;
+            }
             if (resp.statusCode() != 200) {
                 String said;
                 try (InputStream in = resp.body()) { said = new String(in.readNBytes(4096), StandardCharsets.UTF_8); }
+                if (nothingGenerated(resp.statusCode(), said)) generatedNothing();
                 if (resp.statusCode() / 100 == 4 && payload.contains("\"stream_options\"") && said.contains("stream_options")) {
                     streamUsageRefused = true;
                     log.info("the model server does not take stream_options (HTTP {}: {}); its streams are asked for without it", resp.statusCode(), said.length() > 160 ? said.substring(0, 160) : said);
@@ -1659,7 +2107,7 @@ public final class DriveClient {
                 watchdog.interrupt();
                 streamInFlight = null;
             }
-        } catch (NotServed e) {
+        } catch (NotServed | Ceiling.Reached e) {
             throw e;   // nothing was sent, and a plain request would not be sent either
         } catch (Exception e) {
             if (aborted || Thread.currentThread().isInterrupted()) return null;   // stopped by the person: the caller ends the call

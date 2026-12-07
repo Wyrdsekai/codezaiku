@@ -12,12 +12,20 @@ import java.util.concurrent.TimeUnit;
  * discovering the error later at the gate. Honest feedback, not an interceptor — the write still
  * happened; we just report what's wrong.
  *
- * <p>Python ({@code py_compile}) and JS ({@code node --check}) only: these need no project deps.
+ * <p>Python (its own {@code compile}, in memory) and JS ({@code node --check}) only: these need no project deps.
  * Java/Rust/etc. need the build to compile, which the behavior-door gate already runs.
  */
 public final class SyntaxCheck {
     private SyntaxCheck() {
     }
+
+    /** Python's compile of one file, writing nothing: the error as py_compile prints it, exit 1. */
+    static final String COMPILE_ONLY = "import sys, traceback\n"
+            + "try:\n"
+            + "    compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')\n"
+            + "except (SyntaxError, ValueError) as e:\n"
+            + "    sys.stderr.write(''.join(traceback.format_exception_only(type(e), e)))\n"
+            + "    sys.exit(1)\n";
 
     /** Returns "" if clean/unsupported/unavailable, else a cause-first error block to append. */
     public static String check(PathScope scope, String relPath) {
@@ -30,13 +38,16 @@ public final class SyntaxCheck {
         } catch (RuntimeException e) {
             return "";
         }
-        if (!Files.isRegularFile(file)) return "";
+        try { if (!scope.isRegularFile(file)) return ""; }   // by descent (PathScope): the check runs in the sandbox on what stands there
+        catch (RuntimeException e) { return ""; }
 
         List<String> cmd;
         if (lc.endsWith(".py")) {
             Path venvPy = root.resolve(".venv/bin/python");
             String py = Files.isExecutable(venvPy) ? venvPy.toString() : "python3";
-            cmd = List.of(py, "-m", "py_compile", file.toString());
+            // compiled in memory, as py_compile does it, with its message on a syntax error: py_compile writes the compiled file into
+            // __pycache__/ beside the source, which put a folder into the project that nobody asked for (it showed in git status)
+            cmd = List.of(py, "-c", COMPILE_ONLY, file.toString());
         } else if (lc.endsWith(".js") || lc.endsWith(".cjs") || lc.endsWith(".mjs")) {
             cmd = List.of("node", "--check", file.toString());
         } else {

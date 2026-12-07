@@ -22,6 +22,8 @@ import org.codezaiku.drive.ModelPlaces;
 import org.codezaiku.drive.OpenRouterProviders;
 import org.codezaiku.drive.SavedModels;
 import org.codezaiku.drive.Spend;
+import org.codezaiku.exec.Descent;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -79,7 +81,9 @@ public final class Models {
                                                                save a model under a name: an address (or a host word: anthropic, openai,
                                                                openrouter, gemini, nebius, huggingface, deepseek), the id the server
                                                                selects by, dollars per million tokens, a monthly cap
-                          codezaiku model set <name> [--address a] [--model id] [--prices p] [--effort e] [--cap c] [--tier A|B|C] [--note n]
+                          codezaiku model set <name> [--address a] [--model id] [--prices p] [--effort e] [--cap c] [--tier A|B|C] [--jobs n|auto] [--note n]
+                                                               --jobs: how many jobs at once of this model its server takes (auto: as
+                                                               many as the server says; 0: any number); a job past it waits for a place
                           codezaiku model auto [--kind code|review|research|chat] [--tier A|B|C] [--project <dir>] [--wait <minutes>]
                                                                what best judgement would pick for such a job, and why
                           codezaiku model private <project dir> on|off
@@ -263,10 +267,11 @@ public final class Models {
 
     private static int set(String[] a) throws IOException {
         List<String> rest = new ArrayList<>(Arrays.asList(a).subList(1, a.length));
-        String address = opt(rest, "--address"), id = opt(rest, "--model"), prices = opt(rest, "--prices"), effort = opt(rest, "--effort"), cap = opt(rest, "--cap"), note = opt(rest, "--note"), tier = opt(rest, "--tier");
-        if (rest.size() != 1) { System.err.println("usage: codezaiku model set <name> [--address a] [--model id] [--prices p] [--effort e] [--cap dollars] [--tier A|B|C] [--note text]"); return 2; }
-        if (address == null && id == null && prices == null && effort == null && cap == null && note == null && tier == null) { System.err.println("nothing to change: give --address, --model, --prices, --effort, --cap, --tier or --note"); return 2; }
+        String address = opt(rest, "--address"), id = opt(rest, "--model"), prices = opt(rest, "--prices"), effort = opt(rest, "--effort"), cap = opt(rest, "--cap"), note = opt(rest, "--note"), tier = opt(rest, "--tier"), jobs = opt(rest, "--jobs");
+        if (rest.size() != 1) { System.err.println("usage: codezaiku model set <name> [--address a] [--model id] [--prices p] [--effort e] [--cap dollars] [--tier A|B|C] [--jobs n|auto] [--note text]"); return 2; }
+        if (address == null && id == null && prices == null && effort == null && cap == null && note == null && tier == null && jobs == null) { System.err.println("nothing to change: give --address, --model, --prices, --effort, --cap, --tier, --jobs or --note"); return 2; }
         if (!rest.get(0).equalsIgnoreCase(SavedModels.DEFAULT) && SavedModels.get(rest.get(0)) == null) { System.err.println("no saved model named '" + rest.get(0) + "' — `codezaiku model list`"); return 1; }
+        if (jobs != null) SavedModels.putJobs(rest.get(0), jobs);
         System.out.println("now " + SavedModels.put(rest.get(0), address, id, prices, effort, cap, note, tier).line());
         return 0;
     }
@@ -351,9 +356,17 @@ public final class Models {
     /** A project marked private may be read by local models only. */
     private static int priv(String[] a) throws IOException {
         if (a.length < 3 || !(a[2].equals("on") || a[2].equals("off"))) { System.err.println("usage: codezaiku model private <project dir> on|off"); return 2; }
-        Path marker = Path.of(a[1]).toAbsolutePath().normalize().resolve(".codezaiku").resolve("private");
-        if (a[2].equals("on")) { Files.createDirectories(marker.getParent()); Files.writeString(marker, "This project is private: best judgement sends its jobs to local models only.\n"); System.out.println("private: " + marker.getParent().getParent() + " — only local models may read it"); }
-        else { System.out.println(Files.deleteIfExists(marker) ? "no longer private: " + marker.getParent().getParent() : "it was not marked private"); }
+        Path project = Path.of(a[1]).toAbsolutePath().normalize();
+        Path marker = project.resolve(".codezaiku").resolve("private");
+        // the project is a folder jobs write: the marker is written only where no link stands on the way nor at its name (Descent)
+        if (a[2].equals("on")) {
+            if (!Descent.writeNoLinkIn(project, marker, "This project is private: best judgement sends its jobs to local models only.\n".getBytes(StandardCharsets.UTF_8))) {
+                System.err.println("not marked private: " + marker + " could not be written (a link stands on the way to it, or at its name)");
+                return 1;
+            }
+            System.out.println("private: " + project + " — only local models may read it");
+        }
+        else { System.out.println(Descent.deleteIn(project, marker) ? "no longer private: " + project : "it was not marked private"); }
         return 0;
     }
 

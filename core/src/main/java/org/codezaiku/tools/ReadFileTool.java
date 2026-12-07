@@ -82,9 +82,10 @@ public final class ReadFileTool implements Tool {
             lines = Arrays.asList(content.split("\n", -1));
         } else {
             Path f = scope.resolve(rel);
-            if (!Files.exists(f)) return "ERROR: no such file: " + rel;
-            if (Files.isDirectory(f)) return "ERROR: is a directory: " + rel;
-            lines = Files.readAllLines(f);
+            // by descent where commands run in a sandbox: no link a command swapped in since resolve() is followed (PathScope)
+            if (!scope.exists(f)) return "ERROR: no such file: " + rel;
+            if (scope.isDirectory(f)) return "ERROR: is a directory: " + rel;
+            lines = scope.readAllLines(f);
         }
         int total = lines.size();
         int offset = args.path("offset").asInt(0); // 1-based; 0 = from start

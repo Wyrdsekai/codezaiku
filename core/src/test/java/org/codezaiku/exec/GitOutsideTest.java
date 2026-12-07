@@ -100,6 +100,7 @@ class GitOutsideTest {
     void after() throws IOException {
         if (daemon != null) { daemon.descendants().forEach(ProcessHandle::destroyForcibly); daemon.destroyForcibly(); }
         GitOutside.asker(project, null);
+        GitDirGuard.forgetForTests();   // the guard Sandbox.model began here stops: no helper of it runs in a later test
         Sandbox.forTests(null);
         Sandbox.loginForTests(null);
         GitRemotes.personForTests(null);

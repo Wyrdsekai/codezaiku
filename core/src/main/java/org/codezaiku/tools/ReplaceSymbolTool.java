@@ -57,8 +57,8 @@ public final class ReplaceSymbolTool implements Tool {
         String newText = args.path("new_text").asText();
         if (symbol.isEmpty()) return "ERROR: symbol is required";
         Path f = scope.resolve(rel);
-        if (!Files.exists(f)) return "ERROR: no such file: " + rel;
-        String content = Files.readString(f);
+        if (!scope.exists(f)) return "ERROR: no such file: " + rel;
+        String content = scope.readString(f);   // by descent where commands run in a sandbox (PathScope)
 
         List<LspClient.Sym> syms = lsp.symbols(f, content);
         if (syms.isEmpty()) {
@@ -93,7 +93,7 @@ public final class ReplaceSymbolTool implements Tool {
             out.append(lines[i]);
             if (i < lines.length - 1) out.append('\n');
         }
-        Files.writeString(f, out.toString());
+        scope.writeString(f, out.toString());
         scope.recordWrite(rel);
         return "replaced symbol \"" + symbol + "\" (lines " + (sym.startLine() + 1) + "-"
                 + (sym.endLine() + 1) + ") in " + rel + SyntaxCheck.check(scope, rel);

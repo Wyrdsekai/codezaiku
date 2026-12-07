@@ -1,8 +1,8 @@
 package org.codezaiku.drive;
 
 import org.codezaiku.Config;
+import org.codezaiku.exec.Descent;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -50,7 +50,8 @@ public final class Auto {
     public static boolean isPrivate(Path project) {
         if (Config.isOn("CODEZAIKU_AUTO_LOCAL_ONLY", false)) return true;
         if (project == null) return false;
-        try { return Files.exists(project.resolve(".codezaiku").resolve("private")); } catch (Exception e) { return false; }
+        // looked at by descent, no link followed out of the project (Descent): a link a job left there tells it nothing of the person's
+        return Descent.lookIn(project, project.resolve(".codezaiku").resolve("private")) != null;
     }
 
     /** The tier a coding goal needs, read from its words and the project's state: A for a build from nothing, a migration, security, ML or a refactor; B for the rest of maintenance; C for a small, plain change. */

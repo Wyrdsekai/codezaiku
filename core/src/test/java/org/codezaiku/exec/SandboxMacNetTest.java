@@ -2,6 +2,7 @@ package org.codezaiku.exec;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import org.codezaiku.ChildOutput;
 import org.codezaiku.Config;
 import org.codezaiku.tools.PathScope;
 import org.codezaiku.tools.ShellTool;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -80,6 +82,7 @@ class SandboxMacNetTest {
         if (server != null) server.stop(0);
         Sandbox.asker(project, null);
         NetProxy.stopForTests();
+        GitDirGuard.forgetForTests();   // the guard Sandbox.model began here stops: no helper of it runs in a later test
         Sandbox.forTests(null);
         Sandbox.loginForTests(null);
         Sandbox.model(project, false);
@@ -104,6 +107,13 @@ class SandboxMacNetTest {
     }
 
     private String last(List<String> lines) { return lines.get(lines.size() - 1); }
+
+    /** The profile a command's sandbox-exec is given: after the launcher, wherever a lead before it puts it ({@link JobGroup#leading}). */
+    private String profileOf(List<String> cmd) throws IOException {
+        int i = cmd.indexOf("/usr/bin/sandbox-exec");
+        assertTrue(i >= 0 && cmd.get(i + 1).equals("-f"), "sandbox-exec -f <profile>: " + cmd);
+        return Files.readString(Path.of(cmd.get(i + 2)));
+    }
 
     // ── what decides it, and what is said ──────────────────────────────────────────────────────────────────────────
 
@@ -178,8 +188,11 @@ class SandboxMacNetTest {
         Sandbox.model(project, true);
         ProcessBuilder pb = Sandbox.in(project).shell("echo hi");
         List<String> cmd = pb.command();
-        assertEquals(List.of("/usr/bin/sandbox-exec", "-f"), cmd.subList(0, 2), cmd.toString());
-        String profile = Files.readString(Path.of(cmd.get(2)));
+        String profile = profileOf(cmd);
+        if (Programs.find(null, "perl").found())
+            assertTrue(cmd.get(0).endsWith("/perl") && cmd.get(3).endsWith(".launches"),
+                    "macOS gives a job no group: its command leads a process group of its own, recorded where no job writes (JobGroup): " + cmd);
+        else assertEquals("/usr/bin/sandbox-exec", cmd.get(0), cmd.toString());
         assertTrue(profile.contains("(allow network-outbound (remote ip \"localhost:*\"))") && !profile.contains("mDNSResponder"), profile);
         NetProxy.Job job = NetProxy.get().job(project);
         assertEquals(-1, job.pid(), "no keeper: the proxy listens in this process");
@@ -196,14 +209,14 @@ class SandboxMacNetTest {
         assertFalse(again.environment().get("HTTPS_PROXY").equals(proxy), "each command its own number");
 
         Config.set("sandbox.listen", "closed");
-        String closedListen = Files.readString(Path.of(Sandbox.in(project).shell("echo x").command().get(2)));
+        String closedListen = profileOf(Sandbox.in(project).shell("echo x").command());
         assertFalse(closedListen.contains("(allow network-inbound (local"), closedListen);
 
         Sandbox.model(project, false);
         ProcessBuilder local = Sandbox.in(project).shell("echo local");
         assertEquals("http://a-proxy-of-the-persons.invalid:3128", local.environment().get("HTTPS_PROXY"), "a local model's command: as before");
         assertFalse(local.environment().get("JAVA_TOOL_OPTIONS").contains("preferIPv4Stack"), local.environment().get("JAVA_TOOL_OPTIONS"));
-        assertTrue(Files.readString(Path.of(local.command().get(2))).contains("(allow network-outbound (remote ip))"), "and the open profile");
+        assertTrue(profileOf(local.command()).contains("(allow network-outbound (remote ip))"), "and the open profile");
     }
 
     /** A server of this test on 127.0.0.1, named in sandbox.hosts: the host let in. */
@@ -275,7 +288,7 @@ class SandboxMacNetTest {
         int first = NetProxy.get().job(project).port();
         NetProxy.stopForTests();                                    // CodeZaiku ends; a new one works in the same project
         Sandbox.in(project).shell("true");
-        assertEquals(first, NetProxy.get().job(project).port(), "the same port again, so a Gradle daemon left running finds the proxy");
+        assertEquals(first, NetProxy.get().job(project).port(), "the same port again, so an address a settings file holds stays right");
         assertEquals(own, NetProxy.get().job(project).preferred());
 
         NetProxy.stopForTests();
@@ -295,6 +308,55 @@ class SandboxMacNetTest {
         }
     }
 
+    /**
+     * Round 7d: a listener that ends gives its port back at once, so the next one in this program takes the project's own port again
+     * (a channel closed while a virtual thread waits in its accept kept the port until that thread woke: the port test moved to the next
+     * port about one run in five, on 100554ec as now). What is held to the moment the stop returns is the listener's own part: the
+     * thread that waited in its accept has ended, and the socket closes with it. The port is then asked for. In one whole run of the
+     * suite on a Mac it was still taken at that moment, and in 680 tries after that never: so a port that is taken is asked for again
+     * for five seconds, and the test prints what held it.
+     */
+    @Test
+    void aListenerThatEndsGivesItsPortBackAtOnce() throws Exception {
+        Sandbox.forTests(SEATBELT);
+        login();
+        Sandbox.model(project, true);
+        for (int i = 0; i < 20; i++) {
+            Sandbox.in(project).shell("true");
+            NetProxy.Job job = NetProxy.get().job(project);
+            int port = job.port();
+            Thread waited = job.acceptor;
+            NetProxy.stopForTests();
+            assertFalse(waited.isAlive(), "round " + i + ": the thread that waited in the listener's accept has ended when the stop returns");
+            long began = System.nanoTime();
+            String held = null;
+            while (true) {
+                try (ServerSocket again = new ServerSocket()) {
+                    again.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port));
+                    break;
+                } catch (BindException e) {
+                    if (held == null) held = holders(port);
+                    if (System.nanoTime() - began > 5_000_000_000L)
+                        throw new AssertionError("round " + i + ": port " + port + " is still taken five seconds after its listener ended; at the first try it was held by:\n" + held, e);
+                    Thread.sleep(20);
+                }
+            }
+            if (held != null) System.out.println("round " + i + ": port " + port + " stayed taken for " + (System.nanoTime() - began) / 1_000_000 + " ms after its listener ended, held by:\n" + held);
+        }
+    }
+
+    /** What the system says holds a TCP port (lsof), for a failure's message; a sentence when it could not be asked. */
+    private static String holders(int port) {
+        try {
+            Process p = new ProcessBuilder("lsof", "-nP", "-iTCP:" + port).redirectErrorStream(true).start();
+            if (!p.waitFor(5, TimeUnit.SECONDS)) { p.destroyForcibly(); return "(lsof did not answer)"; }
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+            return out.isEmpty() ? "(nothing lsof shows: gone by the time it looked)" : out;
+        } catch (IOException | InterruptedException e) {
+            return "(lsof could not be run: " + e + ")";
+        }
+    }
+
     // ── real commands under the Mac's sandbox-exec ──────────────────────────────────────────────────────────────────
 
     private record Ran(int exit, String out) { }
@@ -310,7 +372,7 @@ class SandboxMacNetTest {
 
     private Ran sh(String script) throws Exception {
         Process p = Sandbox.in(project).shell(script).redirectErrorStream(true).start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        String out = ChildOutput.all(p, 120_000);
         assertTrue(p.waitFor(60, TimeUnit.SECONDS), "the command ended");
         return new Ran(p.exitValue(), out);
     }

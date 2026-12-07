@@ -4,12 +4,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.Config;
 import org.junit.jupiter.api.Test;
+import org.codezaiku.testsupport.RecordingGate;
 
+import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.net.ConnectException;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -107,5 +110,32 @@ class OpenAITest {
         Script models = new Script().then(200, "{\"data\":[{\"id\":\"gpt-6.1-sol\"},{\"id\":\"gpt-6-luna\"}]}").then(401, "{\"error\":{\"message\":\"bad key\"}}");
         OpenAI o4 = new OpenAI(null, () -> "k", models, slept::add);
         assertEquals(List.of("gpt-6.1-sol", "gpt-6-luna"), o4.models()); assertFalse(o4.reachable(), "a key the models list refuses does not open the API");
+    }
+
+    /** Every request of a reply passes the drive's gate with its body as it goes (the Responses form, its floor for a quick call), a resend too; what goes out is what the gate gave, and an error answer is said to have generated nothing. */
+    @Test
+    void everyRequestPassesTheGateAsItGoesOut() throws Exception {
+        Script t = new Script().then(503, "{\"error\":{\"message\":\"busy\"}}").then(200, OK);
+        RecordingGate g = new RecordingGate(2000);
+        OpenAI o = new OpenAI(null, () -> "k", t, ms -> { }).gate(g);
+        ObjectNode b = ask();   // a turn's budget of 50 tokens
+        b.putObject("chat_template_kwargs").put("enable_thinking", false);   // a template's switch, as the operator's setting puts it: the Responses form raises the budget
+        o.chat("gpt-gate", b, Duration.ofSeconds(5));
+        assertEquals(2, g.asked().size(), "the first send and the resend after the 503");
+        for (var asked : g.asked()) assertEquals(4096, asked.path("max_output_tokens").asInt(), "asked about the body as shaped: " + asked);
+        for (Sent s : t.sent) assertEquals(2000, M.readTree(s.body()).path("max_output_tokens").asInt(), "sent as the gate gave it");
+        assertEquals(1, g.generatedNothingCount(), "the 503");
+    }
+
+    /** 1d, 1: a request whose connection was refused reached no server and costs nothing; one whose connection broke can have, and is counted. */
+    @Test
+    void aRequestThatReachedNoServerIsSaidToHaveGeneratedNothing() {
+        RecordingGate refused = new RecordingGate(2000), broke = new RecordingGate(2000);
+        OpenAI.Transport refusing = (m, u, h, b, t) -> { throw new ConnectException("Connection refused"); };
+        OpenAI.Transport breaking = (m, u, h, b, t) -> { throw new IOException("Connection reset"); };
+        assertThrows(RuntimeException.class, () -> new OpenAI(null, () -> "k", refusing, ms -> { }).gate(refused).chat("gpt-gate", ask(), Duration.ofSeconds(5)));
+        assertEquals(1, refused.generatedNothingCount());
+        assertThrows(RuntimeException.class, () -> new OpenAI(null, () -> "k", breaking, ms -> { }).gate(broke).chat("gpt-gate", ask(), Duration.ofSeconds(5)));
+        assertEquals(0, broke.generatedNothingCount());
     }
 }

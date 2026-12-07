@@ -1,5 +1,6 @@
 package org.codezaiku.tools;
 
+import org.codezaiku.exec.Programs;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -85,7 +86,7 @@ public final class ContainerExec {
     static Result run(String stdin, int timeoutSeconds, String... argv) {
         Process proc = null;
         try {
-            proc = new ProcessBuilder(argv).redirectErrorStream(true).start();
+            proc = Programs.builder(null, argv).redirectErrorStream(true).start();   // docker where no job writes
             Process p = proc;
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             Thread drain = new Thread(() -> { try { p.getInputStream().transferTo(buf); } catch (Exception ignored) { } });

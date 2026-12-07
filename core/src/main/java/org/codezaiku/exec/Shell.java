@@ -46,11 +46,6 @@ public final class Shell {
         return RESOLVED;
     }
 
-    /** A {@code -lc} process builder for {@code script}, using the resolved shell. */
-    public static ProcessBuilder pb(String script) {
-        return new ProcessBuilder(RESOLVED, "-lc", script);
-    }
-
     /** Human-readable, for {@code doctor} and any result document that should not hide this. */
     public static String describe() {
         return RESOLVED + " (" + SOURCE + ")";

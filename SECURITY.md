@@ -296,8 +296,10 @@ A project's Gradle wrapper downloads Gradle from GitHub, which a command does no
 distribution itself before the job's first command, from `services.gradle.org`, checks it against its checksum, and puts it
 where the wrapper looks for it. uv downloads a Python from GitHub too: when the project's `.python-version` or
 `requires-python` (as they were when the job began) names a plain version the run does not have, CodeZaiku installs it before
-the job's first command with your own uv, outside the sandbox, into the folder where uv in the sandbox looks. A job that runs
-no command fetches nothing.
+the job's first command with your own uv, outside the sandbox, into `~/.codezaiku/uv-python`: one store for every project, which
+no job's commands write and every job's commands may read and run from, and which a job whose network is closed is given as
+`UV_PYTHON_INSTALL_DIR` (a place you set yourself is kept). The project's virtual environment is made by a command in the sandbox,
+in the project, as before. A job that runs no command fetches nothing.
 
 Every try is written to `~/.codezaiku/sandbox/network/<project>-<id>.jsonl`: when, the command, the host and the port, let
 through or refused, and why. A refused host is named in what the command gets back, at the end of the job, and in
@@ -330,7 +332,7 @@ What this leaves:
 
 macOS's sandbox (`sandbox-exec`) gives a command no network of its own. With the network closed, a command reaches this
 Mac's own addresses and nothing else. CodeZaiku listens on `127.0.0.1` for each project, on a port of the project's own
-between 47000 and 47999 (the same every time, so a Gradle daemon left running finds it again; when another program has it,
+between 47000 and 47999 (the same every time, so an address a command wrote into a settings file, Gradle's or npm's, stays right; when another program has it,
 the next free one, and the job says so at its first command), and the registries and the hosts
 you named are reached through it as on Linux, with the same record and the same refusals. No other machine is reachable,
 not even one on your own network; no name is looked up (`localhost` still is); nothing goes out over UDP or ICMP.
@@ -356,6 +358,62 @@ Two things are not as on Linux, and macOS's sandbox rules cannot change them:
 
 On Linux neither applies: a command's network there is the project's own, so this machine's services are out of its reach
 and a server it starts can be reached only by the project's other commands.
+
+## What a job's commands leave running
+
+A command can leave a process running after it ends: a server for the tests, a watcher, a build daemon, or something that went
+off on its own with `setsid` or a double fork. On Linux every command of a job runs in one group of processes made for that job,
+a user namespace and a process namespace of its own, and so does what CodeZaiku runs in the sandbox for the job (git, the done
+check, setting up the project's environment, and after the loop `run`'s `--check` and the project's tests). The group is made at the
+job's first command, so a job that runs none makes none.
+What one command leaves running is there for the next. When the job ends, after the check and the tests, its group is ended first, before
+the job's last git (putting back the refs and the repository's settings, ending a worktree), and every process in it ends with it,
+so a server a command left running for the tests is there for `run`'s check, and what the check or the tests leave running is counted
+and ended with the rest, however it got away: a new
+session, a double fork, a process that ignores SIGTERM, one that forks in a loop. When CodeZaiku itself is stopped, by a signal or
+killed outright, the group ends too: its first process watches a pipe that only CodeZaiku's side holds open.
+
+`run`'s document says how many processes were still running at the job's end and what they were (`leftRunning`); `code`, `loop`,
+`decompose`, `review`, `ask` and the chat print a `sandbox:` line when there were any. A job is one `run`, `code`, `loop`, `decompose`, `review` or
+`ask`, one chat, one prompt over ACP, and one job of the MCP server's `code` tool. A follow-up with `--continue` is a job of its
+own: a server the earlier round left running is gone, and the next round starts it again if it needs it.
+
+In the group a command is what it was before, with these differences:
+
+- `id` shows your supplementary groups as `nogroup`, as it already did for a command whose network was closed; what you can read
+  through them stays readable;
+- `kill -9 -1` reaches the processes of its own command, not the job's other commands, the group's first process or CodeZaiku;
+- `/proc` is still the machine's: `/proc/self` gives the command's number outside the group, and `$$` its number inside;
+- the command's first process sees its parent's number as 0, since its parent, the sandbox's helper, lies outside the group: a
+  program that watches its parent's number to learn that it was orphaned meets 0 from the start.
+
+The names in the `sandbox:` line, the log and `leftRunning` are what each process calls itself, which a job's command chooses:
+anything that is not printable text in them is shown as `?`. When the job ends, a process is signalled only while its number still
+has the start time it was seen with, so a number the system has since given to another process is left alone.
+
+As before, it runs with no capabilities and under no-new-privileges, so `sudo` refuses to run and a debugger cannot attach to
+another process, and its limits (`nproc`, `ulimit`) are what they were. A namespace a command makes of its own lies inside the
+group, and what runs there ends with it.
+
+Where no group can be made (macOS, a Linux that gives this account no user namespace), each command of the job carries a tag of
+the job in its environment, and the job's end ends every process that still carries it. A process that cleared its environment, or
+one a program outside the sandbox started for it, is not found that way and may outlive the job; the job's `sandbox:` line and
+`leftRunning` say so. With no sandbox at all the tag is all there is.
+
+macOS shows no environment of its own programs (a shell, `sleep`, `perl`), so there each command of a job also runs in a session of
+its own, with a keeper: a small process of CodeZaiku's in that session, outside the sandbox, which a command cannot signal. The command
+is recorded where no job writes, with its keeper's number and start time. When the command has ended and left nothing, its keeper ends
+too; when it left something, the keeper stays, and the job's end ends what is still in the session, and the keeper last. CodeZaiku
+takes a process as the job's by its session's number only while that session's keeper, known by its number and start time, is still
+in it. While the keeper is there, the system cannot give that number to any other process, so a number that has come round to one of
+your own processes is never used. If CodeZaiku is killed outright, each keeper sees it within a quarter of a second and ends its session: TERM,
+then KILL two seconds later.
+
+What this does not find on macOS: one of macOS's own programs, or a program that cleared its environment, that a command put in a
+session of its own, and anything a program outside the sandbox started. Those may outlive the job, and the job's last line says so.
+With no sandbox, a command can also end its keeper; what was in that session is then found by the tag alone.
+
+On macOS a command has no terminal: one that asks the terminal for a password fails at once.
 
 ## Push, fetch and pull requests
 
@@ -388,7 +446,8 @@ The project's git folder is written by the job's commands, so CodeZaiku runs no 
   helper, which Apple's git names in its own settings. Inside the sandbox no helper is asked.
 - It uses https, http, ssh and git addresses only, and pushes no tags, no submodules and no signature.
 - A fetch brings the remote's branches into `origin/<branch>` and the like, by a command inside the sandbox. It changes no
-  file of the working tree; merging is the model's own command.
+  file of the working tree; merging is the model's own command. In a linked worktree whose refs are closed to the job, a fetch
+  cannot write `origin/<branch>` and fails, by a command of the job or by `git_fetch`.
 - A branch whose commits add or change files kept with Git LFS is not pushed: CodeZaiku's push does not upload them, so it
   says so and leaves that push to you.
 - The remotes are read once per CodeZaiku process: a remote you add is used from the next chat or job.
@@ -403,11 +462,131 @@ What this leaves:
 
 - The address recorded when a job begins is what the project's settings held then. Since a job's change to the
   repository's own settings is put back (next section), that address was set by you, kept by your yes in a chat, written
-  by a job before CodeZaiku did this, or written between two runs of CodeZaiku by a program a job left running, which the
-  next job's first lines name. The chat's question says whether CodeZaiku has pushed this project there before, and
+  by a job before CodeZaiku did this, or written between two runs of CodeZaiku by a program a job left running where no
+  group ended it with the job, which the next job's first lines name. The chat's question says whether CodeZaiku has pushed this project there before, and
   `git.push` names the only repositories a job that asks nobody may push to.
 
+What CodeZaiku itself reads and writes in a folder a job's commands can write runs with your rights, so a command (or a
+process it left running) could swap a name for a link between a check of the path and the act. These acts therefore do not go
+by the path. The model's file tools (`read_file`, `write_file`, `edit_file`, `replace_symbol`, `find_symbol`, `copy_from`), and
+everything CodeZaiku reads of the project for the model, the run's document or its own decisions (the project's shape and
+signatures in the prompt, the files the overseer and the localizer are shown, the program a check runs, the dev predictions,
+the instruction files, an `@file` in a chat message, the files a review or an ask reads, a dependency's sources, test reports,
+the git settings it reads remotes from), the loop's checkpoints and keep-best copies, the chat's undo, `--no-commit`'s index
+and Maven's settings go down one folder at a time from the project's folder, each folder held open, no link followed. A link
+of the project's own to a place inside the project is read as text and followed by starting again, at most 40 times; one that
+leads outside is refused, with a sentence. A write opens the file itself in its folder and writes it in place: the file keeps
+its mode, owner, group, ACL, attributes and hard-link twins, a read-only file is refused, and a new file is created by its own
+name with your umask. A folder that has to be made is made by a command in the sandbox, which cannot make one outside the
+folders a job may write. The Gradle distribution for a closed network is fetched and unpacked in CodeZaiku's own folder, put
+in the cache by such a command, and that folder removed whether or not it worked. A test in the source tree counts every class that acts on a file by its path and fails on one that is
+not on its list with the reason it may.
+
+What reaches the model this way is masked as a tool's answer is: what `read_file` would show as `‹redacted›`, the project's
+shape, the overseer's and the localizer's files and an attached `@file` show the same way. How a value after a key that names a
+secret (`password`, `token`, `api_key` and the like) is masked depends on the kind of file. In a source file of a language where
+what follows a name is an expression or a type (by extension: py, pyi, gd, ts, tsx, mts, cts, js, jsx, mjs, cjs, go, java, kt, kts,
+scala, groovy, cs, swift, dart, c, h, cc, cpp, hpp, mm, rs, php, rb, ex, exs, lua, hs, ml), a string literal after the key is
+masked, all of it, also where a type stands between (`token: str = "abc123def456"`), where line breaks, comments or parentheses
+stand before it, and with the literals that continue it (by `+`, side by side, or after a backslash); a Ruby or Elixir symbol is
+masked as a literal is. Anything that is not a literal is code and is shown as written: a type (`auth(token: string): boolean`, `secret: Optional[str]`), a call and the strings given to it
+(`password := os.Getenv("DB_PASSWORD")`), a name, an attribute. A key inside a string or a comment of such a file is masked as in
+any other text. Every other file (settings of every form, scripts, Dockerfiles, Makefiles, manifests) and every text with no file
+(a command's output, a log, a diff) is masked as before.
+
+A copy CodeZaiku makes in a folder a job writes (`copy_from`, the loop's checkpoints and their restore, the keep-best
+artifact, the chat's undo) goes as a stream from one held file to another, with no size limit of its own, a run of zeros
+skipped so a sparse file stays sparse. A copy onto the same file (a hard-link twin of the source) writes nothing and says so. A
+file that shrinks or grows while it is copied, or that could not be read, is said: a checkpoint or an undo that could not take a
+file says which, in the job's log and in `run`'s document (`copies`). The keep-best artifact's snapshot is kept only when every
+file of it was copied whole; its restore copies every file beside its place first and gives each its name by one rename only when
+all are there, so it never removes or cuts a file the snapshot does not hold whole. A file read whole for the model past what one
+read can take (2 GB) is refused with its size, never cut short.
+
+A named pipe put at a name is not waited on: an open that does not come back within 5 seconds is given up with a sentence
+that names a pipe when one stands there when CodeZaiku looks again, says what stood there is gone when nothing does, and names a
+slow disk otherwise, with the two settings that set the bounds (`CODEZAIKU_FILES_OPEN_SECONDS`, `CODEZAIKU_FILES_MOVE_SECONDS`);
+the waiting open is let go by opening the pipe's other end in the same folder. A file is read no further than the size it had when it was looked at, so a pipe with a writer
+behind it cannot fill the memory, and a read or write that does not finish within 30 seconds (a second more for each 10 MB) is
+given up and its thread let go. An open that is still waiting after that (the name changed again) is counted for its job, from
+the job's first act: at 16 that job opens no more files until it ends, and its waiting opens leave the count when it ends, so a
+later job, of the same project or another in a long-running server, opens files again; what they still hold is said once in the
+log. At 256 in one process, it opens no more files until it is started again: a server that runs job after job in its own
+process (the web app, the ACP server, an MCP tool that answers in its call) and whose jobs keep leaving such opens behind reaches
+that after sixteen of them, while a job started as a process of its own (`run`, and a job the MCP server hands back as a task)
+takes its waiting opens with it when it ends. A project that itself lies inside a folder other jobs can write (`/dev/shm`, another job's
+project, a folder `sandbox.write` opens) is held only by the check of its path: the `sandbox:` line says so. Where commands run
+without a sandbox (Windows, or no sandbox found) they may reach whatever you can, and these acts are done on the path as before,
+after the check that the path lies in the project.
+
+The programs CodeZaiku itself starts outside the sandbox (git and gh for the remotes and the guard of a project's git settings,
+uv, the sandbox's own python, a login shell, tar for an update, a command you configured) run with your rights. Found by name on
+your PATH, a folder of that PATH a job's commands can write (an active virtual environment's `bin`, a direnv `PATH_add bin`) would
+let a job put its own `git` there. So each is found on your PATH with every folder left out that a job's commands can write, or
+that is reached through a link inside one: the project, CodeZaiku's own folder, the jobs' temporary folders, the shared memory
+folder, the folders `sandbox.write` opens, and every project a job has run in. Those projects are written down by CodeZaiku before
+a job's first command, in `~/.codezaiku/jobs-ran-in`, a folder no job writes; a folder left out for that reason is said with the
+`rm` that takes its project off that record. A project that is your home folder, or holds it, is not written down and not left out
+on its own account: a job there can already change your shell's start files and `~/.gitconfig`, and leaving your home out would take
+`HOME` and your own programs (`~/.local/bin`) away from git, gh, uv and the model server, for that job and every later one. An entry
+already in the record for such a project decides nothing. The job's first line says what
+such a project means. What is found is run by its full real path, once found for a job before its first
+command, with your environment and a PATH from which the same folders are left out, and every folder too that holds a link
+leading into one (a script of a project linked into `~/.local/bin`), so that what it starts by name is not found there. Where the
+only one lies in such a folder it is not run, and the place that needed it says so, with the folder and why. The guard of a
+project's git settings that cannot run (its Python or git not found) says so in the job's `sandbox:` lines and in `run`'s document
+(`gitGuard`). Your login profile is read in CodeZaiku's own folder, its own lookups on that cleaned PATH, and a job's commands
+then get the PATH you had, in your order, with what the profile adds. A program started outside the sandbox gets no variable of your
+environment, of any name, whose value names a path in a folder a job writes (a `PYTHONPYCACHEPREFIX` or an `npm_config_cache` in
+the project would let a job choose what it loads), so a `VIRTUAL_ENV`, a direnv `DIRENV_DIR`, or a `GOPATH` or `CARGO_HOME` inside
+a project jobs run in no longer reaches git, gh, uv, docker, the editor or the model server when CodeZaiku starts them; the log says
+once which, the path, why a job could write there, and the `rm` that takes a project off the record, last. A job's own commands
+still get them. uv's
+install, outside the sandbox, has a home and a cache of CodeZaiku's own. A test in the source tree counts every place that starts a
+process: only the sandbox's own launch and this finder may make one.
+
 ## What a job can leave in a repository
+
+In a linked worktree a job that may commit gets less: its commands write the worktree's own folder in the repository (its HEAD,
+index and logs) and the objects, and only read the rest of the shared `.git`, so they make or move no branch or tag of the
+repository, stash nothing and fetch nothing. The job commits on a detached HEAD, and CodeZaiku puts its commits on the worktree's
+branch when it ends (DEPLOYING_AS_A_BACKEND.md, "A job in a linked worktree"); `--open-refs` or `run.open_refs` gives the job the
+repository as before. A plain repository cannot be closed this way: there the sandbox lets a job's commands write the project's
+whole `.git` folder.
+
+Where the project's `.git` is a file, the sandbox opens the folder it names only when git's own structure shows that folder is
+the project's: a linked worktree's own folder, whose `gitdir` file names the project back, and the repository it lies in; or a
+repository whose `core.worktree` setting names the project, as a submodule's does. The `.git` file and a worktree's `commondir`
+are read once, before the job's first command, so a command that rewrites either opens nothing for the next one. A `.git` file
+that names any other folder (one an archive brought, or one a command wrote) opens nothing, to write or to read, and the job is
+told so: `gitFolder` in the document of `run`, a `sandbox:` line from `code`, `loop` and the chat. CodeZaiku's own git in the
+project names those folders to git itself, and runs no hook and no file monitor of the project's.
+
+A rule of the sandbox is a path, and it opens what the path leads to, so a link a command leaves in a folder it can write must not
+decide what the next command's rules open. The folders a job's commands can write (the project, its environment folder under
+`~/.codezaiku/envs/`, its temporary folder, the cache, the shared-memory folder, what `sandbox.write` lists, and the project's git
+folders) are settled once, before the job's first command, by their real paths, and the rules are made of them as settled. A
+path inside one of them gets no rule of its own. Every other path a rule is made of (the system's folders, each folder on `PATH`,
+a toolchain's home such as `JAVA_HOME` or `VIRTUAL_ENV`, `sandbox.read`, the paths in a worktree's or a submodule's git files) is
+followed one name at a time, and a link met inside one of those folders refuses it: a `.venv` in the project that is a link to a
+folder of yours opens nothing of that folder. A link elsewhere (`/bin`, a `jdk` link beside the JDK it names) is followed as
+before. Where anything but a folder (a link, a file, a named pipe) stands at the name of one of CodeZaiku's own folders in the
+environment folder (`home`, `cache`, a temporary folder kept there) at a job's start, it is removed without being opened and the
+folder made again; within a job, a command finding one there is not run, and its answer says what stands there. What was refused
+or removed is said once: `sandboxPaths` in the document of `run`, `sandbox:` lines from `code`, `loop` and the chat.
+
+CodeZaiku cannot tell a link you made from one a job left, so two ordinary setups are refused too: a `.venv` in the project that
+is a link to a virtual environment kept elsewhere (virtualenvwrapper and the like), and a toolchain reached through a link inside
+the project (`tools/jdk -> /opt/jdk-21` on `JAVA_HOME` or `PATH`). A command then gets "Permission denied" for that Python or
+Java. The sentence for each such path gives the command that opens what the link points at for reading, with its real path in
+it, for example `codezaiku config set sandbox.read /home/user/.virtualenvs/proj`; `sandbox.read` is a list, so the command it
+gives keeps what the setting already holds and adds the new folder after a comma. The first command refused under such a link
+is told the same in its answer. On Linux the sandbox's helper also opens no rule through a link at its
+last name. What CodeZaiku itself writes into those folders outside the sandbox (the commands' git identity, the stand-ins of
+`--without`, Maven's proxy settings, the Gradle distribution and uv's Python for a closed network) goes through no such link, and
+`read_dep_source` reads no dependency whose folder leads out of the project or the run's own folders. A chat, an ACP session or an
+MCP server settles the folders again at the start of each job when no other job of the same project runs in it, and never
+within a job; a whole chat is one job.
 
 The sandbox lets a job's commands write the project's `.git` folder, because commits, branches and tags live there. Some
 of what is in that folder is not history but instructions that your own git obeys when you run it in the project, outside
@@ -438,13 +617,19 @@ What this leaves:
 
 - While a command runs, and up to about four seconds after it writes, a git you run by hand in the project sees the
   change. Run your own git in the project after the job, or between its commands.
-- Between two runs of CodeZaiku nothing watches. A program a job left running (a build daemon) is still sandboxed but
-  can write then; the next job's first lines say what changed since CodeZaiku last worked here.
+- Between two runs of CodeZaiku nothing watches. On Linux nothing a job's commands left running outlives the job (see
+  "What a job's commands leave running"); where no group can be made, a program a job left running (a build daemon) is
+  still sandboxed but can write then. The next job's first lines say what changed since CodeZaiku last worked here.
 - A repository a job makes more than four folders deep, or under `node_modules`, `.venv`, `build`, `target` and the like,
   is not looked for.
 - `refs/replace/` changes what `git log` shows for a commit. It is a ref, so it is the job's like any branch.
 - The project's remotes and your identity are read when the job begins; nothing of CodeZaiku's reads the changed state
   outside the sandbox.
+
+CodeZaiku itself copies files of a project in and out on a job's behalf: the snapshots it keeps to put back a version that passed
+or scored best, and, for `codezaiku run --no-commit`, a copy of the index. It follows no symbolic link doing so, refuses a path with
+a link on its way, and looks up where a folder really lies just before it writes into it; what remains is the moment between that
+look and the write, in which a command of the job still running could put a link in place of a folder.
 
 ## The pages of the web chat
 
@@ -463,6 +648,19 @@ Signing out is a button. The same request from another site is refused, as every
 or run.
 
 ## Other MCP servers
+
+An MCP server CodeZaiku starts (one in `CODEZAIKU_MCP_SERVERS`, or one your editor names over ACP) runs outside the sandbox, with
+your rights. It is started by its program's full path, found where no job writes, in a new empty folder of its own under
+`~/.codezaiku/mcp/servers`, removed when it ends, never in the project: `python -m <module>`, `npx` and `node ./server.js` load code
+from the folder they start in, and a job could have written that code into the project. Its environment keeps your variables, but a
+path into a folder a job writes is taken out of those that choose what code a program runs (`PYTHONPATH`, `NODE_PATH`,
+`NODE_OPTIONS`, `VIRTUAL_ENV`, `JAVA_HOME`, `BASH_ENV`, uv's and pip's `UV_PYTHON`, find-links and `file://` indexes, and the like),
+each read as what it is: a list on its own separator, a path whole, an option string every way a path could stand in it, so a project
+whose path has a space or a quote is left out as well; any other variable, of any name, whose value names such a path is not passed
+at all, and the server's notice says which, once. `PWD` is its own folder, and `INIT_CWD` is not passed. A server that works on
+the project is told where it is by its line: `{project}` in a `CODEZAIKU_MCP_SERVERS` line is the project's path, and an editor gives
+the path in the server's arguments. A server whose line runs a file in a folder jobs write (`python3 {project}/server.py`) is
+started, as it is your line, and a line says once that a job's commands can change that file.
 
 What CodeZaiku sends to an MCP server you add (`CODEZAIKU_MCP_SERVERS`, or the servers your editor names over ACP) goes to
 that server, and what the model sends it holds only given addresses, as any request does: an address in its arguments

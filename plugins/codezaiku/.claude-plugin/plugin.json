@@ -1,0 +1,11 @@
+{
+  "name": "codezaiku",
+  "description": "Hand a coding task, a plan or a review to CodeZaiku on the command line, and read the one document it returns.",
+  "version": "0.3.22",
+  "author": {
+    "name": "Wyrdsekai"
+  },
+  "homepage": "https://codezaiku.org",
+  "repository": "https://github.com/Wyrdsekai/codezaiku",
+  "license": "Apache-2.0"
+}

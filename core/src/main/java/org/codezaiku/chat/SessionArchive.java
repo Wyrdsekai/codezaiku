@@ -5,7 +5,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -51,17 +53,21 @@ public final class SessionArchive {
             throw new IOException("nothing to export: " + storeDir + " does not exist");
         }
         List<String> names = new ArrayList<>();
-        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(out))) {
+        // a link standing at the archive's name (it is written where the person is, maybe in a project) is refused, never written through
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(out, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS))) {
             zip.putNextEntry(new ZipEntry(MANIFEST));
             zip.write(("exported " + LocalDateTime.now() + "\nfrom " + originNote + "\n")
                     .getBytes(StandardCharsets.UTF_8));
             zip.closeEntry();
             try (Stream<Path> walk = Files.walk(storeDir)) {
-                for (Path p : walk.filter(Files::isRegularFile)
+                // the store's own plain files: a link (a chat task's log folder was open to its task once, and a link left there then
+                // is there still) is left out, never copied by what it points at
+                for (Path p : walk.filter(q -> Files.isRegularFile(q, LinkOption.NOFOLLOW_LINKS))
                         .sorted(Comparator.comparing(Path::toString)).toList()) {
                     String rel = storeDir.relativize(p).toString().replace('\\', '/');
                     zip.putNextEntry(new ZipEntry(rel));
-                    Files.copy(p, zip);
+                    try (InputStream f = Files.newInputStream(p, LinkOption.NOFOLLOW_LINKS)) { f.transferTo(zip); }
                     zip.closeEntry();
                     names.add(rel);
                 }
@@ -89,12 +95,14 @@ public final class SessionArchive {
                 if (!dest.startsWith(base)) {
                     throw new IOException("archive entry escapes the store: " + e.getName());
                 }
-                if (Files.exists(dest) && !overwrite) {
+                if (Files.exists(dest, LinkOption.NOFOLLOW_LINKS) && !overwrite) {
                     skipped.add(e.getName());
                     continue;
                 }
                 Files.createDirectories(dest.getParent());
-                try (OutputStream os = Files.newOutputStream(dest)) {
+                // a link at the name is refused, never written through
+                try (OutputStream os = Files.newOutputStream(dest, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+                        StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
                     transfer(in, os);
                 }
                 restored.add(e.getName());

@@ -1,5 +1,6 @@
 package org.codezaiku;
 
+import org.codezaiku.exec.Programs;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.codezaiku.drive.DriveClient;
@@ -166,7 +167,7 @@ public final class ModelServer {
      */
     public interface Detacher { void start(List<String> cmd) throws Exception; }
     public static Detacher detach = cmd -> {
-        Process p = new ProcessBuilder(cmd).redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD)
+        Process p = Programs.builder(null, cmd).redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD)
                 .redirectInput(ProcessBuilder.Redirect.from(new File(os == Os.windows ? "NUL" : "/dev/null"))).start();
         p.waitFor(10, TimeUnit.SECONDS);   // the starter itself returns at once; the proxy it launched lives on
     };
@@ -175,7 +176,7 @@ public final class ModelServer {
     static final Runner REAL_RUNNER = cmd -> {
         Path out = Files.createTempFile("codezaiku-cmd", ".out");
         try {
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(out.toFile()).start();
+            Process p = Programs.builder(null, cmd).redirectErrorStream(true).redirectOutput(out.toFile()).start();
             if (!p.waitFor(COMMAND_SECONDS, TimeUnit.SECONDS)) { p.destroyForcibly(); return new Result(-1, cmd.get(0) + " gave no answer in " + COMMAND_SECONDS + " s and was stopped"); }
             return new Result(p.exitValue(), Files.readString(out, StandardCharsets.UTF_8));
         } finally { Files.deleteIfExists(out); }
@@ -187,12 +188,12 @@ public final class ModelServer {
      */
     static Result runShown(List<String> cmd) throws Exception {
         if (runner != REAL_RUNNER) return runner.run(cmd);
-        Process p = new ProcessBuilder(cmd).inheritIO().start();
+        Process p = Programs.builder(null, cmd).inheritIO().start();
         return new Result(p.waitFor(), "");
     }
     public static Downloader downloader = (url, dest) -> {
         Path part = dest.resolveSibling(dest.getFileName() + ".part");
-        Process p = new ProcessBuilder(os == Os.windows ? "curl.exe" : "curl", "-fL", "--progress-bar", "-o", part.toString(), url).inheritIO().start();
+        Process p = Programs.builder(null, "curl", "-fL", "--progress-bar", "-o", part.toString(), url).inheritIO().start();
         if (p.waitFor() != 0) throw new IOException("download failed: " + url);
         Files.move(part, dest, StandardCopyOption.REPLACE_EXISTING);
     };

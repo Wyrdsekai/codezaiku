@@ -5,6 +5,8 @@ import org.codezaiku.redact.Redactor;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -149,8 +151,58 @@ public final class SandboxEnv {
      * repo.maven.apache.org"); its own way is a proxy in settings.xml, which it reads from the home the sandbox gives a command.
      * Written when absent or ours and different; a file the person or the job put there is left as it is.
      */
-    public static void mavenSettings(Path home, int port) {
-        Path f = home.resolve(".m2").resolve("settings.xml");
+    /** Set while this thread writes Maven's settings: a folder made for them is made by a command, whose own launch comes here too. */
+    private static final ThreadLocal<Boolean> WRITING = ThreadLocal.withInitial(() -> false);
+
+    public static void mavenSettings(Path project, Sandbox.Folders at, int port) {
+        if (WRITING.get()) return;   // the launch of the command that makes .m2's folder: the settings are the outer call's to write
+        WRITING.set(true);
+        try { mavenSettingsOnce(project, at, port); } finally { WRITING.set(false); }
+    }
+
+    private static void mavenSettingsOnce(Path project, Sandbox.Folders at, int port) {
+        // the commands' home is theirs to change: .m2 is followed only where it is CodeZaiku's own link into the person's cache
+        // (sandbox.cache), never where a command left one, and settings.xml is put in place by a rename, never written through a link
+        Path m2 = at.home().resolve(".m2");
+        Path in = m2;
+        try {
+            if (Files.isSymbolicLink(m2)) {
+                if (!Files.readSymbolicLink(m2).equals(at.cache().resolve("m2"))) return;
+                in = at.cache().resolve("m2");
+            }
+        } catch (IOException e) {
+            return;
+        }
+        if (!RulePaths.noLinkOnTheWay(project, in.resolve("settings.xml"))) return;
+        Path root = Descent.on() ? Descent.rootOf(in.resolve("settings.xml")) : null;
+        if (root == null) { writeMavenSettings(in, port); return; }
+        try {   // by descent from the run's own folder: no link a command swaps in on the way is written through (Descent)
+            Path f = in.resolve("settings.xml");
+            BasicFileAttributes a = Descent.attributes(root, f);
+            if (a != null) {
+                String had = new String(Descent.read(root, f), StandardCharsets.UTF_8);
+                if (!had.startsWith(MAVEN_MARK) || had.equals(mavenText(port))) return;
+            }
+            Descent.write(root, project, f, mavenText(port).getBytes(StandardCharsets.UTF_8));
+        } catch (IOException | RuntimeException e) {
+            // Maven then finds no proxy and fails on a closed network, as it would without this
+        }
+    }
+
+    /** As above, in {@code home}'s {@code .m2}; for the tests. */
+    public static void mavenSettings(Path home, int port) { writeMavenSettings(home.resolve(".m2"), port); }
+
+    private static String mavenText(int port) {
+        return MAVEN_MARK + "\n<settings>\n  <proxies>\n"
+                + "    <proxy><id>codezaiku-https</id><active>true</active><protocol>https</protocol><host>127.0.0.1</host><port>" + port + "</port>"
+                + "<nonProxyHosts>localhost|127.0.0.1</nonProxyHosts></proxy>\n"
+                + "    <proxy><id>codezaiku-http</id><active>true</active><protocol>http</protocol><host>127.0.0.1</host><port>" + port + "</port>"
+                + "<nonProxyHosts>localhost|127.0.0.1</nonProxyHosts></proxy>\n"
+                + "  </proxies>\n</settings>\n";
+    }
+
+    private static void writeMavenSettings(Path m2, int port) {
+        Path f = m2.resolve("settings.xml");
         String text = MAVEN_MARK + "\n<settings>\n  <proxies>\n"
                 + "    <proxy><id>codezaiku-https</id><active>true</active><protocol>https</protocol><host>127.0.0.1</host><port>" + port + "</port>"
                 + "<nonProxyHosts>localhost|127.0.0.1</nonProxyHosts></proxy>\n"
@@ -163,7 +215,7 @@ public final class SandboxEnv {
                 if (!had.startsWith(MAVEN_MARK) || had.equals(text)) return;
             }
             Files.createDirectories(f.getParent());
-            Files.writeString(f, text);
+            RulePaths.writeOwnFile(f, text, true);
         } catch (IOException | RuntimeException e) {
             // Maven then finds no proxy and fails on a closed network, as it would without this
         }

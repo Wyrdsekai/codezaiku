@@ -1,6 +1,7 @@
 package org.codezaiku.research;
 
 import com.sun.net.httpserver.HttpServer;
+import org.codezaiku.tools.WebLedger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -76,5 +77,17 @@ class LibraryBridgeTest {
     void compressKeepsShortTextAndCutsLong() {
         assertEquals("a b", LibraryBridge.compress("  a \n b ", 10));
         assertEquals("abcd…", LibraryBridge.compress("abcdefgh", 5));
+    }
+
+    /** 2c, 6: a question that leaves for the library is in a job's web account, among its requests, sent to the library's address. */
+    @Test
+    void aQuestionSentToTheLibraryIsInTheWebAccount() throws Exception {
+        fakeDaemon("{\"library_id\":\"lib-1\",\"holds_nothing\":true,\"entries\":[],\"rendered\":\"\"}");
+        WebLedger.reset();
+        try {
+            LibraryBridge.push("lead paint in old houses", 4);
+            List<WebLedger.Sent> sent = WebLedger.asked().sent();
+            assertEquals(List.of(new WebLedger.Sent("127.0.0.1", "lead paint in old houses", false)), sent);
+        } finally { WebLedger.reset(); }
     }
 }

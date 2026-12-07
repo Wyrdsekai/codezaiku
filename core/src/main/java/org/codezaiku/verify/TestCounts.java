@@ -1,12 +1,11 @@
 package org.codezaiku.verify;
 
+import org.codezaiku.exec.Descent;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 /**
  * Reads how many tests passed and failed out of a test runner's output.
@@ -121,10 +120,11 @@ final class TestCounts {
         int bad = 0;
         boolean found = false;
         for (Path d : dirs) {
-            if (!Files.isDirectory(d)) continue;
-            try (Stream<Path> s = Files.list(d)) {
-                for (Path f : (Iterable<Path>) s.filter(p -> p.getFileName().toString().endsWith(".xml"))::iterator) {
-                    String head = readHead(f);
+            // listed and read by descent from the project, no link followed out of it (Descent): only the counts reach the document
+            try {
+                for (Path f : Descent.filesIn(work, d, x -> true, 1, 100_000)) {
+                    if (!f.getFileName().toString().endsWith(".xml")) continue;
+                    String head = readHead(work, f);
                     if (head == null) continue;
                     Integer t = attr(head, "tests");
                     if (t == null) continue;
@@ -140,14 +140,9 @@ final class TestCounts {
     }
 
     /** The attributes live on the opening <testsuite> tag; no need to read a large report in full. */
-    private static String readHead(Path f) {
-        try {
-            byte[] b = Files.readAllBytes(f);
-            int n = Math.min(b.length, 2048);
-            return new String(b, 0, n, StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return null;
-        }
+    private static String readHead(Path work, Path f) {
+        byte[] b = Descent.readIn(work, f, 2048);   // a report in the project: by descent, no link followed out of it (Descent)
+        return b == null ? null : new String(b, 0, Math.min(b.length, 2048), StandardCharsets.UTF_8);
     }
 
     private static Integer attr(String xml, String name) {

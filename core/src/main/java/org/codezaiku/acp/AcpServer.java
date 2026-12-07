@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.Config;
 import org.codezaiku.FamiliarMain;
 import org.codezaiku.exec.GitOutside;
+import org.codezaiku.exec.RulePaths;
 import org.codezaiku.run.ResultDocument;
 import org.codezaiku.run.WorkspaceFiles;
 import org.codezaiku.tools.ShellTool;
@@ -350,6 +351,7 @@ public final class AcpServer {
             q.put("question", String.join("\n", preview));
             return askPermission(s, "permit_git_" + System.nanoTime(), key.startsWith("gh ") ? "pull_requests" : "git_push", q, what);
         });
+        RulePaths.jobBegins(s.cwd);   // each prompt is a job: settled at its start when no other prompt of the project runs here
         try {
             t = FamiliarMain.runLoopTracked(
                     s.cwd, text, Config.get("CODEZAIKU_DRIVE", "http://localhost:8200"),
@@ -359,6 +361,7 @@ public final class AcpServer {
         } catch (RuntimeException | Error e) {
             failure = e.toString();
         } finally {
+            RulePaths.jobEnds(s.cwd);
             DriveClient.USAGE_SINK.remove();
             GitOutside.hostAsker(s.cwd, null);
         }
@@ -485,6 +488,7 @@ public final class AcpServer {
 
     static McpAttachment startMcpServers(JsonNode servers, Path cwd, int maxTools) {
         if (!servers.isArray() || servers.isEmpty()) return McpAttachment.none();
+        if (cwd != null) RulePaths.of(cwd);   // the session's folders settled first, so that nothing of them reaches a server's environment
         List<McpClient> clients = new ArrayList<>();
         List<Tool> tools = new ArrayList<>();
         int offered = 0;
@@ -498,7 +502,9 @@ public final class AcpServer {
                 for (JsonNode e : server.path("env")) if (!e.path("name").asText("").isBlank()) env.put(e.path("name").asText(), e.path("value").asText(""));
                 McpClient client;
                 try {
-                    client = new McpClient(name, command, env, cwd);
+                    // in CodeZaiku's own folder for servers, not the session's folder: a server that works on the project is told where it
+                    // is by the arguments the editor gives it (McpClient)
+                    client = new McpClient(name, command, env);
                 } catch (Exception e) {
                     throw new IllegalArgumentException("the MCP server '" + name + "' did not start: " + e.getMessage());
                 }
@@ -522,6 +528,8 @@ public final class AcpServer {
                 ? "Using " + tools.size() + " of the " + offered + " tools your MCP servers offer. Each tool is sent to the model with every call, "
                   + "so the rest were left out. Set CODEZAIKU_ACP_MCP_MAX_TOOLS to use more, or pass fewer servers."
                 : null;
+        // a server that runs a file a job's commands can change: said once, with the session's other notice
+        for (McpClient c : clients) if (c.notice() != null) notice = notice == null ? c.notice() + "." : notice + " " + c.notice() + ".";
         return new McpAttachment(List.copyOf(clients), List.copyOf(tools), notice);
     }
 

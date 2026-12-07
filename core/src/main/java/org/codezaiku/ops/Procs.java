@@ -1,5 +1,6 @@
 package org.codezaiku.ops;
 
+import org.codezaiku.exec.Programs;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -12,7 +13,7 @@ final class Procs {
     static Exec.Result run(String stdin, int timeoutSec, String... argv) {
         Process proc = null;
         try {
-            proc = new ProcessBuilder(argv).redirectErrorStream(true).start();
+            proc = Programs.builder(null, argv).redirectErrorStream(true).start();   // the program where no job writes
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             // Drain stdout on a side thread so a chatty command can't deadlock on a full pipe while we wait.
             Process p = proc;

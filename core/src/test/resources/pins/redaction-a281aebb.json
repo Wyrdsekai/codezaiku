@@ -1,0 +1,946 @@
+[ {
+  "note" : "oss-scan: synthetic-credentials: every key, token and password in this file is made up and opens nothing.",
+  "file" : "config.yaml",
+  "text" : "password: long-horse-battery-staple",
+  "masked" : "password: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "db_password: Data!2024xyz",
+  "masked" : "db_password: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "api_key: any-0f3c9a7e2b1d4c6f8a9b",
+  "masked" : "api_key: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "secret: set-me-9X2kQ7pLm",
+  "masked" : "secret: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "token: Box-7d9fa1c2e3b4f5a6",
+  "masked" : "token: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "client_secret: error#9f8e7d6c5b4a",
+  "masked" : "client_secret: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.properties",
+  "text" : "db.password: Promise$me2024",
+  "masked" : "db.password: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : ".env",
+  "text" : "AUTH_TOKEN: Map/7f3e9a1b2c",
+  "masked" : "AUTH_TOKEN: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "secret.yaml",
+  "text" : "stringData:\n  password: double-trouble-88",
+  "masked" : "stringData:\n  password: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "settings.json",
+  "text" : "{\"password\": \"Date#Night#1999\"}",
+  "masked" : "{\"password\": \"‹redacted›\"}",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "password: Secret123Longer",
+  "masked" : "password: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "api_key: SomeLongCapitalisedKeyValue",
+  "masked" : "api_key: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.properties",
+  "text" : "token: String",
+  "masked" : "token: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : ".env",
+  "text" : "PASSWORD: hunter2xyz",
+  "masked" : "PASSWORD: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "secret.yaml",
+  "text" : "  password: c2VjcmV0LXZhbHVlLTEyMw==",
+  "masked" : "  password: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "settings.json",
+  "text" : "{\"password\": \"string\"}",
+  "masked" : "{\"password\": \"‹redacted›\"}",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "password: string",
+  "masked" : "password: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "token: str",
+  "masked" : "token: str",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "config.yaml",
+  "text" : "api_key: Optional[str]",
+  "masked" : "api_key: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "docker-compose.yml",
+  "text" : "services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: pg-Str0ng-pass\n      - MYSQL_ROOT_PASSWORD=r00t-Pa55word",
+  "masked" : "services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: ‹redacted›\n      - MYSQL_ROOT_PASSWORD=‹redacted›",
+  "count" : 2,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yml",
+  "text" : "auth_token: \"tok_9f8e7d6c5b4a3210\"",
+  "masked" : "auth_token: \"‹redacted›\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "values.yaml",
+  "text" : "redis:\n  auth:\n    password: 'helm-redis-pw-42'",
+  "masked" : "redis:\n  auth:\n    password: '‹redacted›'",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : ".github/workflows/ci.yml",
+  "text" : "env:\n  NPM_TOKEN: npm-ci-token-abcdef",
+  "masked" : "env:\n  NPM_TOKEN: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "password: ${DB_PASSWORD}",
+  "masked" : "password: ${DB_PASSWORD}",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "config.yaml",
+  "text" : "token: <your-token>",
+  "masked" : "token: <your-token>",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "config.yaml",
+  "text" : "secret: changeme",
+  "masked" : "secret: changeme",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "credentials.json",
+  "text" : "{\"api_key\": \"ak_live_51H8xYz\", \"client_secret\":\"GOCSPX-abcdefghijklmnop\"}",
+  "masked" : "{\"api_key\": \"‹redacted›\", \"client_secret\":\"‹redacted›\"}",
+  "count" : 2,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "package.json",
+  "text" : "{\"config\": {\"token\": \"pkg-json-token-1234\"}}",
+  "masked" : "{\"config\": {\"token\": \"‹redacted›\"}}",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "aws.json",
+  "text" : "{\"aws_access_key_id\": \"AKIAIOSFODNN7EXAMPLE\", \"aws_secret_access_key\": \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"}",
+  "masked" : "{\"aws_access_key_id\": \"‹redacted›\", \"aws_secret_access_key\": \"‹redacted›\"}",
+  "count" : 2,
+  "rules" : [ "aws-key-id", "assigned-credential" ]
+}, {
+  "file" : "settings.json",
+  "text" : "{\"password\": \"short\"}",
+  "masked" : "{\"password\": \"short\"}",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "settings.json",
+  "text" : "{\"password\": secretValue}",
+  "masked" : "{\"password\": ‹redacted›}",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.toml",
+  "text" : "[database]\npassword = \"toml-Secret-889\"\ntoken = 'single-quoted-tok-77'",
+  "masked" : "[database]\npassword = \"‹redacted›\"\ntoken = '‹redacted›'",
+  "count" : 2,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "pyproject.toml",
+  "text" : "[tool.poetry.http-basic.private]\npassword = \"poetry-pw-xyz123\"",
+  "masked" : "[tool.poetry.http-basic.private]\npassword = \"‹redacted›\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "my.cnf",
+  "text" : "[client]\npassword=ini-pass-4455",
+  "masked" : "[client]\npassword=‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : ".pypirc",
+  "text" : "[pypi]\nusername = __token__\npassword = pypi-AgEIcHlwaS5vcmc",
+  "masked" : "[pypi]\nusername = __token__\npassword = ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "setup.cfg",
+  "text" : "[auth]\napi_key: cfg-key-778899",
+  "masked" : "[auth]\napi_key: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "application.properties",
+  "text" : "spring.datasource.password=Pr0perties-pw",
+  "masked" : "spring.datasource.password=‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "gradle.properties",
+  "text" : "signing.password=gradle-sign-pw-11\nsigningKey=ignored-not-a-key-name",
+  "masked" : "signing.password=‹redacted›\nsigningKey=‹redacted›",
+  "count" : 2,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : ".env",
+  "text" : "DB_PASSWORD=env-pass-12345",
+  "masked" : "DB_PASSWORD=env-pass-12345",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : ".env",
+  "text" : "export API_KEY=exported-key-777",
+  "masked" : "export API_KEY=‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : ".env.local",
+  "text" : "SECRET_KEY='quoted-secret-998877'",
+  "masked" : "SECRET_KEY='‹redacted›'",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : ".env",
+  "text" : "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+  "masked" : "GITHUB_TOKEN=‹redacted›",
+  "count" : 2,
+  "rules" : [ "github-token", "assigned-credential" ]
+}, {
+  "file" : "deploy.sh",
+  "text" : "#!/bin/sh\nexport TOKEN=sh-export-tok-5566\ncurl -u admin:curlpass123 https://example.org/api",
+  "masked" : "#!/bin/sh\nexport TOKEN=‹redacted›\ncurl -u admin:‹redacted› https://example.org/api",
+  "count" : 2,
+  "rules" : [ "assigned-credential", "basic-auth-flag" ]
+}, {
+  "file" : "db.sh",
+  "text" : "mysql -pMyS3cret db\nredis-cli -a redispw123 ping",
+  "masked" : "mysql -pMyS3cret db\nredis-cli -a ‹redacted› ping",
+  "count" : 1,
+  "rules" : [ "engine-cli-auth-flag" ]
+}, {
+  "file" : "run.sh",
+  "text" : "PASSWORD=\"sh-pass-5566\" ./run",
+  "masked" : "PASSWORD=\"‹redacted›\" ./run",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "run.sh",
+  "text" : "password := sh-colon-equals-123",
+  "masked" : "password := sh-colon-equals-123",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "Dockerfile",
+  "text" : "FROM alpine\nENV DB_PASSWORD=docker-pw-2024\nARG NPM_TOKEN=npm_abcdef123456\nRUN echo \"token: build-tok-abcdef\" > /etc/x",
+  "masked" : "FROM alpine\nENV DB_PASSWORD=‹redacted›\nARG NPM_TOKEN=‹redacted›\nRUN echo \"token: ‹redacted›\" > /etc/x",
+  "count" : 3,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "Makefile",
+  "text" : "API_KEY ?= make-key-31337\nTOKEN := make-colon-equals-tok\n\tcurl -H \"Authorization: Bearer make-bearer-token-99\" x",
+  "masked" : "API_KEY ?= make-key-31337\nTOKEN := make-colon-equals-tok\n\tcurl -H \"Authorization: Bearer ‹redacted›\" x",
+  "count" : 1,
+  "rules" : [ "auth-header" ]
+}, {
+  "file" : "terraform.tfvars",
+  "text" : "db_password = \"tf-pass-0099\"",
+  "masked" : "db_password = \"‹redacted›\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "deployment.yaml",
+  "text" : "kind: Secret\ndata:\n  token: a3ViZS10b2stNDQ1NTY2",
+  "masked" : "kind: Secret\ndata:\n  token: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "Chart.lock",
+  "text" : "secret: chart-lock-secret-1",
+  "masked" : "secret: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "",
+  "text" : "2026-12-06 INFO connecting with password=log-pw-778899 to db",
+  "masked" : "2026-12-06 INFO connecting with password=‹redacted› to db",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "",
+  "text" : "$ env | grep TOKEN\nSECRET_TOKEN=out-tok-123456",
+  "masked" : "$ env | grep TOKEN\nSECRET_TOKEN=‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "",
+  "text" : "postgres://app:urlpass99@db:5432/x",
+  "masked" : "postgres://app:‹redacted›@db:5432/x",
+  "count" : 1,
+  "rules" : [ "url-credential" ]
+}, {
+  "file" : "",
+  "text" : "curl -H 'Authorization: Bearer abcdefghijkl123' https://api",
+  "masked" : "curl -H 'Authorization: Bearer ‹redacted›' https://api",
+  "count" : 1,
+  "rules" : [ "auth-header" ]
+}, {
+  "file" : "",
+  "text" : "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdefghijklmnopqrstuv\n-----END RSA PRIVATE KEY-----",
+  "masked" : "-----BEGIN RSA PRIVATE KEY-----\n‹redacted›\n-----END RSA PRIVATE KEY-----",
+  "count" : 1,
+  "rules" : [ "private-key" ]
+}, {
+  "file" : "",
+  "text" : "contact: jane.doe@example.org",
+  "masked" : "contact: ‹redacted›@example.org",
+  "count" : 1,
+  "rules" : [ "email" ]
+}, {
+  "file" : "",
+  "text" : "All 9 pass: yes",
+  "masked" : "All 9 pass: yes",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "",
+  "text" : "export function auth(token: string): boolean {",
+  "masked" : "export function auth(token: ‹redacted› boolean {",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "",
+  "text" : "password := os.Getenv(\"DB_PASSWORD\")",
+  "masked" : "password := os.Getenv(\"DB_PASSWORD\")",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "",
+  "text" : "token: str = \"abc123def456\"",
+  "masked" : "token: str = \"abc123def456\"",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "",
+  "text" : "secret := \"s3cr3t-value-1234\"",
+  "masked" : "secret := \"s3cr3t-value-1234\"",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "",
+  "text" : "diff --git a/config.yaml b/config.yaml\n--- a/config.yaml\n+++ b/config.yaml\n@@ -1,2 +1,2 @@\n-password: diff-old-pass-1\n+password: diff-new-pass-2\n user: x",
+  "masked" : "diff --git a/config.yaml b/config.yaml\n--- a/config.yaml\n+++ b/config.yaml\n@@ -1,2 +1,2 @@\n-password: ‹redacted›\n+password: ‹redacted›\n user: x",
+  "count" : 2,
+  "rules" : [ "assigned-credential" ],
+  "scrubDiff" : "diff --git a/config.yaml b/config.yaml\n--- a/config.yaml\n+++ b/config.yaml\n@@ -1,2 +1,2 @@\n-password: ‹redacted›\n+password: ‹redacted›\n user: x"
+}, {
+  "file" : "",
+  "text" : "diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1 @@\n-export function auth(token: string): boolean {\n+export function auth(token: string, secret: string = \"diff-dflt-secret-1\"): boolean {",
+  "masked" : "diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1 @@\n-export function auth(token: ‹redacted› boolean {\n+export function auth(token: ‹redacted›, secret: ‹redacted› = \"diff-dflt-secret-1\"): boolean {",
+  "count" : 3,
+  "rules" : [ "assigned-credential" ],
+  "scrubDiff" : "diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1 @@\n-export function auth(token: ‹redacted› boolean {\n+export function auth(token: ‹redacted›, secret: ‹redacted› = \"diff-dflt-secret-1\"): boolean {"
+}, {
+  "file" : "src/app.py",
+  "text" : "password = os.environ[\"X\"]",
+  "masked" : "password = os.environ[\"X\"]",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.py",
+  "text" : "password = get_password()",
+  "masked" : "password = ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "src/app.py",
+  "text" : "self.password = password",
+  "masked" : "self.password = password",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.py",
+  "text" : "password: str",
+  "masked" : "password: str",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.ts",
+  "text" : "password = os.environ[\"X\"]",
+  "masked" : "password = os.environ[\"X\"]",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.ts",
+  "text" : "password = get_password()",
+  "masked" : "password = ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "src/app.ts",
+  "text" : "self.password = password",
+  "masked" : "self.password = password",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.ts",
+  "text" : "password: str",
+  "masked" : "password: str",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.go",
+  "text" : "password = os.environ[\"X\"]",
+  "masked" : "password = os.environ[\"X\"]",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.go",
+  "text" : "password = get_password()",
+  "masked" : "password = ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "src/app.go",
+  "text" : "self.password = password",
+  "masked" : "self.password = password",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.go",
+  "text" : "password: str",
+  "masked" : "password: str",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.java",
+  "text" : "password = os.environ[\"X\"]",
+  "masked" : "password = os.environ[\"X\"]",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.java",
+  "text" : "password = get_password()",
+  "masked" : "password = ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "src/app.java",
+  "text" : "self.password = password",
+  "masked" : "self.password = password",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "src/app.java",
+  "text" : "password: str",
+  "masked" : "password: str",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "login.ts",
+  "text" : "const creds = { password: hunter2xyz }",
+  "masked" : "const creds = { password: ‹redacted› }",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "login.ts",
+  "text" : "login({ password: Hunter2Secret, user })",
+  "masked" : "login({ password: ‹redacted›, user })",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "login.ts",
+  "text" : "  api_key: SomeLongCapitalisedKeyValue",
+  "masked" : "  api_key: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "login.ts",
+  "text" : "export function auth(token: string): boolean {",
+  "masked" : "export function auth(token: ‹redacted› boolean {",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "login.ts",
+  "text" : "export function sign(secret: string = 'dev-secret-123456') {}",
+  "masked" : "export function sign(secret: ‹redacted› = 'dev-secret-123456') {}",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "main.go",
+  "text" : "type Creds struct { Password string `json:\"password\"` }",
+  "masked" : "type Creds struct { Password string `json:\"password\"` }",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "main.go",
+  "text" : "password := os.Getenv(\"DB_PASSWORD\")",
+  "masked" : "password := os.Getenv(\"DB_PASSWORD\")",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "main.go",
+  "text" : "token := req.Header.Get(\"X-Token\")",
+  "masked" : "token := req.Header.Get(\"X-Token\")",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "main.go",
+  "text" : "secret := \"s3cr3t-value-1234\"",
+  "masked" : "secret := \"s3cr3t-value-1234\"",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.py",
+  "text" : "conn = {\"password\": secretValue}",
+  "masked" : "conn = {\"password\": ‹redacted›}",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.py",
+  "text" : "connect(password=str(x))",
+  "masked" : "connect(password=‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.py",
+  "text" : "def login(token: str = \"abc123def456\"):",
+  "masked" : "def login(token: str = \"abc123def456\"):",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.py",
+  "text" : "def rotate(self, secret: Optional[str] = None):",
+  "masked" : "def rotate(self, secret: ‹redacted› = None):",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "Main.java",
+  "text" : "public void check(String password, String token) {",
+  "masked" : "public void check(String password, String token) {",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "lib.rs",
+  "text" : "fn verify(token: &str) -> bool {",
+  "masked" : "fn verify(token: &str) -> bool {",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.py",
+  "text" : "PASSWORD = \"correct horse battery staple\"",
+  "masked" : "PASSWORD = \"‹redacted› horse battery staple\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.py",
+  "text" : "api_key = r'raw-literal-key-1234'",
+  "masked" : "api_key = r'raw-literal-key-1234'",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.py",
+  "text" : "token = f\"tok-{suffix}-literal\"",
+  "masked" : "token = f\"tok-{suffix}-literal\"",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.py",
+  "text" : "token = settings.token",
+  "masked" : "token = ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.py",
+  "text" : "secret = vault[\"secret\"]",
+  "masked" : "secret = ‹redacted›\"secret\"]",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.py",
+  "text" : "password = None",
+  "masked" : "password = None",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.py",
+  "text" : "# password: comment-pass-9988",
+  "masked" : "# password: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.py",
+  "text" : "URL = \"https://example.org/hook?token=query-tok-abcdef\"",
+  "masked" : "URL = \"https://example.org/hook?token=‹redacted›\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.py",
+  "text" : "CONFIG = \"\"\"\npassword: docstring-pass-1234\n\"\"\"",
+  "masked" : "CONFIG = \"\"\"\npassword: ‹redacted›\n\"\"\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.py",
+  "text" : "TEMPLATE = '''\ntoken: abc123def456ghi\n'''",
+  "masked" : "TEMPLATE = '''\ntoken: ‹redacted›\n'''",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.ts",
+  "text" : "const token = `template-token-12345`;",
+  "masked" : "const token = ‹redacted›;",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.ts",
+  "text" : "const secret = process.env.SECRET ?? 'fallback-secret-77';",
+  "masked" : "const secret = process.env.SECRET ?? 'fallback-secret-77';",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.ts",
+  "text" : "// token: comment-token-445566",
+  "masked" : "// token: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.ts",
+  "text" : "/* password: block-comment-pass-1 */",
+  "masked" : "/* password: ‹redacted› */",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.ts",
+  "text" : "headers: { Authorization: `Bearer ${token}` }",
+  "masked" : "headers: { Authorization: `Bearer ${token}` }",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.ts",
+  "text" : "const config = { password: \"hunter2hunter2\", user: name };",
+  "masked" : "const config = { password: \"‹redacted›\", user: name };",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "App.java",
+  "text" : "private static final String PASSWORD = \"java-literal-pw-1\";",
+  "masked" : "private static final String PASSWORD = \"‹redacted›\";",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "App.java",
+  "text" : "String token = System.getenv(\"TOKEN\");",
+  "masked" : "String token = ‹redacted›\"TOKEN\");",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "App.java",
+  "text" : "this.password = password;",
+  "masked" : "this.password = password;",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "main.go",
+  "text" : "var apiKey = \"go-var-key-123456\"",
+  "masked" : "var apiKey = \"‹redacted›\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "main.go",
+  "text" : "password := `raw-go-pw-123456`",
+  "masked" : "password := `raw-go-pw-123456`",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "main.go",
+  "text" : "if password == \"compare-literal-1\" {",
+  "masked" : "if password == \"compare-literal-1\" {",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "lib.rs",
+  "text" : "let token = \"rust-literal-tok-1\";",
+  "masked" : "let token = \"‹redacted›\";",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "lib.rs",
+  "text" : "let secret: String = env::var(\"SECRET\").unwrap();",
+  "masked" : "let secret: ‹redacted› = env::var(\"SECRET\").unwrap();",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.rb",
+  "text" : "config[:password] = 'ruby-pass-778899'",
+  "masked" : "config[:password] = 'ruby-pass-778899'",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.rb",
+  "text" : "password => \"ruby-hash-rocket-pw\"",
+  "masked" : "password => \"ruby-hash-rocket-pw\"",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.php",
+  "text" : "$password = 'php-pass-55667788';",
+  "masked" : "$password = '‹redacted›';",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "App.kt",
+  "text" : "val token: String = \"kotlin-tok-123456\"",
+  "masked" : "val token: ‹redacted› = \"kotlin-tok-123456\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "client.ts",
+  "text" : "export const apiKey =\n  \"9f8e7d6c5b4a3f2e1d0c9b8a\";",
+  "masked" : "export const apiKey =\n  \"‹redacted›\";",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "settings.ts",
+  "text" : "const settings = {\n  apiKey:\n    \"k9f8e7d6c5b4a3\",\n};",
+  "masked" : "const settings = {\n  apiKey:\n    \"‹redacted›\",\n};",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.js",
+  "text" : "module.exports = {\n  password:\n    'hunter2hunter2',\n};",
+  "masked" : "module.exports = {\n  password:\n    '‹redacted›',\n};",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "settings.py",
+  "text" : "CONFIG = {\n    \"PASSWORD\":\n        \"hunter2hunter2\",\n}",
+  "masked" : "CONFIG = {\n    \"PASSWORD\":\n        \"‹redacted›\",\n}",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "Config.kt",
+  "text" : "val token =\n    \"hunter2hunter2\"",
+  "masked" : "val token =\n    \"‹redacted›\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "app.ts",
+  "text" : "const password = // the database's\n  \"hunter2hunter2\";",
+  "masked" : "const password = // the database's\n  \"hunter2hunter2\";",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.ts",
+  "text" : "const secret = /* rotated monthly */ \"rotated-secret-77\";",
+  "masked" : "const secret = /* rotated monthly */ \"rotated-secret-77\";",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "settings.py",
+  "text" : "password = (\"hunter2hunter2\")",
+  "masked" : "password = (\"hunter2hunter2\")",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "settings.py",
+  "text" : "password = (\n    \"hunter2\"\n    \"hunter2-tail\"\n)",
+  "masked" : "password = (\n    \"hunter2\"\n    \"hunter2-tail\"\n)",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "settings.py",
+  "text" : "password = (  # wrapped\n    \"hunter2hunter2\"\n)",
+  "masked" : "password = (  # wrapped\n    \"hunter2hunter2\"\n)",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "settings.py",
+  "text" : "password = \"hunter2\" \\\n    \"hunter2-tail\"",
+  "masked" : "password = \"‹redacted›\" \\\n    \"hunter2-tail\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "settings.py",
+  "text" : "password = \"hunter2\" \"hunter2-tail\"",
+  "masked" : "password = \"‹redacted›\" \"hunter2-tail\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "settings.py",
+  "text" : "password = \"abc\" + \"hunter2-tail\"",
+  "masked" : "password = \"abc\" + \"hunter2-tail\"",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "config.rb",
+  "text" : "config.password = :hunter2hunter2",
+  "masked" : "config.password = ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.rb",
+  "text" : "settings = { password: :hunter2hunter2, user: :bob }",
+  "masked" : "settings = { password: ‹redacted›, user: :bob }",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.exs",
+  "text" : "config :app, password: \"elixir-pass-1234\"",
+  "masked" : "config :app, password: \"‹redacted›\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.exs",
+  "text" : "config :app, secret: :elixir_atom_secret",
+  "masked" : "config :app, secret: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.lua",
+  "text" : "local config = { password = \"lua-pass-123456\" }",
+  "masked" : "local config = { password = \"‹redacted›\" }",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.php",
+  "text" : "return ['password' => 'php-array-pass-1'];",
+  "masked" : "return ['password' => 'php-array-pass-1'];",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "build.gradle.kts",
+  "text" : "val signingPassword = \"kts-sign-pass-1\"",
+  "masked" : "val signingPassword = \"‹redacted›\"",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "settings.py",
+  "text" : "DATABASES = {\"default\": {\"PASSWORD\": \"django-pass-1234\"}}",
+  "masked" : "DATABASES = {\"default\": {\"PASSWORD\": \"‹redacted›\"}}",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "Login.jsx",
+  "text" : "<p>password: hunter2hunter2</p>",
+  "masked" : "<p>password: ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "build.groovy",
+  "text" : "password = hunter2hunter2",
+  "masked" : "password = ‹redacted›",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "settings.ts",
+  "text" : "const s = { password: hunter2hunter2 };",
+  "masked" : "const s = { password: ‹redacted› };",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "config.yaml",
+  "text" : "password: >\n  hunter2hunter2",
+  "masked" : "password: >\n  hunter2hunter2",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : ".netrc",
+  "text" : "machine example.org login me password hunter2hunter2",
+  "masked" : "machine example.org login me password hunter2hunter2",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : ".pgpass",
+  "text" : "db:5432:app:me:hunter2hunter2",
+  "masked" : "db:5432:app:me:hunter2hunter2",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "wp-config.php",
+  "text" : "define( 'DB_PASSWORD', 'hunter2hunter2' );",
+  "masked" : "define( 'DB_PASSWORD', 'hunter2hunter2' );",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "Conf.java",
+  "text" : "map.put(\"password\", \"hunter2hunter2\");",
+  "masked" : "map.put(\"password\", \"hunter2hunter2\");",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "Conf.java",
+  "text" : "cfg.setPassword(\"hunter2hunter2\");",
+  "masked" : "cfg.setPassword(\"hunter2hunter2\");",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.rb",
+  "text" : "PASSWORD = <<~EOS\n  hunter2hunter2\nEOS",
+  "masked" : "PASSWORD = ‹redacted›\n  hunter2hunter2\nEOS",
+  "count" : 1,
+  "rules" : [ "assigned-credential" ]
+}, {
+  "file" : "lib.rs",
+  "text" : "let password = r#\"hunter2hunter2\"#;",
+  "masked" : "let password = r#\"hunter2hunter2\"#;",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.py",
+  "text" : "password = get(\"hunter2hunter2\")",
+  "masked" : "password = get(\"hunter2hunter2\")",
+  "count" : 0,
+  "rules" : [ ]
+}, {
+  "file" : "app.py",
+  "text" : "password = os.environ.get(\"X\", \"hunter2hunter2\")",
+  "masked" : "password = os.environ.get(\"X\", \"hunter2hunter2\")",
+  "count" : 0,
+  "rules" : [ ]
+} ]

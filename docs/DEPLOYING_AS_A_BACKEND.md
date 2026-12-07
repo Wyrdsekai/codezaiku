@@ -104,10 +104,16 @@ You should get a single JSON document on stdout and exit 0.
 ```
 codezaiku run --text <TASK|@FILE|-> --output-format json --no-session -q \
               [--provider <p>] [--model <m>] [--overseer <saved name>] [--task-id <id>] [--max-turns <n>] [--wait <minutes>]
+              [--check '<command>'] [--check-timeout <s>] [--report] [--rules <text|@FILE>] [--without <names>]
+              [--no-commit] [--open-refs] [--max-usd <amount>] [--keep | --continue <id>]
 ```
 
+The options on the second and third lines are for another coding agent handing work over; see
+[Handing work over](#handing-work-over-check-hand-back-rules-ceiling-follow-up). A run without them is the run it always was.
+
 - **`--model <m>`** is a saved model's name or a model id on the drive; a saved model's monthly cap, when reached, ends the run
-  at once with `status: failed` and the figures in `error`, before anything is sent.
+  at once with `status: failed` (exit `1`) and the figures in `error`, before anything is sent. A `review` job does the same, with
+  the same `error`; the plain `codezaiku review` exits `3` with the sentence on stderr, as before.
 - **`--wait <minutes>`** says how long somebody is waiting for this job; `0` means nobody is, which lets
   `--model auto` take a slower or free model (on OpenRouter, a saved model's free twin, priced at nothing).
   Without it the setting applies (5 minutes).
@@ -191,7 +197,9 @@ through OpenRouter that line names the providers too (`served`).
 | exit | status | meaning |
 |---|---|---|
 | `0` | `success` / `untested` | the agent finished. The difference is only whether an oracle verified it. |
-| `2` | `incomplete` | stopped on its turn budget. `files[]` still describes real work — it may have produced exactly what you asked and then kept looking for more to do. |
+| `0` | `planned` | `run --plan` handed over its plan; nothing was written. |
+| `0` | `reviewed` | `review` finished; its findings are the model's, each placed by the harness or set apart. |
+| `2` | `incomplete` | stopped on its turn budget, or at its `--max-usd` ceiling. `files[]` still describes real work — it may have produced exactly what you asked and then kept looking for more to do. |
 | `1` | `failed` | an oracle failed, or the run did. |
 | `143` | — | killed; see *Cancellation*. |
 
@@ -216,6 +224,32 @@ it back, after every other field, `git` included: a list of `{"path", "change", 
 under ~/.codezaiku/git-put-back/>"}`. The run went on; nothing of the run's commits, branches or tags is touched. A host that
 wants such a change kept applies it itself; see "What a job can leave in a repository" in SECURITY.md.
 
+**`gitFolder`** is present only when commands run in a sandbox and the workspace's `.git` is a file that names a folder outside
+the workspace which git's own structure does not show to be the workspace's: a linked worktree's folder whose `gitdir` names the
+workspace back, or a repository whose `core.worktree` names the workspace (a submodule's). That folder was left closed to the
+job's commands, to write and to read, and the field says so in a sentence. The job runs, and git in its commands says what it
+says. `git init --separate-git-dir` writes no `core.worktree`; `git config core.worktree <the workspace>` makes such a
+repository the workspace's.
+
+**`sandboxPaths`** is present only when commands run in a sandbox and something on the way to a rule of it was a link inside a
+folder the job's commands can write: a list of sentences, one for each link, file or named pipe CodeZaiku removed where one of
+its own folders belongs (a trace of an earlier job's command) and one for each path that got no rule because a link inside such a
+folder was on the way to it (a `.venv` in the project that is a link to a folder elsewhere). That sentence ends with the command
+that opens the link's target for reading, `codezaiku config set sandbox.read <what the setting holds>,<the real folder>`, for a
+link that is yours. See "What a job can leave in a repository" in SECURITY.md.
+
+**`leftRunning`** is present when anything ran for the job, its commands or CodeZaiku's own git: `{"count", "names", "grouped"}`. `count` is how many processes were still
+running when the job ended and were ended with it: what its commands, `--check` or the project's tests left running (a server for
+the tests, a watcher, a build daemon) and, when the job was stopped by a signal, the command it cut short. `--check` and the
+project's tests run before the job ends, so a server a command left running for them is still there. `names` says what they were, each name once with how
+many, ten names at most. `grouped` is true when the job had a group of processes of its own, which
+ends everything in it; where it had none (macOS, a Linux that gives no user namespace, no sandbox), `grouped` is false and `note`
+says why and what that leaves. See "What a job's commands leave running" in SECURITY.md.
+
+```json
+"leftRunning": { "count": 2, "names": ["python3", "sleep"], "grouped": true }
+```
+
 **`git`** is present only when CodeZaiku pushed a branch or opened a pull request for the run, after `networkRefused` and
 before `gitPutBack`: `{"pushed": [{"remote", "address", "branch", "from", "to", "commits", "force"}],
 "pullRequests": [{"remote", "repository", "branch", "url"}]}`, each list present only when it has an entry. `from` is the
@@ -227,13 +261,534 @@ appears.
 **`status` is deliberately not flattering.** `success` requires that a real test oracle *ran and
 passed*, with genuine counts. `untested` means the agent finished and nothing verified its claim —
 including when the model's own summary says its tests pass, because that is a claim, not a
-verification. `failed` means the oracle failed or the run did. No oracle runs on this path today, so a
-completed run reports `untested`. Map it accordingly: treat `untested` as completed-but-unverified, not
-as a failure.
+verification. `failed` means the oracle failed or the run did. The oracle is the project's own test command, which
+CodeZaiku finds and runs after the loop (or the command given with `--check`): a finished run whose tests ran and
+passed reports `success`, and one where no test command was found, or none ran, reports `untested`. A `--check` is your own
+oracle: a finished run whose check exits `0` reports `success`, whatever its output counts. Map it
+accordingly: treat `untested` as completed-but-unverified, not as a failure.
 
 **`gitRef` is never present.** CodeZaiku authors no commit, so there is no ref of ours to report. (Note
 this is not a guarantee that no commit can happen — a task that asks the model to commit will commit
 through the shell. See "Controlling git writes" below.)
+
+### Handing work over: check, hand-back, rules, ceiling, follow-up
+
+These options are for a program that hands coding work to `run` the way it would to a helper of its own: a brief in a file, a
+git worktree as the workspace, the tests it wants run, its rules, a ceiling on spend, a report to review, and a second round
+for what the review found.
+
+```bash
+codezaiku run --text @/tmp/brief-1.md --output-format json --no-session -q \
+  --check './gradlew test --tests CalcTest' --check-timeout 600 \
+  --rules @/tmp/rules.md --without tailscale,cloudflared,systemctl,docker \
+  --no-commit --report --max-usd 0.50 --keep --task-id calc-1
+# review the files, edit them if you like, then:
+codezaiku run --continue calc-1 --text @/tmp/review-1.md --output-format json --no-session -q
+```
+
+Each option adds one field to the document, after every field a run without it has. A run killed during the job still writes
+its document with these fields in it. A run without these options is as before, with one exception for every run: when no model
+server reported its context window when the job began (a server that loads its model on demand reports it only once the model is
+loaded), the window is asked again once the server has answered, and a job that ran its whole length on an assumed window says so
+in a field after the others: `"contextWindow": {"tokens": 8192, "assumed": true, "note": "…set CODEZAIKU_CTX…"}`.
+
+**`--check '<command>'`** is the check of the job. Its verdict is its exit code: `0` passed, anything else failed (whatever it
+printed), out of time no verdict. A check that exits `0` makes a finished run `success` even when its output counts no test; the
+rule that a run of no tests verified nothing is for the test command CodeZaiku finds itself. The loop holds the work to it (the model's `task_done` is answered with its
+result, once, when it fails), the model is told this is how the project's tests are run, and after the loop it gives the verdict
+(`status`, `testsRan` and the counts, read from its output as before). The harness runs no other test in the job: not the
+project's own test command, not the end-of-run green check, not the app boot. It runs from the workspace's root, in the
+project's environment, as written. `--check-timeout <seconds>` (180) is its limit each run; a check that runs out of time gives
+no verdict (`testsRan: false`) and says so:
+
+```json
+"check": { "command": "./gradlew test --tests CalcTest", "exit": 0, "seconds": 41, "timedOut": false }
+```
+
+**`--report`** makes one more model call after the loop, however it ended, that offers a single tool, `hand_back`. The loop's
+own prompts, tools and turns are the same with or without it. Beside the model's three lists the document puts what the
+machine knows: whether the turn limit was reached, the check that ran last and how it ended, and the job's rules. When the call
+fails or its answer cannot be read, `unavailable` says why and there are no lists.
+
+```json
+"report": {
+  "assumed": ["add() takes numbers only"],
+  "notDone": [],
+  "questions": ["Should add() accept strings?"],
+  "turnLimitReached": false,
+  "lastCheck": { "command": "./gradlew test --tests CalcTest", "ran": true, "passed": true, "exit": 0, "timedOut": false },
+  "rules": { "without": { "programs": ["tailscale"], "called": {} } }
+}
+```
+
+**`--rules <text|@FILE>`** are your standing rules for the job. They are in the system prompt on every turn, so a compaction
+cannot lose them, under the heading "RULES OF WHOEVER GAVE THE TASK", after the project's own conventions (kept in
+`~/.codezaiku/conventions/`, read at the start of every job) and before the task.
+
+**`--without <name>[,<name>…]`** gives the job's commands a stand-in for each program, first on their PATH, that prints
+"<name>: not available in this job" and exits 127. The model is told at the start which programs the job is without. The
+setting `run.without` gives the default list (empty as shipped). The stand-ins come first for every command run in the job's
+name, whoever starts it: the model's shell commands, the done check the model declares and its preparation, the project's tests
+and the end-of-run check CodeZaiku runs, your `--check`, and the app boot. A test the model wrote that calls the program meets
+the stand-in too. A program named by its full path (`/usr/bin/docker`) is not covered.
+
+```json
+"rules": {
+  "standing": { "given": true, "chars": 412, "where": "the system prompt, on every turn, after the project's conventions" },
+  "without": { "programs": ["tailscale", "docker"], "called": { "tailscale": 2 } }
+}
+```
+
+**`--no-commit`**: at the job's end git is as it was when the job began, and the work is in the working tree as unstaged and
+untracked changes. The model is told at the start that the work stays uncommitted and that whoever gave the task commits it.
+Two parts do it:
+
+- Where the workspace is a linked worktree and commands are sandboxed (Linux, macOS), the job's commands may write only the
+  worktree's own folder in the repository and its objects; the rest of the shared `.git` is read-only to them, so no branch, tag
+  or stash of the repository can move, and a `git commit` there fails with git's own "cannot lock ref". A plain repository
+  cannot be closed this way, and Windows has no sandbox.
+- On every platform the repository is read when the job begins and again when it ends, however it ends (a kill included,
+  before the document is written). What only this job can have moved is put back: the workspace's HEAD, the branch that was
+  checked out there when the job began, and the workspace's index (from a copy taken at the start and kept in
+  `~/.codezaiku/no-commit/`, where no command of a job can write; an index the job left as it was is not rewritten). Where the
+  sandbox closed the refs, a branch that moved was moved by someone else, and is listed and left. Every other ref that moved,
+  appeared or vanished during the job is listed and left alone: other workers in sibling worktrees and you in the main checkout
+  move refs too, and nothing says who did. The commits the job made stay in the repository's objects and are named. A merge,
+  rebase, cherry-pick, revert, am or bisect the job left in progress is forgotten first, without touching the working tree or the
+  index (git's own `--quit`; for a bisect, its state files and `refs/bisect/*` are removed), and listed under `forgotten`; one
+  that was in progress when the job began is left as it was. A stash made during the job is said in words under `stash`, since
+  then not all the work is in the working tree. Forgetting a merge or rebase can itself make one: git saves the operation's
+  autostash to the stash list. Then `stash` names the entry and says it came from the operation the job left in progress;
+  `git stash pop` puts it back into the working tree, and nothing pops it for you. The repository is read last, after the check,
+  the project's tests and the forgetting, which run code the model wrote or change the stash; nothing of the job runs after it.
+- Where the refs were not closed (a plain repository, a machine with no sandbox), the workspace's own branch is put back: if
+  someone else commits in the job's own workspace while a `--no-commit` job runs, that commit is taken off the branch (it stays
+  in the objects and is named), because nothing tells the two apart. With no sandbox, `confined` is `false` and the document
+  says that nothing kept the job's commands from the repository's other branches.
+- A workspace that is a folder inside a repository whose `.git` lies above it: with the sandbox on, the job's commands cannot
+  write that folder, and `refsClosed` says so; with it off, the put-back works from the repository's root.
+
+The document is the whole account of the put-back: what was forgotten, what was put back from what to what (with the job's
+commits named), what moved and was left, and what could not be put back. `putBack` holds one entry for each thing, with its
+final outcome; one that went back only on a second pass says so (`"pass": 2`). `finished` is `true` when everything was put
+back. The reading of the repository at the job's end is whole or it is not used: when any part of it fails or runs out of time,
+nothing is compared with it, listed as moved or put back from it, `finished` is `false`, and `endReading` says so with where
+HEAD and the branch were when the job began. When the program is being ended (a kill, Ctrl-C), the put-back, waiting for one
+already under way included, has a few seconds (`run.putback_budget`, 5, within the kill's own budget below), and each git call
+a limit within them; a put-back that waited for another keeps 2 of its seconds to read and put back, or does not start. Only
+one put-back runs at a time. What was not put back in that time is listed under `notPutBack`, each with the git command that
+puts it back by hand, and `finished` is `false`. Once the end has given up on the put-back, no git of CodeZaiku's starts any
+more, and every one running is ended with what it started, so none is left running when the document is written.
+
+```json
+"notPutBack": { "refs/heads/calc-1": "git update-ref refs/heads/calc-1 <id>", "HEAD": "git symbolic-ref HEAD refs/heads/calc-1" }
+```
+
+**A job in a linked worktree.** Where the workspace is a linked worktree and commands are sandboxed (Linux, macOS), a job that may
+commit (`run` without `--no-commit`, `code`, `loop`, `decompose`, and the MCP `code` tool) works on a detached HEAD, and its
+commits go on the worktree's branch when it ends. This is new: before, a job there could move any branch or tag of the whole
+repository. Its commands cannot:
+
+- make or move a branch or a tag of the repository, the main checkout's branch included;
+- stash, fetch or pull (a fetch cannot update `origin/<branch>`);
+- add notes, or make another worktree (`git worktree add`);
+- write the repository's shared settings (`git config`), or rerere's record of resolved conflicts.
+
+They can write the worktree's files, the worktree's own folder in the repository (its HEAD, index and logs), the repository's
+objects, and Git LFS's store (`<repository>/.git/lfs`) when it is there at the start; the rest of the shared `.git` is
+read-only to them. `--open-refs` (or the setting `run.open_refs`) gives a job that has to do any of these the repository as
+before.
+
+- At the start, CodeZaiku reads the branch and the commit it is at, writes a record of them in `~/.codezaiku/worktree-branch/`
+  (where no command of a job can write), and detaches HEAD at that commit with `git update-ref --no-deref`: no hook of the
+  repository runs, and the index and the working tree are not touched. A worktree whose HEAD is detached already is left so.
+- During the job the refs are closed as under `--no-commit`: the job's commands commit, amend and rebase their own commits,
+  and git refuses a new or moved branch or tag, a stash, and a fetch or a pull, which cannot update `origin/<branch>`
+  ("cannot lock ref 'refs/remotes/origin/main' … Permission denied"). Each commit there also prints git's "Unable to create
+  '…/packed-refs.lock'", and is made all the same. The model is told this at the start, and again on `--continue`.
+- At the end, the last thing before the document (on a kill too, within the put-back's few seconds): when HEAD is still at
+  the commit the job began on, HEAD is put back on the branch. When HEAD descends from it, the branch is still where it was, no
+  merge or rebase is left in progress and the branch is checked out in no other worktree, the branch is moved to the job's
+  last commit by a compare-and-set (`git update-ref <branch> <new> <old>`) and HEAD put back on it: you find what a job that
+  committed on the branch left before. Otherwise nothing is moved, HEAD stays where the job left it, and `worktreeBranch` says
+  why, where the work is, and the git commands that put it on the branch by hand. Every other ref that moved during the job is
+  listed under `movedBySomeoneElse` and left. The reflogs of HEAD and of the branch name CodeZaiku's job at each step.
+- A job that ended without its end (killed outright, the machine going down) leaves the worktree on a detached HEAD at its last
+  commit, with the branch where it was. The next job there that may commit puts the commits on the branch first, under the same
+  rules, and says so under `recovered`; `git switch -C <branch>` in the worktree does it at once, if the branch is still where it
+  was. A record left by a job in another repository whose worktree was at the same path is dropped, and `recovered.dropped`
+  says so.
+- One job at a time in a worktree: a job that may commit, started where another job that is still running holds the branch, is
+  refused before any model call (`failed`, with `error` naming that job), and `code`, `loop` and `decompose` print the same
+  sentence and exit with 3. Give each job a worktree of its own, or start it when the other has ended. A review, a plan, an ask
+  and `--no-commit` are not refused, and with `--open-refs` the job runs as before.
+- Where this cannot be done (a machine with no sandbox, Windows, a worktree whose branch has no commit yet) the job runs as
+  before and `worktreeBranch.note` says its commands were not kept from the repository's other branches. A plain repository is
+  as before, with no field: the sandbox cannot make a folder inside the workspace read-only.
+- The chat is as before: a person is there and is asked before a git write. An ACP session is as before too: its client is
+  asked before a shell command CodeZaiku recognises as a git write. A review, a plan, an ask and `--no-commit` are as they were.
+- With `git.push` set, CodeZaiku's push of the worktree's branch during such a job sends the job's HEAD to that branch on the
+  remote, and its answer names the commit.
+
+```json
+"worktreeBranch": {
+  "branch": "refs/heads/work",
+  "began": "<the commit work was at when the job began>",
+  "head": "<the job's last commit>",
+  "commits": ["<the job's last commit>", "<its first>"],
+  "moved": true,
+  "onBranch": true,
+  "refsClosed": "the repository's branches, tags and stash were closed to the job's commands (a linked worktree, the Landlock sandbox)",
+  "movedBySomeoneElse": [],
+  "finished": true
+}
+```
+
+When the branch was not moved, `moved` and `onBranch` are `false`, and `why` and `byHand` say what stood in the way and what
+puts the work on the branch. A folder or a branch name in `byHand` that holds a character a shell treats specially is in single
+quotes:
+
+```json
+"why": "work is no longer where it was: someone else moved it to <id> while the job ran",
+"byHand": "The job's work is at <id>. git -C /src/wt switch work && git -C /src/wt cherry-pick <began>..<head> puts the job's commits on top of what is on work now"
+```
+
+```json
+"noCommit": {
+  "repository": true,
+  "confined": true,
+  "forgotten": [ { "operation": "merge", "how": "git merge --quit" } ],
+  "refsClosed": "the repository's branches, tags and stash were closed to the job's commands (a linked worktree, the Landlock sandbox)",
+  "putBack": [
+    { "what": "HEAD", "from": "<commit the job left HEAD at>", "to": "refs/heads/calc-1", "commits": ["<id>"],
+      "commitsKept": "the job's commits stay in the repository's objects: git show <id>" },
+    { "what": "index", "from": "as the job left it", "to": "as it was when the job began" }
+  ],
+  "moved": [ { "ref": "refs/heads/main", "from": "<id>", "to": "<id>" } ],
+  "finished": true
+}
+```
+
+**`--max-usd <amount>`** is a ceiling on what the run may spend. Just before each request the run sends to a model (the working
+model's, the overseer's, a compaction's, the hand-back's, and every resend), in the form its host gets it, the most it can cost is
+worked out from the saved prices: its prompt as counted (ASCII characters at three to a token and any other character at two
+tokens, or the ratio the server counted on the previous request with a tenth more, whichever gives more) and the completion limit
+the request carries, whatever set it (a hosted API's own floor for a call without thinking, a template setting of yours). While
+a request is out, its most is held against what is left, so two requests at once cannot both take it. Through OpenRouter every
+request of the run carries the saved prices as `provider.max_price`, so the router sends it only to a provider at
+those prices or under, and its refusal is said as "no provider at or under the saved prices served this call". A run with the
+distiller seat set (`CODEZAIKU_DISTILLER_URL`) is refused unless that seat is on this machine or its own network: its calls carry
+no token counts and cannot be priced. A model reached through a proxy on your own network that forwards to a paid API costs
+money: save its prices, and the ceiling holds by them. The bound takes the dearer of the input price and the price of a write
+to the host's prompt cache (a fourth saved price, `in/out/cache/write`; on the Claude API with none saved, twice the input
+price). Each request is counted on its own. A request that reached no server costs nothing: the name did not resolve, the
+connection was refused or could not be made in time, a pooled connection had expired before anything was written, or the other
+side closed the connection within 2 seconds of the send with no byte of an answer (a connection closed while idle; the request
+is then sent again on a new one, which is counted on its own). An answer that says nothing was generated (an error status, a
+rate limit, a server busy before it began) costs nothing; an answer with its token counts costs what they say; any other end
+(no answer in time, a connection that broke later, an answer without counts, a body cut off, a server error that came after the
+model wrote, such as llama.cpp's 500 on a tool call that does not parse) counts at its worst case; `ceiling.assumed` says how
+much of `spent` that is. A request that does not
+fit at its full completion limit is sent with the limit lowered to what is left after the prompt's worst case, as long as that leaves at least `run.ceiling_floor` tokens (4,096) for the answer;
+the request carries the lowered limit, so the bound still holds, and the run's log says so once. An answer cut off at a lowered
+limit is handled as any answer cut at its limit: a tool call cut in half is not run, and the model is told to make it smaller.
+Below the floor the request is not sent: the run ends `incomplete` (exit `2`) with its files
+kept, and `summary` starts "stopped at the ceiling:". What a call cost is the host's own figure where its answer carries one
+(`usage.cost`), else its tokens at the saved prices. A model with no prices saved is refused before the run starts, with a
+sentence that names `codezaiku model set <name> --prices <in>/<out>`; a model whose calls cost nothing runs and the ceiling
+never binds: an id that ends `:free`, or a server on this machine or its own network (a loopback, private, link-local or
+carrier-grade NAT address, or a name that resolves only to such addresses) that is not one of the metered APIs CodeZaiku knows.
+The monthly caps of saved models work as before beside it.
+
+```json
+"ceiling": { "amount": 0.5, "spent": 0.4812, "assumed": 0.0, "stopped": true }
+```
+
+`stopped` is true when the job's work was stopped by the ceiling; a hand-back that did not fit what was left says so in `report`.
+
+**`--keep`** keeps what a later run needs to go on as the same worker: the conversation as the loop holds it after its
+compactions, its plan, the check it declared, the files it wrote and read, and the options it ran with. It is kept in
+`~/.codezaiku/jobs/<id>.json`, readable by you only, every text through the same redaction as everything else CodeZaiku
+writes down, never in the workspace, for `run.keep_days` days (14) after its last round. The setting `run.keep` keeps every
+run. The job's id is your `--task-id`, or one made here.
+
+**`--continue <id> --text <follow-up|@FILE>`** runs the next round: in the same workspace (another one is refused), from the
+earlier conversation, with your follow-up as the next message and, from the machine, the names of the workspace's files that
+changed since that round ended. `--check`, `--check-timeout`, `--rules`, `--without`, `--no-commit`, `--report`, `--max-usd`, `--max-turns`,
+`--model`, `--overseer` and `--drive` given again replace the kept ones; not given, the kept ones hold. Its document is a
+whole one of its own: `files[]` and `cost` are this round's, `totalCost` the job's. An id that is unknown, past its days, or
+running now is refused in a sentence (`error`), with exit `1`, before any model call. One run holds a job by a lock on a file in
+`~/.codezaiku/jobs/`; where the home's file system takes no lock, `--keep` and `--continue` are refused in a sentence that says so.
+Each round is a job of its own: what the earlier round's commands left running (a server, a watcher) ended with that round, so a
+round that needs one starts it again.
+
+```json
+"job": { "id": "calc-1", "round": 2, "canContinue": true, "keptUntil": "2026-12-19", "totalCost": 0.0931 }
+```
+
+**`--plan`** asks for the plan before any file is written. The model reads what it needs with the tools a review has (its commands
+may only read the workspace where commands are sandboxed), then hands over its plan through one tool, as the hand-back is taken:
+the steps in order, each a short sentence and the files it touches, the command it would run as the check, and what it does not
+know and would assume. `status` is `planned` (exit `0`), and `files` is empty by git's reading of the workspace, not by the model's
+word. `--report`'s lists are not asked again: the plan carries the unknowns. `--check`, `--rules`, `--without` and `--max-usd` hold
+(the ceiling over the planning calls too). A plan job runs none of the coding loop's end-of-work checks: no test run, no boot of
+the app, no check or prepare command started by the harness, and nothing sends the model back to write; its `task_done` leads
+straight to the hand-over. The model is told at the start that the job reads and that it checks a suspicion by reading the code.
+Its commands are held as a review's are, and its `readOnly` says the rule that was in force (see the review below).
+With `--keep`, `--continue <id> --text <go ahead|the corrections>` works the plan as corrected, from the conversation that made it
+(its steps are the ones the loop follows); `--continue <id> --plan` plans again with the corrections. When the hand-over call fails
+and the loop's own planning call made a plan, its steps stand, with `fromLoop: true` and `unavailable` saying why.
+
+The next round is held to the plan's `check`, unless that round is given `--check`. A check given with `--check` to the plan job
+itself is kept by the next round, as every kept option is. When the loop's own planning call declared a different check, the plan
+says it as `loopCheck`, and `checkUsed` is the one the next round is held to (null: none); the loop's own is never used in the
+plan's place.
+
+```json
+"plan": {
+  "steps": [ { "step": "Add add(a, b) below sub in calc.py", "files": ["calc.py"] },
+             { "step": "Check that add(2, 3) is 5", "files": [] } ],
+  "check": "python3 -c \"import calc; assert calc.add(2, 3) == 5\"",
+  "unknowns": ["add takes numbers only"],
+  "loopCheck": "python3 check_add.py",
+  "checkUsed": "python3 -c \"import calc; assert calc.add(2, 3) == 5\""
+}
+```
+
+**`--no-web`**: in this job the harness makes no web search, fetches no page and asks the library nothing of its own doing: no
+research before the work, none when the check keeps failing. The job's commands reach what the sandbox's network rule lets them,
+as without it. The setting `run.no_web` gives the default (off). `run --plan` and `review` take it too. With or without it, every
+document ends with `web`: what the job asked of the web by the harness's own doing. `searches` and their `queries`, `pages` and
+their `addresses` are as they were asked; `requests` counts every request that left, recorded where it is sent, and `sent` names
+each one's host (`to`) and what it carried (`what`): each backend a search was tried on, the scholar search's two services, each
+host a page's redirects reached, the call that turns Google's result links into addresses, a page read through Firecrawl, a
+question to the library. Then the `library`'s questions and the `seconds` spent; zeros when it asked nothing. Every text in it
+passes through the redaction first, and an address is printed as its scheme, host and path: its query, where a signature or a
+token rides, is left out and marked `?…`. A search's words are printed as they were asked.
+`notCounted` says what the account does not hold: the downloads of a build tool the harness starts, and what the job's own
+commands send.
+
+```json
+"web": { "allowed": true, "searches": 1, "queries": ["how to add two numbers in python"], "pages": 1,
+         "addresses": ["https://docs.python.org/3/tutorial/introduction.html"], "requests": 3,
+         "sent": [ { "to": "google.serper.dev", "what": "how to add two numbers in python" },
+                   { "to": "localhost", "what": "how to add two numbers in python" },
+                   { "to": "docs.python.org", "what": "https://docs.python.org/3/tutorial/introduction.html" } ],
+         "library": [], "seconds": 41.3,
+         "notCounted": "the downloads of a build tool the harness starts (a Gradle distribution, say) and whatever the job's own commands send: they do not pass through the harness's web tools" }
+```
+
+### What a job is doing while it runs: `--status-file`
+
+`--status-file <path>` on `run` (with `--plan` and `--continue` too), `review` and `ask`: the harness, never the job's commands,
+writes one JSON object there when the job starts, at every turn, when a check ends, when the job waits, checks or ends, and at least
+every 15 seconds (the setting `run.status_every`). Each write is whole: a new temporary file beside it, under a name nobody can guess
+and never through a link, then a move, so a reader never sees half of one. The file and its temporary file are readable by their
+owner alone (mode 0600). The path is yours, with three rules, each refused before any model call (exit `2`, a sentence on stderr):
+its folder must exist; it may not lie in a folder the job's commands can write (the workspace, its repository's own folders, the
+project's environment folder, the caches, the job's temporary folder, the shared memory folder, and what `sandbox.write` adds), not
+even where git ignores it, because the job's commands could write it there; and a file already at the path is written over only when
+it is a status file of CodeZaiku's (its first field, `kind`, says so) or empty (a name you reserved with `mktemp`, say): a link, a
+folder or any other file there is refused.
+
+It holds `kind` ("codezaiku status file"), `state` ("starting", "waiting" for a place in line, "running", "checking", "ending",
+"ended"), `waiting` (`for` what, `since` when) while it waits, `pid`, `started`, `written`, `everySeconds`, `turn` and `maxTurns`,
+`lastStep` (the tool called and its first argument, redacted and then cut short, never what a file holds), `lastCheck` (the last done
+check's result, redacted and then cut to 300 characters), and then the document so far, built by the code that builds the document:
+the files the job's tools wrote so far (git's reading of the workspace is taken at the end), a review's `findings` so far, an ask's
+`citations` so far, the ceiling's `spent`, the `web` account so far, the job's `line`, the job's id. `status` comes once the job has
+ended: then `state` is "ended" and the file holds the whole final document. It is not removed.
+
+The file is written on a thread of its own, and nothing else waits for it: on a folder that stalls (a network mount that stops
+answering), the job's turns go on, its document comes on stdout as it always does, and at its end the last write is waited for only
+within the 8 seconds a killed job has for its document.
+
+A status file whose `written` is older than three of its `everySeconds`, and whose `pid` no longer runs (`kill -0 <pid>` fails), is
+a job that died without writing its end.
+
+```json
+{ "kind" : "codezaiku status file", "state" : "waiting",
+  "waiting" : { "for" : "a place on http://localhost:4742", "since" : "2026-12-06T04:13:52.094046380Z" },
+  "pid" : 3964442, "started" : "2026-12-06T04:13:51.709737791Z", "written" : "2026-12-06T04:13:52.094097641Z",
+  "everySeconds" : 15, "turn" : 0, "maxTurns" : 40, "taskId" : "run-b", "workspacePath" : "/work/calc-b", "files" : [ ],
+  "line" : { "server" : "http://localhost:4742", "asked" : "1", "jobsAtOnce" : 1, "place" : null, "waitedSeconds" : 2.4, "waiting" : true },
+  "…" : "…" }
+```
+
+### A second read: `review` as a job
+
+`codezaiku review <project> [gitRef] [drive] [maxTurns]` prints its findings for a person, as before, with three changes to what it
+sends the model when a change is large:
+
+- A change over 12,000 characters that fits in one bundle once its generated files (lock files, vendored trees, minified bundles)
+  are set aside is sent as that bundle. Before, the first 12,000 characters of the whole diff were sent, generated files included.
+- A change over 12,000 characters made only of generated files sends none of them; the model is told the change is made only of
+  generated files, and which. Before, the first 12,000 characters of them were sent as the change.
+- In a review in bundles, a bundle larger than 12,000 characters (one file whose part of the diff is that large) is cut to that,
+  and the model is told to read the file for the rest. Before, it was sent whole, which could not fit a model's window.
+
+Given any of these options it is a job with one document, the way `run` is:
+
+```bash
+codezaiku review . --uncommitted --brief @brief.md --output-format json -q --task-id rev-1
+```
+
+- `--output-format json`: stdout carries the one document; narration goes to stderr, `-q` silences it, and a review that is killed
+  still reports what it found so far.
+- `--uncommitted`: the working tree against HEAD, new files included (each untracked file git does not ignore is read as a new
+  file: plain files only, never through a link, each within five seconds; nothing of the index or the repository is touched).
+  Generated files (a lock file, a vendored tree, a minified bundle), tracked or new, are set aside first and named in `leftOut` as
+  "generated"; they count against no limit. The rest is sent within three limits, which are settings: one file (256 KB), the
+  number of new files (500, spent on the folders with the fewest new files first, so a folder of hundreds nobody ignored is what
+  goes over), the whole change (512 KB). What is over a limit is not sent, and `leftOut` names it with its reason: "too large",
+  "over the count of new files", "over the size of the whole change", "a repository of its own inside the project", "not text"
+  (by its bytes, or because the project's `.gitattributes` marks it `binary` or `-diff`), "not a plain file", "not read in time" (the new files together are read within 30 seconds). `reviewed.limits`
+  gives the figures in force. A change none of whose files is sent is said to the model as that, never as "the change below". A git ref works as `git diff` takes it: one ref is the
+  working tree against it, `A..B` the change between two commits, `A...B` since their merge base.
+- `--brief <text|@FILE>`: what to look for, in your words, put before the model after the review's own goal. The deliverable is the
+  same: each defect through `report_finding`.
+- `--rules`, `--without`, `--max-usd`, `--model`, `--task-id`, `--max-turns`, `--no-web` hold as they do for `run`, by the same code.
+  An option of `run` alone, or one `review` does not know, is refused in a sentence (exit `2`). A review writes nothing: its tools
+  only read; where commands are sandboxed they may read the project, its repository, the project's environment folder and the
+  caches and write their temporary folder alone (`readOnly` says the rule that was in force, and says so when your own
+  `sandbox.write` setting left one of them writable); a language server that writes into the project is not started for it (only
+  pyright and typescript-language-server are); `files` is what git's reading of the workspace says changed. Nothing is made for it
+  in the project's environment folder: no environment, no home, no cache; where none was made by an earlier job, its commands have
+  none, and a build, an install or a test run that writes cannot run. The model is told at the start that the job reads and that it
+  checks a suspicion by reading the code and the tests that cover it, and, where it is told how to report, that a finding quotes
+  code of the change and a command that fails because it may not write is no finding. `--without`'s stand-ins keep their record in
+  the job's temporary folder, so a review counts their calls as a run does.
+- Whatever moved in the repository while a review ran was moved by somebody else: the review puts nothing back. `noCommit` says so
+  in its `note`, and lists under `moved` what moved, as it is now.
+- With `CODEZAIKU_SARIF` set, the review writes the SARIF file as the plain review does, and `sarif` says where (`path`, `written`);
+  a SARIF file it writes inside the project is not among its `files`.
+- A review of a folder inside a repository, where commands are sandboxed, says in `noCommit.refsClosed` that the repository's own
+  folder lies outside the workspace, as `--no-commit` does.
+
+Its `status` is `reviewed` (exit `0`: finished, which is not verified), `incomplete` (exit `2`: out of turns or at the ceiling, with
+what it found so far) or `failed` (exit `1`, with `error`). A review in bundles is `reviewed` only when every bundle was: a bundle
+that ran out of turns, met a model that was away, or was stopped at the ceiling (the bundles after it are not run) makes it
+`incomplete`; when no bundle could run at all it is `failed`. Its `turns` are every bundle's, summed.
+
+```json
+{
+  "taskId": "rev-1", "workspacePath": "/work/calc", "status": "reviewed",
+  "findings": [ { "severity": "high", "file": "door.py", "startLine": 2, "endLine": 2, "side": "new",
+                  "snippet": "    return True", "body": "any key opens the door" } ],
+  "unplaced": [ { "severity": "low", "file": "calc.py", "snippet": "nothing = like_this()", "body": "a quote that is nowhere" } ],
+  "reviewed": { "scope": "the working tree against HEAD, new files included", "changedFiles": ["calc.py", "door.py"],
+                "linesAdded": 4, "linesRemoved": 0, "shown": "cut", "diffChars": 612, "shownChars": 612,
+                "leftOut": [ { "file": "data.csv", "reason": "too large" } ], "cut": [],
+                "limits": { "fileKb": 256, "newFiles": 500, "wholeKb": 512 }, "brief": true },
+  "passes": 1, "turns": 3, "summary": "Two defects reported.", "model": "stand-in", "host": "127.0.0.1",
+  "usage": { "prompt": 3000, "cached": 0, "written": 0, "completion": 150 },
+  "files": [], "filesSource": "git's reading of the workspace before and after",
+  "readOnly": "the project, its repository, the project's environment folder and the caches were read-only to the job's commands, which could write their temporary folder alone (the Landlock sandbox)",
+  "noCommit": { "repository": true, "confined": true,
+                "note": "This job could not write, so nothing was put back: what moved while it ran was moved by somebody else, and is listed under moved as it is.",
+                "forgotten": [], "putBack": [], "moved": [], "finished": true },
+  "web": { "allowed": true, "searches": 0, "queries": [], "pages": 0, "addresses": [], "requests": 0, "sent": [], "library": [], "seconds": 0.0, "notCounted": "…" }
+}
+```
+
+`findings` are those the harness placed from the code the model quoted, in the change (or the file) as the model was shown it, whose
+redaction keeps the lines (a masked key block is the mask and the block's other lines left empty), so a line is the file's own;
+`side` `new` for code the change has and `old` for code it deletes; `unplaced` are those whose quote was found nowhere, never among the placed. `reviewed.shown` is `whole` (all of the
+change, in one request), `bundles` (a large change reviewed a few files at a time, all of it shown) or `cut` whenever anything was
+left out (`leftOut`) or shown only in part (`cut`: each such file, the characters of its part of the diff, `chars`, and how many
+were shown, `shownChars`; a file larger than one request's share, 12,000 characters, is in a bundle of its own, cut to that share).
+`diffChars` is the size of the change as it was read, `shownChars` how much of it the model was shown. A review in bundles lists
+them under `reviewed.bundles`: each one's `files`, how it `ended` ("reviewed", "ran out of turns", "the model was away", "stopped
+at the ceiling", "not run: …") and its `turns`.
+
+### A question about the code: `ask`
+
+```bash
+codezaiku ask . --text 'where is a refused sign-in counted, and what resets the count?' --output-format json -q --task-id ask-1
+```
+
+A reading job, as a review is: the read-only tools, the read-only sandbox, nothing written, nothing of git put back, no environment
+made, and no web (it has no web tool and makes no research pass). The model answers through one tool: the answer in plain sentences,
+each that rests on code ending with the numbers of its citations, and for each citation the file and the code, quoted, never a line
+number. The harness finds each quote in the file it names, in the file's text as the model was shown it: redacted, by a redaction
+that keeps the file's lines (a masked key block is the mask on its first line and the block's other lines left empty), so the lines it
+writes are the file's own, and the code it prints with each citation is cut from that same text. A masked value in a quote is matched
+as the mask it reads, like any other word. Each line is trimmed and its runs of spaces made one, as a review's quote is, and the lines
+read as one run of words, so a quote matches whatever its indentation and across a line the model wrapped otherwise than the file; at
+word boundaries only; one place per line at most. A quote is placed as it was written: a line of it that begins with `+` or `-` (a
+continued expression, a Markdown or YAML list) is code; only where it is found nowhere as written are a diff's marks taken off its
+lines. Where the same code is in more than one place, the place nearest the answer's other citations in that file is taken (with none,
+the first), and `alsoAt` lists the others. Each cited file is read once for the answer, as a review reads a new file: a plain file,
+never through a link, up to 4 MB, within 5 seconds; reading and placing an answer's citations take 30 seconds at most, placing 10 of
+them. A cited path is named by the file's own spelling (on a file system that folds case, `Auth.py` is named as the file is). A quote
+found nowhere in the named file, in a file that is not there, outside the project, not a plain file, not text, too large, not read in
+time, or not placed in time, is no citation: it is in `unplaced` with `why` saying which, and the answer's number for it reads "(not
+found)".
+`--rules`, `--without`, `--max-usd`, `--model`, `--task-id`, `--max-turns`, `--status-file`, `-C` hold as they do for `run`.
+
+Its `status` is `answered` (exit `0`: an answer was given; it is not verified), `incomplete` (exit `2`: none was, out of turns, at the
+ceiling, or finished without one) or `failed` (exit `1`, with `error`). Without `--output-format json` it prints the answer and each
+citation as `file:line` for a person before the document.
+
+```json
+{ "taskId" : "ask-1", "status" : "answered",
+  "answer" : "A refused sign-in is counted in refuse, which adds one to the user's count [1]. reset sets the count back to nought [2]; check calls it after a sign-in that worked [3]. The count is also written to a log [4 (not found)].",
+  "citations" : [ { "n" : 1, "file" : "auth.py", "startLine" : 4, "endLine" : 5, "snippet" : "def refuse(user):\n    FAILED[user] = FAILED.get(user, 0) + 1", "tracked" : true, "alsoAt" : [ ] },
+                  { "n" : 2, "file" : "auth.py", "startLine" : 10, "endLine" : 10, "snippet" : "    FAILED[user] = 0", "tracked" : true, "alsoAt" : [ ] },
+                  { "n" : 3, "file" : "auth.py", "startLine" : 16, "endLine" : 17, "snippet" : "    reset(user)\n    return 0", "tracked" : true, "alsoAt" : [ ] } ],
+  "unplaced" : [ { "n" : 4, "file" : "auth.py", "quote" : "log.info('refused %s', user)", "why" : "the quote is not in auth.py" } ],
+  "turns" : 3, "summary" : "Answered.", "model" : "stand-in", "files" : [ ],
+  "readOnly" : "the project, its repository, the project's environment folder and the caches were read-only to the job's commands, which could write their temporary folder alone (the Landlock sandbox)",
+  "web" : { "allowed" : false, "…" : "…", "note" : "an ask uses no web: it has no web tool and makes no research pass" } }
+```
+
+### Jobs side by side: a place in line
+
+A model server answers a fixed number of requests at once, and a job past it slows every job on that server. When you ask for a
+limit, a job (`run`, `review`, `ask`) takes a place before any request that may load its model, and holds it for its life: one of N
+lock files under CodeZaiku's home (`line/`), held with the operating system's file lock, as a kept job's is, so a job that dies frees
+its place with its process. Nothing is taken unless you ask:
+
+- `codezaiku model set <name> --jobs <n|auto>` limits that model on its server (`0`: no limit for it, whatever the setting says);
+- the setting `jobs_at_once <n|auto>` limits a model server on this machine or its own network; a hosted API is limited only by a
+  number saved on its model.
+
+With neither, nothing is taken, no file is made and the job sends what it always sent. `auto` is the server's own number:
+llama.cpp's `total_slots`, read from its `/props`, which loads nothing. Each count is one thing at one number: two models with numbers
+of their own are counted apart, and two different numbers never share a count. `localhost` and the loopback addresses are one server.
+
+A server that loads models on demand (llama-swap) says its number only once a model is loaded, and holds one model at a time: a job of
+another model swaps the running one out. Under `auto` (asked on a model or by the setting) a server is counted as one server, by its
+address, through its door, one lock: every job takes the door before it reads the number recorded there and takes a place, and gives it
+back as soon as it has one. A job whose server said its number without loading anything goes by that number and records it for every
+job after it; a job that could not ask goes by a number so recorded, or by one recorded for its own model; jobs of one model run side by
+side up to their number. Any other job must run alone: it keeps the door and takes every place as they free; once it holds them all its
+model loads, it records the number the server then says with its model, gives back every place but one, and gives back the door. So
+two models never load at once, a job of another model runs only when none of the first is running, and jobs come in in the order they
+get the door. From the moment a job that must run alone takes the door, every job at that address waits behind it until the jobs
+running there end and its model has loaded. A job of the recorded model reads the server's number with its window, and records it when
+it differs (a server restarted with fewer slots is corrected by the next job). A server that never says runs one job at once under
+`auto`. An overseer on a server that does not say its number is not counted: its `line` entry says so, it holds no place, and its model
+may load while other jobs run there. A number asked for (not `auto`) on such a server counts that model alone and does not go through
+the door.
+
+With no place free the job waits, sending none of its work: it says so on stderr once, its status file says "waiting", and it looks
+again every 3 seconds. `--wait <minutes>`, which says how long somebody waits for the job, bounds that wait where it is given (`0`:
+nobody waits, no bound): when it runs out the job ends `failed` with a sentence, none of its work sent. A job ended while it waits (a
+signal) ends `failed` with `interrupted` and an `error` that says what it waited for and how long; one ended while it held a server
+alone and its model loaded says that. Apart from the door, the order is first come, first served as far as the locks give it, which is
+not strictly: the first waiting job to look after a place is freed takes it. A job whose overseer is counted apart takes a place there
+too, the two always in the same order, so two jobs never hold one each and wait for the other. Where the file system of CodeZaiku's
+home takes no lock, or the line's folder cannot be made, the job says so once on stderr and runs without a place.
+
+The document's `line` says what happened, and is absent when no limit was asked for: the `server`, the `model` when the number is
+the model's own, what was `asked`, the number gone by (`jobsAtOnce`; null while a job holds a server alone to learn it), the `place`
+and `waitedSeconds`; `place` is null for a job that never got one; `note` says why a job ran alone, and `counted: false` with a `note`
+for a count the job holds no place on.
+
+```json
+"line" : { "server" : "http://localhost:4742", "asked" : "1", "jobsAtOnce" : 1, "place" : 1, "waitedSeconds" : 6.0 }
+```
 
 ### Large repositories and the context window
 
@@ -325,7 +880,11 @@ a syncing host would then attribute to the agent.
 
 Send `SIGTERM`. CodeZaiku kills its descendant processes, emits the same JSON document with
 `"interrupted": true` and whatever files were already written, and exits `143`. A killed run still
-tells you what it changed, because those files are on disk either way.
+tells you what it changed, because those files are on disk either way. `codezaiku run` writes that document within
+`run.kill_budget` (8 seconds) of the signal, so a 10-second grace before a `SIGKILL` (a common default when a container is stopped) holds: every step on the
+way (the put-back of `--no-commit`, the record of spending, the git calls that list the files) is held to what is left of it.
+When there is no time left to read git, `files[]` is what the job's own record holds, `filesComplete` is `false` where that
+record is not complete, and `filesNote` says why.
 
 A program that drives `codezaiku chat` through a pipe stops a turn with `SIGINT`, as a person does with
 ctrl-C: the model's answer in flight and the command the job is running are ended, the chat prints
@@ -425,6 +984,69 @@ The ops tools (`fix`, `serve`, `watch`, `investigate`) obey the authority ladder
 `propose`: a session can diagnose and suggest, and nothing is restarted unless you raised the
 authority yourself (`codezaiku config set ops.authority guarded`).
 
+The server speaks MCP revision 2026-07-28 to a request that names it in its `_meta`, and 2024-11-05,
+2025-03-26, 2025-06-18 and 2025-11-25 after `initialize`, answering with the client's own revision.
+Over stdio only.
+
+### `code`, `review` and `ask`: the job's options as arguments, the job as a task
+
+These three tools take the options of `codezaiku run`, `review` and `ask` as their arguments, in
+camel case: `--max-usd` is `maxUsd`, `--no-commit` is `noCommit`, `--check-timeout` is
+`checkTimeout`. `goal` is the task for `code` and `question` the question for `ask`; `project` takes
+the place of `-C`. `-q`, `--output-format`, `--status-file` and `--no-session` are not arguments: a
+call is answered with the document, and the job keeps its own status file.
+
+A call of `ask`, a call from a client of revision 2026-07-28, and a call of `code` or `review` that
+gives an argument of the option table the tool did not take before, start the command itself
+(`codezaiku run`, `review` or `ask`) as a process of its own, and the result is the job's document, as
+`structuredContent` and as its JSON text. A job whose status is `failed`, or that was ended, is the
+tool's error (`isError`). Before anything starts, the server makes `project` absolute from its own
+working directory and refuses one that is no folder or begins with `-`; a review's `scope` that begins
+with `-` is refused, and a patch (`@<path>`) is read only from a file inside the project. A scope git
+cannot make a diff of, or a patch that cannot be read, fails the review with git's own words; it is
+never reviewed as a change with nothing in it. A refusal
+the command line makes before any model call (an unpriced model under `maxUsd`, an unknown job to
+`continue`) is the tool's error with that sentence too. A client of revision 2026-07-28 is refused an
+argument the tool does not take.
+
+A call of `code` or `review` from an older client that gives only the arguments the tool took before
+(`project`, `goal`, `mode`, `maxTurns`, `drive`, `model`, `async`, and review's `scope`) is answered
+as before: the job runs inside the server and the result is three lines of text; an argument it does
+not know is ignored, as it always was. In a linked worktree the job's branch is held as `code` holds it
+(see "A job in a linked worktree"): the model is told, and the lines `code` prints about the branch at
+its end follow the text, each beginning `worktree:`. **Give such a call any one argument of the option table and it
+is the new form, which changes three things at once: the result is the job's document, a `drive`
+left out is the one you set (not `http://localhost:8200`), and the job runs as a process of its own.**
+
+Each job has a folder of its own, `~/.codezaiku/mcp-jobs/<id>/`, readable by you alone: `job.json`
+(what was asked), `pid`, `status.json` (its status file), `document.json` and `stderr.txt`. A job
+handed back as a task, or started with `async`, runs in a session of its own: it goes on when the
+server ends, and any later server process reads it by its id, so the app that started it may close.
+A host that ends the server together with every process the server started (a Windows job object, or
+a kill of the whole process tree) ends those jobs too. A
+call that waits for its job is tied to it: when the call is given up (`notifications/cancelled`) or the
+server ends, its job is ended as `tasks/cancel` ends one. At most `mcp.jobs` (4) jobs started over MCP
+run at once in one home; a call past that is refused with the jobs that run. A job whose caller gave
+no `wait` waits for a place in line at most `mcp.line_wait` minutes (30). A folder is removed
+`mcp.job_days` days (7) after its job ended, by the next server that starts.
+
+**As a task.** A client of revision 2026-07-28 that declares the tasks extension
+(`io.modelcontextprotocol/tasks`) on its `tools/call` gets the job's task as soon as the job has
+started. `tasks/get` says `working` with a few words from the status file (its state, the turn, the
+last step, what is spent of the ceiling), then `completed` with the document as its `result`. A
+failed job, an ended one, and one whose process died without writing its end are `completed` with
+`isError`. `tasks/cancel` ends the job's process, which writes its document on the way out, and the
+task is then `cancelled`. The task's `ttlMs` is the days the folder is kept.
+
+**Any other client** waits for the document, or with `async: true` gets the job's id at once and
+reads the job with `job_status`, which gives the document once the job has ended. Some hosts end a
+tool call after a few minutes; use a task or `async` for a long job.
+
+The server hands over CodeZaiku's skill too, to a client of revision 2026-07-28: `skills/list`,
+`skills/get`, and `resources/read` of `skill://codezaiku/SKILL.md`. It is the skill of the
+plugin, with a section for an assistant that has these tools. `codezaiku config set mcp.skill off`
+turns that off.
+
 The research library, ResearchZosho, is a separate program with its own MCP server, and that one
 does belong at user scope — every session should be able to ask the shelves. Its setup registers it
 (`codezaiku install researchzosho`, or `researchzosho setup`); see researchzosho.org.
@@ -463,8 +1085,8 @@ by itself, the setting is the only gate. See "Push, fetch and pull requests" in 
 
 Each `run` invocation and each ACP session is independent; nothing is shared between them except the
 model server. `--model` is threaded per invocation rather than written to config, so concurrent runs
-against different models do not interfere. Size concurrency against your model server's capacity, not
-CodeZaiku's.
+against different models do not interfere. A job takes a place in line on its server when the server's
+number is known or set, and waits for one past it: see "Jobs side by side" above.
 
 ### Timeouts
 

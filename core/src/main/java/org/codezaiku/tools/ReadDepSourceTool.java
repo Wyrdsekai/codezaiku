@@ -1,12 +1,16 @@
 package org.codezaiku.tools;
 
+import org.codezaiku.exec.Descent;
+import org.codezaiku.exec.RulePaths;
 import org.codezaiku.exec.Sandbox;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -71,7 +75,10 @@ public final class ReadDepSourceTool implements Tool {
         String query = args.path("query").asText("").trim();
         if (dep.isEmpty()) return "ERROR: dependency is required";
 
-        Located loc = locate(dep);
+        Located found0 = locate(dep);
+        // read here, outside the sandbox, and handed to the model: where commands are sandboxed, only a folder whose real path lies in the
+        // project or the run's own folders (a link a command left in node_modules, .venv or the cache to a folder of the person's is not)
+        Located loc = found0 != null && Sandbox.found().on() && !RulePaths.staysInside(root, found0.dir) ? null : realOf(found0);
         if (loc == null) {
             return "ERROR: could not find installed source for '" + dep + "'. Looked in: "
                     + "~/.cargo/registry/src/*/" + dep + "-*, " + root + "/.venv/.../site-packages/, "
@@ -80,15 +87,18 @@ public final class ReadDepSourceTool implements Tool {
 
         List<Hit> found = new ArrayList<>(); // ALL public declarations (filtered by query afterwards)
         boolean wantApi = query.isEmpty();
-        try (Stream<Path> walk = Files.walk(loc.dir)) {
-            List<Path> files = walk.filter(Files::isRegularFile)
+        // where commands run in a sandbox, the folder is listed and its files read by descent on open folders from the settled folder
+        // that holds it, no link followed (Descent): what reaches the model is the project's or the run's own
+        Path root = Descent.on() ? Descent.rootOf(loc.dir) : null;
+        try (Stream<Path> walk = root != null ? Descent.files(root, loc.dir).stream() : Files.walk(loc.dir)) {
+            List<Path> files = walk.filter(f -> root != null || Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS))
                     .filter(f -> isSource(f, loc.lang))
                     .limit(MAX_FILES)
                     .toList();
             for (Path f : files) {
                 List<String> lines;
                 try {
-                    lines = Files.readAllLines(f);
+                    lines = root != null ? new String(Descent.read(root, f), StandardCharsets.UTF_8).lines().toList() : Files.readAllLines(f);
                 } catch (Exception e) {
                     continue; // non-UTF8 / unreadable — skip
                 }
@@ -169,6 +179,12 @@ public final class ReadDepSourceTool implements Tool {
         return 4; // pub(crate) / other
     }
 
+    /** The same, walked from its real folder: a package linked in (as pnpm lays them out) is read. */
+    private static Located realOf(Located l) {
+        if (l == null) return null;
+        try { return new Located(l.dir.toRealPath(), l.lang, l.label); } catch (IOException e) { return l; }
+    }
+
     /** Find the installed source dir for a dependency across the ecosystems present. */
     private Located locate(String dep) {
         Located r = locateRust(dep);
@@ -196,7 +212,7 @@ public final class ReadDepSourceTool implements Tool {
 
     private Located locateRust(String dep) {
         Path cargoSrc = cargoSources();
-        if (!Files.isDirectory(cargoSrc)) return null;
+        if (cargoSrc == null || !Files.isDirectory(cargoSrc)) return null;
         String pinned = pinnedCrateVersion(dep); // from Cargo.lock if present
         Path best = null;
         String bestVer = null;
@@ -235,20 +251,19 @@ public final class ReadDepSourceTool implements Tool {
     /** The version pinned for a crate in the project's Cargo.lock, or null. */
     private String pinnedCrateVersion(String dep) {
         Path lock = root.resolve("Cargo.lock");
-        if (!Files.isRegularFile(lock)) return null;
-        try {
-            List<String> lines = Files.readAllLines(lock);
-            for (int i = 0; i < lines.size(); i++) {
-                if (lines.get(i).strip().equals("name = \"" + dep + "\"")) {
-                    for (int k = i + 1; k < Math.min(lines.size(), i + 4); k++) {
-                        String s = lines.get(k).strip();
-                        if (s.startsWith("version = \"")) {
-                            return s.substring("version = \"".length(), s.length() - 1);
-                        }
+        // a file of the project's, a folder jobs write: by descent, no link followed out of it, never past its size when looked at (Descent)
+        String text = Descent.textIn(root, lock, Long.MAX_VALUE);
+        if (text == null) return null;
+        List<String> lines = text.lines().toList();
+        for (int i = 0; i < lines.size(); i++) {
+            if (lines.get(i).strip().equals("name = \"" + dep + "\"")) {
+                for (int k = i + 1; k < Math.min(lines.size(), i + 4); k++) {
+                    String s = lines.get(k).strip();
+                    if (s.startsWith("version = \"")) {
+                        return s.substring("version = \"".length(), s.length() - 1);
                     }
                 }
             }
-        } catch (IOException ignored) {
         }
         return null;
     }

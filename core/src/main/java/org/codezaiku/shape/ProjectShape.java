@@ -1,10 +1,13 @@
 package org.codezaiku.shape;
 
-import java.io.IOException;
-import java.nio.file.Files;
+import org.codezaiku.exec.Descent;
+import org.codezaiku.redact.Redactor;
+
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -56,26 +59,61 @@ public final class ProjectShape {
         return head + note;
     }
 
-    /** Render the current tree of {@code root} as a pinned text block. */
+    /**
+     * Render the current tree of {@code root} as a pinned text block. What it quotes of the project's files (the facts, the
+     * signatures, the conflicts) is read by descent from the project's real path, no link followed out of it ({@link Descent}), and
+     * the block is put through the same redaction a tool's answer is ({@link Redactor}): what {@code read_file} would mask, this masks.
+     */
     public static String render(Path root) {
         Path base = root.toAbsolutePath().normalize();
-        if (!Files.isDirectory(base)) {
+        if (!Descent.isFolderIn(base, base)) {
             return "PROJECT FILES (relative to project root):\n(no such directory)";
         }
-        List<Path> entries = walkPruned(base);
-        entries.sort(Comparator.comparing(p -> base.relativize(p).toString()));
+        Masked red = new Masked();
+        redacted(base, red);
+        Redactor.Result r = new Redactor.Result(red.text.toString(), red.count, List.copyOf(red.rules));
+        return r.text() + r.note();
+    }
+
+    /**
+     * The block as its parts are masked: each file's signatures by that file's own kind ({@link Redactor#kindOf}: in a source file a
+     * literal after a secret-named key is masked and a type is kept), every other part (the facts, the file list, the conflicts) as a
+     * text of no source file.
+     */
+    private static final class Masked {
+        final StringBuilder text = new StringBuilder();
+        int count;
+        final Set<String> rules = new LinkedHashSet<>();
+
+        void add(String part, Redactor.Kind kind) {
+            Redactor.Result r = Redactor.redact(part, kind);
+            text.append(r.text());
+            count += r.count();
+            rules.addAll(r.rules());
+        }
+    }
+
+    private static void redacted(Path base, Masked out) {
+        List<Descent.Entry> entries = new ArrayList<>(walkPruned(base));
+        entries.sort(Comparator.comparing(e -> base.relativize(e.path()).toString()));
         List<String> lines = new ArrayList<>();
-        for (Path p : entries) {
+        for (Descent.Entry e : entries) {
             if (lines.size() >= MAX_ENTRIES) break;
-            String rel = base.relativize(p).toString();
-            if (Files.isDirectory(p)) lines.add(rel + "/");
-            else lines.add(rel + "  (" + sizeOf(p) + ")");
+            String rel = base.relativize(e.path()).toString();
+            if (isFolder(base, e)) lines.add(rel + "/");
+            else lines.add(rel + "  (" + sizeOf(base, e) + ")");
         }
         String header = "PROJECT FILES (relative to project root):";
-        if (lines.isEmpty()) return ProjectFacts.render(base) + header + "\n(empty — nothing built yet)";
+        if (lines.isEmpty()) { out.add(ProjectFacts.render(base) + header + "\n(empty — nothing built yet)", Redactor.Kind.OTHER); return; }
         if (lines.size() >= MAX_ENTRIES) lines.add("...[truncated; >" + MAX_ENTRIES + " entries]");
-        return ProjectFacts.render(base) + header + "\n" + String.join("\n", lines)
-                + signaturesBlock(base) + conflictsBlock(base);
+        out.add(ProjectFacts.render(base) + header + "\n" + String.join("\n", lines), Redactor.Kind.OTHER);
+        signaturesBlock(base, entries, out);
+        out.add(conflictsBlock(base), Redactor.Kind.OTHER);
+    }
+
+    /** A folder, or a link of the project's own to one (by descent: a link out of the project is none). */
+    private static boolean isFolder(Path base, Descent.Entry e) {
+        return e.folder() || (e.link() && Descent.isFolderIn(base, e.path()));
     }
 
     /**
@@ -83,30 +121,30 @@ public final class ProjectShape {
      * turn, so the model sees the current shape of its OWN code without re-reading files after a
      * compaction. Source files only; capped to stay lean in the small window.
      */
-    private static String signaturesBlock(Path base) {
+    private static void signaturesBlock(Path base, List<Descent.Entry> entries, Masked out) {
         int maxFiles = 40;
-        StringBuilder sb = new StringBuilder();
         int shown = 0;
-        List<Path> files = walkPruned(base).stream().filter(Files::isRegularFile)
-                .sorted(Comparator.comparing(p -> base.relativize(p).toString())).toList();
-        for (Path p : files) {
-            List<String> sigs = Signatures.of(p);
+        for (Descent.Entry e : entries) {
+            if (!e.file()) continue;   // a link is not followed here: its target, when it is the project's own, is listed itself
+            Path p = e.path();
+            List<String> sigs = Signatures.of(base, p);
             if (sigs.isEmpty()) continue;
-            if (shown == 0) sb.append("\n\nFILE SIGNATURES (derived — the current shape of your code; "
-                    + "do NOT re-read these files just to recall what you wrote):");
-            sb.append("\n").append(base.relativize(p)).append(":");
+            if (shown == 0) out.add("\n\nFILE SIGNATURES (derived — the current shape of your code; "
+                    + "do NOT re-read these files just to recall what you wrote):", Redactor.Kind.OTHER);
+            out.add("\n" + base.relativize(p) + ":", Redactor.Kind.OTHER);
+            StringBuilder sb = new StringBuilder();
             for (String s : sigs) sb.append("\n  ").append(s);
+            out.add(sb.toString(), Redactor.kindOf(p.getFileName().toString()));   // the file's declarations, by its own kind
             if (++shown >= maxFiles) {
-                sb.append("\n…[more files]");
+                out.add("\n…[more files]", Redactor.Kind.OTHER);
                 break;
             }
         }
-        return sb.toString();
     }
 
     /** The one bounded, pruned, churn-tolerant walk every shape reader uses (see {@link TreeWalk}). */
-    private static List<Path> walkPruned(Path base) {
-        return TreeWalk.entries(base, IGNORE_DIRS);
+    private static List<Descent.Entry> walkPruned(Path base) {
+        return TreeWalk.walk(base, base, IGNORE_DIRS, TreeWalk.MAX_ENTRIES);
     }
 
     private static String conflictsBlock(Path base) {
@@ -125,14 +163,16 @@ public final class ProjectShape {
         return true;
     }
 
-    private static String sizeOf(Path p) {
-        try {
-            long b = Files.size(p);
-            if (b < 1024) return b + "B";
-            if (b < 1024 * 1024) return (b / 1024) + "K";
-            return (b / (1024 * 1024)) + "M";
-        } catch (IOException e) {
-            return "?";
-        }
+    /** A plain file's size as the walk saw it; a link's, its target's when that is the project's own ("?" otherwise). */
+    private static String sizeOf(Path base, Descent.Entry e) {
+        long b;
+        if (e.link()) {
+            BasicFileAttributes a = Descent.lookIn(base, e.path());
+            if (a == null) return "?";
+            b = a.size();
+        } else b = e.size();
+        if (b < 1024) return b + "B";
+        if (b < 1024 * 1024) return (b / 1024) + "K";
+        return (b / (1024 * 1024)) + "M";
     }
 }

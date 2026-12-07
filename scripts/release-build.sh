@@ -4,15 +4,16 @@
 #   scripts/release-build.sh   -> dist/codezaiku-<version>.tar.gz, the five builds with their own Java runtime,
 #                                 dist/codezaiku_<version>_all.deb, dist/SHA256SUMS
 #
-# The version is the one in build.gradle.kts, and the npm launcher (npm/package.json) and the registry entry
-# (server.json) must name the same one: they move together, and the release workflow checks them against the tag.
+# The version is the one in build.gradle.kts, and the npm launcher (npm/package.json), the registry entry (server.json) and
+# the assistants' plugin (plugins/codezaiku/.claude-plugin/plugin.json) must name the same one: they move together, and the release
+# workflow checks the first two against the tag.
 # CI signs what is published; it builds nothing (see .github/workflows/release.yml and docs/RELEASING.md).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 VER="$(sed -n 's/^ *version = "\(.*\)"/\1/p' build.gradle.kts | head -1)"
 [[ -n "$VER" ]] || { echo "no version in build.gradle.kts" >&2; exit 1; }
 [[ "$VER" != *-SNAPSHOT ]] || { echo "version $VER is a snapshot; a release is not" >&2; exit 1; }
-for f in npm/package.json server.json; do
+for f in npm/package.json server.json plugins/codezaiku/.claude-plugin/plugin.json; do
     V=$(python3 -c "import json; print(json.load(open('$f'))['version'])")
     [[ "${V%%-*}" == "$VER" ]] || { echo "$f says $V, build.gradle.kts says $VER — bump them together" >&2; exit 1; }   # an npm-only suffix (0.1.6-1) is allowed
 done

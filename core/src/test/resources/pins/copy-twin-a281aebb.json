@@ -1,0 +1,12 @@
+{
+  "twin" : {
+    "answer" : "copied a.txt to twin.txt (27 bytes)",
+    "a.txt" : "twenty-seven bytes of text\n",
+    "bytes" : 27
+  },
+  "self" : {
+    "answer" : "ERROR: copy_from and path are the same file.",
+    "a.txt" : "twenty-seven bytes of text\n",
+    "bytes" : 27
+  }
+}

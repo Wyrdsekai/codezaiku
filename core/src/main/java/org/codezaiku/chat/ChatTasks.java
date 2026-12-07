@@ -1,13 +1,18 @@
 package org.codezaiku.chat;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -72,9 +77,13 @@ public final class ChatTasks {
         Files.createDirectories(workDir);
         int id = nextId.getAndIncrement();
         Path out = workDir.resolve("task-" + id + ".log");
-        // sandboxed like the shell tool's commands; its own log's folder is open to it, so /dev/stdout can be opened by name
-        ProcessBuilder pb = Sandbox.in(project).write(workDir).shell(command)
-                .redirectErrorStream(true).redirectOutput(out.toFile());
+        // The log is a new file of this program's own, in a folder no task may write: what stood at its name (an earlier session's log,
+        // or a link a task left when this folder was open to tasks) is removed as itself first, never written through. The task may
+        // write its own log and nothing else here, so /dev/stdout can be opened by name, and nothing can be put at a name of this folder.
+        Files.deleteIfExists(out);
+        Files.newByteChannel(out, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)).close();
+        ProcessBuilder pb = Sandbox.in(project).write(out).shell(command)
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(out.toFile()));
         Sandbox.firstCommand(project);                   // a closed network's first command: the Gradle fetch, once
         Process p = pb.start();
         Thread t = new Thread(() -> {
@@ -156,9 +165,17 @@ public final class ChatTasks {
         }
     }
 
+    /** How much of a log's end {@link #tail} reads: a task may write any amount into its log, and only its last characters are shown. */
+    static final int TAIL_BYTES = 16 * 1024;
+
     static String tail(Path f, int chars) {
-        try {
-            String s = Files.readString(f, StandardCharsets.UTF_8);
+        try (SeekableByteChannel c = Files.newByteChannel(f, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            long size = c.size();
+            int n = (int) Math.min(size, TAIL_BYTES);
+            c.position(size - n);
+            ByteBuffer b = ByteBuffer.allocate(n);
+            while (b.hasRemaining() && c.read(b) > 0) { /* the end of the log */ }
+            String s = new String(b.array(), 0, b.position(), StandardCharsets.UTF_8);
             s = s.strip();
             return s.isEmpty() ? "" : "; tail: " + s.substring(Math.max(0, s.length() - chars))
                     .replaceAll("\\s+", " ");

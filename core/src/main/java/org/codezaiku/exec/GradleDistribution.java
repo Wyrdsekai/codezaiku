@@ -1,5 +1,6 @@
 package org.codezaiku.exec;
 
+import org.codezaiku.Config;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -18,6 +19,7 @@ import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.function.Predicate;
 import java.util.HexFormat;
 import java.util.Properties;
 import java.util.Set;
@@ -92,14 +94,39 @@ public final class GradleDistribution {
     /** The wrapper's settings as they are now: read when the job begins, so a file the job writes later is not what is fetched. Null when none. */
     public static String settingsOf(Path project) {
         Path settings = project.resolve("gradle/wrapper/gradle-wrapper.properties");
-        try { return Files.isRegularFile(settings) && Files.size(settings) <= 65536 ? Files.readString(settings, StandardCharsets.ISO_8859_1) : null; }
-        catch (IOException | RuntimeException e) { return null; }
+        // a file of the project's, a folder jobs write: by descent, no link followed out of it, never past 64 KiB (Descent)
+        byte[] b = Descent.readIn(project, settings, 65537);
+        return b == null || b.length > 65536 ? null : new String(b, StandardCharsets.ISO_8859_1);
     }
 
     /** As {@link #prepare(Path, Path)}, from the wrapper's settings read when the job began. */
     public static String prepareFrom(String settingsText, Path gradleUserHome) { return prepareFrom(settingsText, gradleUserHome, WEB); }
 
-    static String prepareFrom(String settingsText, Path gradleUserHome, Fetcher fetcher) {
+    /**
+     * As above, writing only where {@code mayWrite} lets it: the folder the distribution goes to lies in a folder a job's commands can
+     * write, and CodeZaiku writes there outside the sandbox, so a link a command left on the way to it is not written through
+     * ({@link RulePaths#noLinkOnTheWay}).
+     */
+    public static String prepareInto(String settingsText, Path gradleUserHome, Predicate<Path> mayWrite) { return prepareFrom(settingsText, gradleUserHome, WEB, mayWrite); }
+
+    static String prepareFrom(String settingsText, Path gradleUserHome, Fetcher fetcher) { return prepareFrom(settingsText, gradleUserHome, fetcher, p -> true); }
+
+    static String prepareFrom(String settingsText, Path gradleUserHome, Fetcher fetcher, Predicate<Path> mayWrite) {
+        return prepareFrom(settingsText, gradleUserHome, fetcher, mayWrite, null);
+    }
+
+    /**
+     * Puts a distribution made in a folder of CodeZaiku's own into the cache, by a command in the sandbox with the job's rules: the
+     * cache is a folder a job's commands can write, so nothing is written there by this program, which no sandbox confines.
+     */
+    public interface Placer { void place(Path made, Path dir) throws IOException; }
+
+    /** As above; {@code placer}: the distribution is fetched and unpacked in a folder of CodeZaiku's own and put in place by it. */
+    public static String prepareInto(String settingsText, Path gradleUserHome, Predicate<Path> mayWrite, Placer placer) {
+        return prepareFrom(settingsText, gradleUserHome, WEB, mayWrite, placer);
+    }
+
+    static String prepareFrom(String settingsText, Path gradleUserHome, Fetcher fetcher, Predicate<Path> mayWrite, Placer placer) {
         if (settingsText == null) return null;
         Properties p = new Properties();
         try { p.load(new StringReader(settingsText)); } catch (IOException | IllegalArgumentException e) {
@@ -119,10 +146,15 @@ public final class GradleDistribution {
                 return "gradle: the wrapper keeps its distribution somewhere of its own (" + base[0] + ", " + base[1] + "), so CodeZaiku does not fetch it.";
         }
         Path dir = folder(gradleUserHome, "wrapper/dists", url);
+        if (!mayWrite.test(dir)) return "gradle: the folder for the Gradle " + file + " distribution is reached through a link a command left in the "
+                + "run's own folders, so CodeZaiku fetched nothing into it.";
         Path marker = dir.resolve(file + ".ok");
         if (Files.isRegularFile(marker) && oneFolder(dir) != null) return null;          // in place: the wrapper fetches nothing
         String version = file.substring("gradle-".length(), file.length() - ".zip".length()).replaceFirst("-(bin|all)$", "");
+        Path cacheDir = dir;
+        Path staging = null;
         try {
+            if (placer != null) dir = staging = Files.createTempDirectory(Files.createDirectories(Config.home().resolve("sandbox").resolve("staging")), "gradle-");
             Files.createDirectories(dir);
             String expected = p.getProperty("distributionSha256Sum", "").strip();
             String from = "the checksum in the wrapper's settings";
@@ -157,7 +189,8 @@ public final class GradleDistribution {
                 Files.move(top, placed, StandardCopyOption.ATOMIC_MOVE);
                 deleteTree(unpacked);
                 executable(placed.resolve("bin/gradle"));
-                Files.writeString(marker, "");
+                Files.writeString(dir.resolve(file + ".ok"), "");
+                if (placer != null) { placer.place(dir, cacheDir); deleteTree(dir); }
             } finally {
                 Files.deleteIfExists(part);
             }
@@ -165,6 +198,8 @@ public final class GradleDistribution {
                     + ", for the sandbox, whose closed network does not reach GitHub, where services.gradle.org sends it.";
         } catch (IOException | RuntimeException | NoSuchAlgorithmException e) {
             return "gradle: the Gradle " + version + " distribution could not be fetched (" + e.getMessage() + "); on a closed network the wrapper will be refused.";
+        } finally {
+            if (staging != null) deleteTree(staging);   // the staging folder goes whatever happened: a fetch, a check or a placing that failed too
         }
     }
 

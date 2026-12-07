@@ -1,5 +1,6 @@
 package org.codezaiku.drive.aws;
 
+import org.codezaiku.exec.Programs;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -86,7 +87,7 @@ public final class AwsCredentials {
     private static String askTheCommandLine(String profile) throws Exception {
         List<String> cmd = new ArrayList<>(List.of(Config.get("CODEZAIKU_AWS_CLI", "aws"), "configure", "export-credentials", "--format", "process"));
         if (!profile.isEmpty()) { cmd.add("--profile"); cmd.add(profile); }
-        Process proc = new ProcessBuilder(cmd).redirectErrorStream(false).start();
+        Process proc = Programs.builder(null, cmd).redirectErrorStream(false).start();   // aws where no job writes
         proc.getOutputStream().close();
         String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         String err = new String(proc.getErrorStream().readAllBytes(), StandardCharsets.UTF_8).strip();

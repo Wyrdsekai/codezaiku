@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.FamiliarMain;
+import org.codezaiku.exec.RulePaths;
 import org.codezaiku.loop.FamiliarLoop;
 
 import java.io.BufferedReader;
@@ -13,10 +14,22 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import org.codezaiku.library.ProjectConventions;
+import org.codezaiku.run.RunVerb;
 import org.codezaiku.ops.OpsDiscovery;
 import org.codezaiku.research.ResearchMemory;
 import org.codezaiku.tools.GivenAddresses;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 /**
  * CodeZaiku MCP server (stdio, JSON-RPC 2.0). Exposes CodeZaiku's capabilities as MCP tools so any MCP
@@ -36,7 +49,6 @@ import java.util.function.Predicate;
  */
 public final class McpServer {
     private static final ObjectMapper M = new ObjectMapper();
-    private static final String PROTOCOL_VERSION = "2024-11-05";
     private static final String DEFAULT_DRIVE = "http://localhost:8200";
 
     private McpServer() { }
@@ -53,22 +65,154 @@ public final class McpServer {
         serveStdio();
     }
 
-    /** Serve MCP over stdio until stdin closes. */
+    /**
+     * Serve MCP over stdio until stdin closes: a request of revision 2026-07-28 (its {@code _meta} names it) by that revision's rules
+     * ({@link #modernFor}); any other (one that opens with {@code initialize}, or names no revision) as before ({@link #envelopeFor}).
+     */
     public static void serveStdio() throws Exception {
         PrintStream protocol = System.out;          // protocol owns the real stdout
         System.setOut(System.err);                  // loop banners -> stderr (logback already -> stderr)
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-        System.err.println("[codezaiku-mcp] ready on stdio (protocol " + PROTOCOL_VERSION + ", tools: code, fix)");
-        String line;
-        while ((line = in.readLine()) != null) {
+        System.err.println("[codezaiku-mcp] ready on stdio (protocol " + Modern.VERSION + ", and " + String.join(", ", Modern.LEGACY)
+                + " after their greeting)");
+        Thread prune = new Thread(McpJobs::prune, "mcp-jobs-prune");   // the folders of jobs ended past their days
+        prune.setDaemon(true);
+        prune.start();
+        // the input is read on a thread of its own, so that while a call waits for its job the server still sees the call given up
+        // (notifications/cancelled) and its input closing; requests are answered one at a time, in order, as before
+        BlockingQueue<String> lines = new LinkedBlockingQueue<>();
+        AtomicBoolean closed = new AtomicBoolean();
+        Set<String> givenUp = ConcurrentHashMap.newKeySet();
+        Thread reader = new Thread(() -> {
+            try {
+                String l;
+                while ((l = in.readLine()) != null) {
+                    try {
+                        JsonNode n = M.readTree(l);
+                        if ("notifications/cancelled".equals(n.path("method").asText()) && n.path("params").has("requestId"))
+                            givenUp.add(n.path("params").get("requestId").toString());
+                    } catch (Exception notJson) { /* skipped below */ }
+                    lines.add(l);
+                }
+            } catch (IOException ignored) {
+                // an input that broke is an input that closed
+            } finally {
+                closed.set(true);
+                lines.add(END_OF_INPUT);
+            }
+        }, "mcp-stdin");
+        reader.setDaemon(true);
+        reader.start();
+        Runtime.getRuntime().addShutdownHook(new Thread(McpServer::endWaitedFor, "mcp-end-waited-for-jobs"));   // signalled: its waiting calls' jobs end
+        while (true) {
+            String line = lines.take();
+            if (line == END_OF_INPUT) break;
             if (line.isBlank()) continue;
             JsonNode req;
             try { req = M.readTree(line); } catch (Exception e) { continue; }
-            ObjectNode env = envelopeFor(req);
+            String id = req.has("id") ? req.get("id").toString() : null;
+            // what a closed input ends is a tool's call: nobody is there for a job's document. Any other request read before the input closed
+            // is still answered, in order: a client that writes its requests and closes its end reads the answers (`echo … | codezaiku mcp`)
+            boolean call = "tools/call".equals(req.path("method").asText());
+            // a call given up, or a tool's call read before the input closed, is looked at before anything is started for it: it starts nothing
+            if (closed.get() && call || id != null && givenUp.remove(id)) continue;
+            CALL_GIVEN_UP.set(() -> closed.get() || id != null && givenUp.contains(id));
+            INPUT_CLOSED.set(closed::get);
+            STARTED_BY_CALL.remove();
+            ObjectNode env;
+            McpJobs.Job started;
+            try { env = answer(req); } finally { CALL_GIVEN_UP.remove(); INPUT_CLOSED.remove(); started = STARTED_BY_CALL.get(); STARTED_BY_CALL.remove(); }
             if (env == null) continue;   // JSON-RPC notification -> no reply
-            protocol.println(M.writeValueAsString(env));
-            protocol.flush();
+            boolean unanswered = closed.get() && call || id != null && givenUp.remove(id);   // a call given up is not answered, nor a tool's call whose client has gone
+            if (!unanswered) {
+                protocol.println(M.writeValueAsString(env));
+                protocol.flush();
+                unanswered = protocol.checkError();
+            }
+            // a job started for a call whose answer could not be given (its task, its id): nobody will ask for it; ended as a cancel ends one
+            if (unanswered && started != null) McpJobs.cancel(started, closed.get() ? McpJobs.BY_SERVER : McpJobs.BY_CALL);
         }
+        endWaitedFor();
+    }
+
+    private static final String END_OF_INPUT = new String("end of input");
+
+    /** Whether the call being answered on this thread was given up (its input closed, or notifications/cancelled named it); never in a test. */
+    private static final ThreadLocal<BooleanSupplier> CALL_GIVEN_UP = ThreadLocal.withInitial(() -> () -> false);
+    /** Whether this server's input has closed: the server is ending. */
+    private static final ThreadLocal<BooleanSupplier> INPUT_CLOSED = ThreadLocal.withInitial(() -> () -> false);
+
+    /** The job the call being answered on this thread started and handed back (its task, or its id): null for any other call. */
+    private static final ThreadLocal<McpJobs.Job> STARTED_BY_CALL = new ThreadLocal<>();
+
+    /** The jobs calls are waiting for now: ended when this server ends. */
+    private static final Set<McpJobs.Job> WAITED_FOR = ConcurrentHashMap.newKeySet();
+
+    /** Every job a call is waiting for, ended as a cancel ends one: the server is ending, and nobody will read their documents. */
+    static void endWaitedFor() {
+        for (McpJobs.Job j : List.copyOf(WAITED_FOR)) { McpJobs.cancel(j, McpJobs.BY_SERVER); WAITED_FOR.remove(j); }
+    }
+
+    /** One request over stdio: of revision 2026-07-28 when its body names it, else as it always was. */
+    public static ObjectNode answer(JsonNode req) { return Modern.asks(req) ? modernFor(req) : envelopeFor(req); }
+
+    /**
+     * A request of revision 2026-07-28. In order: a notification is taken and answered with nothing; a revision not served is -32022 with
+     * the revisions served; a request whose {@code _meta} is not whole is -32602; a method this server does not have (ping and initialize
+     * among them) is -32601; a task's method from a client that did not declare the tasks extension on that request is -32021; then the
+     * method, its result complete and the server named in its {@code _meta}, a list with how long it may be kept.
+     */
+    public static ObjectNode modernFor(JsonNode req) {
+        JsonNode id = req.get("id");
+        if (id == null || id.isNull()) return null;
+        String method = req.path("method").asText("");
+        String asked = Modern.named(req);   // the revision first: a later one may shape its _meta otherwise, and its client falls back on -32022
+        if (asked != null && !asked.isBlank() && !Modern.VERSION.equals(asked)) return errorEnvelope(id, rpcError(Modern.UNSUPPORTED_VERSION,
+                "The protocol version " + asked + " is not served here. The versions served are " + String.join(", ", Modern.SUPPORTED) + ".",
+                Modern.unsupported(asked)));
+        String malformed = Modern.malformed(req);
+        if (malformed != null) return errorEnvelope(id, rpcError(-32602, malformed));
+        if (!Modern.has(method)) return errorEnvelope(id, rpcError(-32601, "method not found: " + method));
+        if (method.startsWith("tasks/") && !Modern.declares(req, Modern.TASKS))
+            return errorEnvelope(id, rpcError(Modern.MISSING_CAPABILITY, "Missing required client capability", Modern.required(Modern.TASKS)));
+        JsonNode params = req.path("params");
+        try {
+            ObjectNode result = switch (method) {
+                case "server/discover" -> Modern.discover();
+                case "tools/list" -> Modern.cacheable(Modern.complete((ObjectNode) toolsList()), Modern.LIST_TTL_MS);
+                case "tasks/get" -> TaskAnswers.get(params.path("taskId").asText(""));
+                case "tasks/update" -> { TaskAnswers.open(params.path("taskId").asText("")); yield Modern.complete(M.createObjectNode()); }
+                case "tasks/cancel" -> TaskAnswers.cancel(params.path("taskId").asText(""));
+                case "skills/list" -> Modern.complete(ServedSkill.list(params.path("cursor").asText(null)));
+                case "skills/get" -> Modern.complete(ServedSkill.get(params.path("uri").asText("")));
+                case "resources/list" -> Modern.complete(ServedSkill.resources(params.path("cursor").asText(null)));
+                case "resources/templates/list" -> Modern.complete(ServedSkill.templates(params.path("cursor").asText(null)));
+                case "resources/read" -> Modern.complete(ServedSkill.read(params.path("uri").asText("")));
+                default -> {   // tools/call
+                    JsonNode r = toolsCall(params, true, Modern.declares(req, Modern.TASKS));
+                    yield r.path("resultType").asText("").equals("task") ? Modern.withServer((ObjectNode) r) : Modern.complete((ObjectNode) r);
+                }
+            };
+            ObjectNode env = M.createObjectNode();
+            env.put("jsonrpc", "2.0");
+            env.set("id", id);
+            env.set("result", result);
+            return env;
+        } catch (TaskAnswers.NoSuchTask | ServedSkill.NotServed e) {
+            return errorEnvelope(id, rpcError(-32602, e.getMessage()));
+        } catch (RpcError e) {
+            return errorEnvelope(id, rpcError(e.code == -32601 ? -32602 : e.code, e.getMessage(), e.data));   // a name that is no tool: invalid params here
+        } catch (Exception e) {
+            return errorEnvelope(id, rpcError(-32603, "internal error: " + e));
+        }
+    }
+
+    private static ObjectNode errorEnvelope(JsonNode id, ObjectNode error) {
+        ObjectNode env = M.createObjectNode();
+        env.put("jsonrpc", "2.0");
+        env.set("id", id);
+        env.set("error", error);
+        return env;
     }
 
     /** One request → its JSON-RPC envelope (result or error), or null for a notification. */
@@ -83,6 +227,8 @@ public final class McpServer {
             env.set("result", handle(method, req.path("params")));
         } catch (RpcError e) {
             env.set("error", rpcError(e.code, e.getMessage(), e.data));
+        } catch (TaskAnswers.NoSuchTask e) {
+            env.set("error", rpcError(-32602, e.getMessage()));
         } catch (Exception e) {
             env.set("error", rpcError(-32603, "internal error: " + e));
         }
@@ -93,7 +239,7 @@ public final class McpServer {
         switch (method) {
             case "initialize": {
                 ObjectNode r = M.createObjectNode();
-                r.put("protocolVersion", PROTOCOL_VERSION);
+                r.put("protocolVersion", Modern.greeting(params.path("protocolVersion").asText(null)));   // the client's own revision when it is one served
                 ObjectNode caps = M.createObjectNode();
                 caps.set("tools", M.createObjectNode());
                 r.set("capabilities", caps);
@@ -110,7 +256,7 @@ public final class McpServer {
             case "tools/list":
                 return toolsList();
             case "tools/call":
-                return toolsCall(params);
+                return toolsCall(params, false, false);
             default:
                 throw new RpcError(-32601, "method not found: " + method);
         }
@@ -141,6 +287,7 @@ public final class McpServer {
                         prop("drive", "string", "Optional model server URL (default " + DEFAULT_DRIVE + ")."),
                         prop("model", "string", "Optional: a saved model's name (codezaiku model list) — its own address, id, effort and prices — or a model id on the drive."),
                         prop("async", "boolean", "If true, run in the background and return a job id to poll with the job_status tool, instead of blocking until the tool concludes."))));
+        withTable("code", (ObjectNode) tools.get(0).get("inputSchema"));
         tools.add(tool("fix",
                 "Run CodeZaiku's autonomous-SRE operator on a stack or host: senses health, localizes the root "
                 + "cause, applies a fix (validated card or read-only-recon-derived), verifies, rolls back on "
@@ -176,6 +323,14 @@ public final class McpServer {
                         prop("drive", "string", "Optional model server URL (default " + DEFAULT_DRIVE + ")."),
                         prop("model", "string", "Optional: a saved model's name (codezaiku model list) — its own address, id, effort and prices — or a model id on the drive."),
                         prop("async", "boolean", "If true, run in the background and return a job id to poll with job_status."))));
+        withTable("review", (ObjectNode) tools.get(tools.size() - 1).get("inputSchema"));
+        tools.add(tool("ask",
+                "READ-ONLY question about a project's code, answered by reading: the answer in plain sentences, each that rests on code "
+                + "with its citations, each citation's file and lines placed by the harness from the code the model quoted. Modifies "
+                + "nothing and uses no web. Returns the job's document.",
+                withTable("ask", schema(new String[]{"project", "question"},
+                        prop("project", "string", "Absolute path to the project directory."),
+                        prop("async", "boolean", "If true, run in the background and return a job id to poll with job_status.")))));
         tools.add(tool("research",
                 "Research a question on the WEB (searches, fetches and reads real sources, then synthesizes a "
                 + "cited answer). mode=broad surveys the landscape across many sources; mode=depth reads the best "
@@ -233,11 +388,21 @@ public final class McpServer {
         return tools;
     }
 
-    private static JsonNode toolsCall(JsonNode params) {
+    /**
+     * A call of a tool. {@code code}, {@code review} and {@code ask} in the new form (an argument of the option table; or any call under
+     * revision 2026-07-28; every call of ask) start the job as a process of its own and answer with its document; from a client that
+     * declared the tasks extension on the request ({@code tasks}), with the job's task as soon as its first status file is there. A call
+     * that gives none of the new arguments, from an earlier client, is answered as before.
+     */
+    private static JsonNode toolsCall(JsonNode params, boolean modern, boolean tasks) {
         String name = params.path("name").asText("");
         if (toolFilter != null && !toolFilter.test(name)) throw new RpcError(-32601, "unknown tool: " + name);
         JsonNode args = params.path("arguments");
         if ("job_status".equals(name)) return jobStatus(args);
+        if (JobArgs.LEGACY.containsKey(name) || name.equals("ask")) {
+            if (name.equals("ask") || modern || JobArgs.newForm(name, args, argumentsOf(name)))
+                return asJob(name, args.isObject() ? args : M.createObjectNode(), modern, tasks);
+        }
         // ASYNC mode ({"async": true}): submit the (minutes-long) work to a background job and return a job id
         // immediately, so an asynchronous caller polls job_status instead of holding one MCP
         // request open. Default is synchronous (block until the tool concludes) for simple clients.
@@ -248,6 +413,131 @@ public final class McpServer {
         }
         JobRegistry.ToolResult r = execTool(name, args);   // an unknown tool propagates to a JSON-RPC error; bad arguments come back as an isError result
         return toolContent(r.text(), r.isError());
+    }
+
+    /** The arguments a job tool takes, by its schema. */
+    private static Set<String> argumentsOf(String tool) {
+        Set<String> out = new LinkedHashSet<>();
+        schemaOf(tool).path("properties").fieldNames().forEachRemaining(out::add);
+        return out;
+    }
+
+    /** A tool's input schema, as tools/list gives it. */
+    private static JsonNode schemaOf(String tool) {
+        for (JsonNode t : allTools()) if (t.path("name").asText().equals(tool)) return t.path("inputSchema");
+        return M.createObjectNode();
+    }
+
+    /**
+     * {@code code}, {@code review} or {@code ask} as the command itself, in a process of its own ({@link McpJobs}). Before anything starts:
+     * the arguments (an argument the tool does not take is refused from a client of revision 2026-07-28, and ignored from an earlier one,
+     * as it always was), the project made absolute against this server's working directory and refused when it is no folder or begins
+     * with {@code -}, a review's scope ({@link #scopeRefusal}), the number of jobs running ({@link McpJobs#most}), and a refusal the command
+     * line makes before any model call, each the tool's error in its sentence. Then the job's task ({@code tasks}), its id at once
+     * ({@code async}), or its document once it has ended: a call that waits for it is tied to it, and the job ends when the call is
+     * given up or the server ends.
+     */
+    private static JsonNode asJob(String tool, JsonNode given, boolean modern, boolean tasks) {
+        try {
+            if (modern) {
+                String odd = JobArgs.unknown(tool, given, argumentsOf(tool));
+                if (odd != null) return toolContent(odd + " is not an argument of " + tool + "; tools/list has the tool's arguments.", true);
+            }
+            String typed = JobArgs.wrongType(given, schemaOf(tool).path("properties"));
+            if (typed != null) return toolContent(typed + ". Call " + tool + " again with it as that; tools/list has the tool's arguments.", true);
+            String raw = reqStr(given, "project");
+            if (tool.equals("code")) reqStr(given, "goal");   // a follow-up (continue) says what to do next in it too
+            if (tool.equals("ask")) reqStr(given, "question");
+            ObjectNode args = given.deepCopy();
+            if (raw.startsWith("-")) return toolContent("project " + raw + " begins with '-': give the project's folder, its absolute path or one "
+                    + "from the server's working directory (" + cwd() + ").", true);
+            Path project = cwd().resolve(raw).toAbsolutePath().normalize();
+            if (!Files.isDirectory(project)) return toolContent("project " + raw + " is no folder" + (Path.of(raw).isAbsolute() ? "" : " (from the "
+                    + "server's working directory, " + cwd() + ", it is " + project + ")") + ": give the project's folder.", true);
+            args.put("project", project.toString());
+            if (tool.equals("review") && args.hasNonNull("scope") && !args.get("scope").asText().isBlank()) {
+                String scope = args.get("scope").asText();
+                String why = scopeRefusal(project, scope);
+                if (why != null) return toolContent(why, true);
+                if (scope.startsWith("@")) args.put("scope", "@" + patchIn(project, scope));
+            }
+            String verb = JobArgs.verbOf(tool);
+            McpJobs.Made made = McpJobs.createWithin(verb, project.toString());
+            if (made.job() == null) return toolContent(tooMany(made.running()), true);
+            McpJobs.Job job = made.job();
+            String taskId = args.hasNonNull("taskId") && !args.get("taskId").asText().isBlank() ? args.get("taskId").asText() : job.name();
+            List<String> argv = JobArgs.argv(tool, args, job, taskId);
+            String refused = RunVerb.refusal(verb, argv.toArray(new String[0]));
+            if (refused != null) { McpJobs.discard(job); return toolContent(refused, true); }
+            boolean waits = !tasks && !args.path("async").asBoolean(false);
+            Integer lineWait = args.hasNonNull("wait") ? null : McpJobs.lineWaitMinutes();
+            try { McpJobs.launch(job, verb, argv, waits, lineWait); }
+            catch (IOException e) { McpJobs.discard(job); return toolContent("the job could not be started: " + e.getMessage(), true); }
+            if (!waits) STARTED_BY_CALL.set(job);
+            if (tasks) return TaskAnswers.created(job, McpJobs.started(job, 60_000));
+            if (!waits) {
+                ObjectNode r = (ObjectNode) toolContent("job " + job.id() + " submitted (running). Poll it with the job_status tool: "
+                        + "{\"jobId\": \"" + job.id() + "\"}.", false);
+                r.putObject("structuredContent").put("jobId", job.id()).put("state", "running");
+                return r;
+            }
+            WAITED_FOR.add(job);
+            try {
+                BooleanSupplier givenUp = CALL_GIVEN_UP.get(), givenUpByInput = INPUT_CLOSED.get();
+                McpJobs.State st = McpJobs.ended(job, givenUp);
+                if (st.live()) {   // the call was given up, or the server is ending: its job ends as a cancel ends one
+                    McpJobs.cancel(job, givenUpByInput.getAsBoolean() ? McpJobs.BY_SERVER : McpJobs.BY_CALL);
+                    return toolContent("the call was given up, and its job " + job.id() + " was ended", true);
+                }
+                return TaskAnswers.document(st);
+            } finally { WAITED_FOR.remove(job); }
+        } catch (ToolInputError e) {
+            return toolContent(e.getMessage() + ". Call " + tool + " again with it; tools/list has the tool's arguments.", true);
+        } catch (IOException e) {
+            return toolContent("the job could not be started: " + e.getMessage(), true);
+        }
+    }
+
+    /** This server's working directory, which a relative project or patch is read from. */
+    private static Path cwd() { return Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize(); }
+
+    /** The sentence of a call past the jobs that may run at once: how many run, which, and how to read or end them. */
+    static String tooMany(List<McpJobs.Job> running) {
+        StringBuilder sb = new StringBuilder();
+        for (McpJobs.Job j : running) {
+            if (sb.length() > 0) sb.append(", ");
+            McpJobs.State st = McpJobs.state(j);
+            sb.append(j.name()).append(" (process ").append(McpJobs.pidOf(j, st)).append(")");
+        }
+        return running.size() + " job" + (running.size() == 1 ? " started over MCP is" : "s started over MCP are") + " running in this home, the "
+                + "most at once (the setting mcp.jobs, " + McpJobs.most() + "): " + sb + ". Read one with job_status or tasks/get by the id its "
+                + "call returned, end one with tasks/cancel or by its process id, or call again when one has ended.";
+    }
+
+    /**
+     * Why a review's scope is refused over MCP, in a sentence; null when it is taken. A scope that begins with {@code -} would reach git as
+     * an option. A patch ({@code @<path>}) is read only from a file inside the project, the path resolved (from this server's working
+     * directory) and followed through any link: an assistant without a shell has no patch elsewhere, and a path anywhere would make the
+     * tool a reader of any of the person's files.
+     */
+    static String scopeRefusal(Path project, String scope) {
+        if (scope.startsWith("-")) return "scope " + scope + " begins with '-': a scope is a git ref or range (main..HEAD), or @ and the path of a "
+                + "patch inside the project.";
+        if (!scope.startsWith("@")) return null;
+        Path real = patchIn(project, scope);
+        if (real == null) return "scope " + scope + ": over MCP a patch is read from a file inside the project " + project + " only; give the "
+                + "path of a patch file there.";
+        return null;
+    }
+
+    /** The patch an {@code @<path>} scope names, its real path, when it is a file inside the project's real folder; null otherwise. */
+    private static Path patchIn(Path project, String scope) {
+        try {
+            Path real = cwd().resolve(scope.substring(1)).toRealPath();
+            return Files.isRegularFile(real) && real.startsWith(project.toRealPath()) ? real : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
     }
 
     /** Execute one tool synchronously → (text, isError). An unknown tool throws RpcError; a missing required
@@ -262,13 +552,29 @@ public final class McpServer {
                     String drive = args.path("drive").asText(DEFAULT_DRIVE);
                     String mode = args.hasNonNull("mode") ? args.get("mode").asText() : null;
                     String model = args.hasNonNull("model") ? args.get("model").asText() : null;
-                    FamiliarLoop.Result res = FamiliarMain.runLoopTracked(project, goal, drive, maxTurns, "none", mode, model).result();
+                    // a job of this server: what its commands may reach is settled at its start, when no other job of the project runs here
+                    RulePaths.jobBegins(project);
+                    FamiliarLoop.Result res;
+                    List<String> worktree;
+                    try {
+                        // in a linked worktree its branch is held for it as code holds it, and its end said after the summary; elsewhere as before
+                        FamiliarMain.HeldBranch held = FamiliarMain.holdBranch(project, "code", false);
+                        if (held.refusal() != null) return new JobRegistry.ToolResult(held.refusal(), true);
+                        try {
+                            res = FamiliarMain.runLoopTracked(project, goal, drive, maxTurns, "none", mode, model, null,
+                                    FamiliarMain.JobTerms.worktreeOnly(held.kickoff())).result();
+                        } catch (RuntimeException | Error e) {
+                            held.endLines();   // this server goes on: the branch is not left held by a call that failed
+                            throw e;
+                        }
+                        worktree = held.endLines();
+                    } finally { RulePaths.jobEnds(project); }
                     // isError is reserved for tool FAILURE. Hitting the turn budget is a completion STATUS, not
                     // an error — the loop ran and may have produced correct work; the caller re-invokes to continue.
                     return new JobRegistry.ToolResult("status: " + (res.done()
                                     ? "completed (task_done)"
                                     : "incomplete (reached maxTurns=" + maxTurns + "; re-invoke to continue)")
-                            + "\nturns: " + res.turns() + "\n\n" + res.summary(), false);
+                            + "\nturns: " + res.turns() + "\n\n" + res.summary() + (worktree.isEmpty() ? "" : "\n\n" + String.join("\n", worktree)), false);
                 }
                 case "fix": {
                     String scope = reqStr(args, "scope");
@@ -302,12 +608,20 @@ public final class McpServer {
                 case "review": {
                     Path project = Path.of(reqStr(args, "project"));
                     String scope = args.hasNonNull("scope") ? args.get("scope").asText() : null;
+                    if (scope != null && !scope.isBlank()) {
+                        String why = scopeRefusal(project.toAbsolutePath().normalize(), scope);
+                        if (why != null) return new JobRegistry.ToolResult(why, true);
+                        if (scope.startsWith("@")) scope = "@" + patchIn(project.toAbsolutePath().normalize(), scope);
+                    }
                     int maxTurns = args.path("maxTurns").asInt(30);
                     String drive = args.path("drive").asText(DEFAULT_DRIVE);
                     String model = args.hasNonNull("model") ? args.get("model").asText() : null;
                     // Anchor here too: an agent consuming this over MCP has even less ability than a
                     // human to notice that a line number was invented.
-                    String summary = FamiliarMain.review(project, scope, drive, maxTurns, model).summary();
+                    String summary;
+                    RulePaths.jobBegins(project);
+                    try { summary = FamiliarMain.review(project, scope, drive, maxTurns, model).summary(); }
+                    finally { RulePaths.jobEnds(project); }
                     return new JobRegistry.ToolResult(FamiliarMain.anchorReview(project, scope, summary), false);
                 }
                 case "research": {
@@ -349,6 +663,8 @@ public final class McpServer {
             }
         } catch (RpcError e) {
             throw e;
+        } catch (FamiliarMain.DiffUnreadable e) {
+            return new JobRegistry.ToolResult(e.getMessage(), true);
         } catch (ToolInputError e) {
             return new JobRegistry.ToolResult(e.getMessage() + ". Call " + name + " again with it; tools/list has the tool's arguments.", true);
         } catch (Exception e) {
@@ -359,6 +675,8 @@ public final class McpServer {
     private static JsonNode jobStatus(JsonNode args) {
         if (args.path("jobId").asText("").isBlank()) return toolContent("missing required argument: jobId. Call job_status again with the id a job submission returned.", true);
         String jobId = reqStr(args, "jobId");
+        McpJobs.Job file = McpJobs.open(jobId);   // a job of code, review or ask: read from its folder, by any server process
+        if (file != null) return TaskAnswers.status(file);
         JobRegistry.Job j = JobRegistry.get().job(jobId);
         if (j == null) return toolContent("no such job: " + jobId, true);
         long secs = j.elapsedMs() / 1000;
@@ -393,9 +711,44 @@ public final class McpServer {
     private static ObjectNode tool(String name, String desc, ObjectNode inputSchema) {
         ObjectNode t = M.createObjectNode();
         t.put("name", name);
+        Kind k = KINDS.get(name);
+        if (k != null) t.put("title", k.title());
         t.put("description", desc);
         t.set("inputSchema", inputSchema);
+        if (k != null) {
+            ObjectNode a = t.putObject("annotations");
+            a.put("title", k.title());
+            a.put("readOnlyHint", k.readOnly());
+            a.put("destructiveHint", k.destructive());
+            a.put("idempotentHint", k.idempotent());
+            a.put("openWorldHint", k.openWorld());
+        }
         return t;
+    }
+
+    /** What a tool is, as its title and annotations say it: whether it only reads, may destroy, may be called again to the same end, reaches past this machine's files. */
+    record Kind(String title, boolean readOnly, boolean destructive, boolean idempotent, boolean openWorld) { }
+
+    /** Each tool's kind, true of what it does: review and ask read; code writes in the project; fix acts on a machine. */
+    static final Map<String, Kind> KINDS = Map.ofEntries(
+            Map.entry("code", new Kind("Code a task in a project", false, true, false, true)),
+            Map.entry("fix", new Kind("Fix a stack or a host", false, true, false, true)),
+            Map.entry("explore_and_fix", new Kind("Find and fix what is broken on a machine", false, true, false, true)),
+            Map.entry("review", new Kind("Review changes or code", true, false, true, true)),
+            Map.entry("ask", new Kind("Ask a question about the code", true, false, true, true)),   // no web, but the code goes to the model server
+            Map.entry("research", new Kind("Research a question on the web", true, false, false, true)),
+            Map.entry("research_memory", new Kind("Recall earlier research", true, false, true, false)),
+            Map.entry("investigate", new Kind("Find what is wrong on a stack or host", true, false, true, true)),
+            Map.entry("secure", new Kind("Review a machine's security", true, false, true, true)),
+            Map.entry("record_convention", new Kind("Record a project's convention", false, false, false, false)),
+            Map.entry("show_conventions", new Kind("Show a project's conventions", true, false, true, false)),
+            Map.entry("job_status", new Kind("Read a job's state or result", true, false, true, false)));
+
+    /** The schema of a tool that takes the option table: its own arguments, then each of the table's it does not have yet. */
+    private static ObjectNode withTable(String tool, ObjectNode schema) {
+        ObjectNode props = (ObjectNode) schema.get("properties");
+        for (var e : JobArgs.properties(tool).entrySet()) if (!props.has(e.getKey())) props.set(e.getKey(), e.getValue());
+        return schema;
     }
 
     /** Build a JSON-Schema object node from a required-list and (name -> {type,description}) property nodes. */
@@ -438,7 +791,15 @@ public final class McpServer {
         return v.asText();
     }
 
-    private static ObjectNode rpcError(int code, String message) { return rpcError(code, message, null); }
+    private static ObjectNode rpcError(int code, String message) { return rpcError(code, message, (String) null); }
+
+    private static ObjectNode rpcError(int code, String message, ObjectNode data) {
+        ObjectNode e = M.createObjectNode();
+        e.put("code", code);
+        e.put("message", message);
+        if (data != null) e.set("data", data);
+        return e;
+    }
 
     private static ObjectNode rpcError(int code, String message, String dataCode) {
         ObjectNode e = M.createObjectNode();

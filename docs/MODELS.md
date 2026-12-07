@@ -315,9 +315,18 @@ codezaiku model list
 The address is an `http(s)://` base or a host word: `anthropic`, `openai`, `openrouter`, `gemini`, `nebius`, `huggingface`,
 `deepseek`, `moonshot`. The model id is the one the server selects by (a local llama.cpp ignores it; leave it out). Prices are
 dollars per million tokens, `in/out` or `in/out/cache` where the host charges less for the part of the prompt it read from its
-cache; they are what you write down, and `codezaiku spend` does arithmetic on them. The effort is `on` or `off` for the thinking switch through OpenRouter (measured 17 October 2026: an effort level there is not more thinking than the default, `on` is), or the model's own levels
+cache, or `in/out/cache/write` where it charges more for a write to its cache (the Claude API does); they are what you write down, and `codezaiku spend` does arithmetic on them. The effort is `on` or `off` for the thinking switch through OpenRouter (measured 17 October 2026: an effort level there is not more thinking than the default, `on` is), or the model's own levels
 (`low`, `medium`, `high` …) and wins over `CODEZAIKU_REASONING_EFFORT` for that model. The cap is dollars a month: once the month's
 jobs on that saved model add up to it, the next one is refused before it starts, with the figures.
+
+`codezaiku model set <name> --jobs <n|auto>` says how many jobs of this model at once its server takes: a number, `auto` for as many
+as the server says it serves (llama.cpp's `total_slots`), or `0` for any number whatever the setting `jobs_at_once` says. A job past
+it waits for a place, sending none of its work, and starts when one is freed. A number is the model's: two saved models with numbers of
+their own on one address are counted apart, and a number does not go through the server's door. `auto` is the server's instead, one
+count for every job on it, through its door: on a server that loads models on demand (llama-swap, which says its number only once a
+model is loaded) a job of another model starts only when none of the first is running, and two models never load at once. Without a
+number, the setting `jobs_at_once` limits a server on this machine or its own network; with neither, nothing is limited. `--jobs ""`
+takes the number away.
 
 Then, per job:
 

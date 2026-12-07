@@ -28,6 +28,7 @@ public final class GitHubCli {
     public static Result run(Path project, List<String> args, String stdin) {
         String gh = GitRemotes.gh(project);
         if (gh == null) return new Result(-1, "", "", NOT_INSTALLED);
+        if (gh.startsWith(GitRemotes.NOT_RUN)) return new Result(-1, "", "", gh.substring(GitRemotes.NOT_RUN.length()));   // only in a folder a job writes
         List<String> cmd = new ArrayList<>();
         cmd.add(gh);
         cmd.addAll(args);

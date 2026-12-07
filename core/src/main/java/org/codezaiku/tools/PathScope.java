@@ -1,9 +1,23 @@
 package org.codezaiku.tools;
 
+import org.codezaiku.exec.Descent;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.MalformedInputException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -91,14 +105,22 @@ public final class PathScope {
 
         void wrote(Path real) { wrote.add(real); }
 
-        /** Whether this file is as it was before the job began: the job did not write it, it was not changed since, and it is no record of CodeZaiku's own. */
+        /**
+         * Whether this file is as it was before the job began: the job did not write it, it was not changed since, and it is no record of
+         * CodeZaiku's own. What stands there is looked at by descent from the folder settled for the job that holds it, a link out of it
+         * not followed (Descent): a link to an old file of the person's is not "as it was".
+         */
         public boolean asItWas(Path file) {
             try {
-                if (file == null || !Files.isRegularFile(file)) return false;
-                Path real = file.toRealPath();
-                if (wrote.contains(real)) return false;
+                if (file == null) return false;
+                Path f = file.toAbsolutePath().normalize();
+                Path root = Descent.on() ? Descent.rootOf(f) : null;
+                BasicFileAttributes a = root != null ? Descent.lookIn(root, f) : Files.readAttributes(f, BasicFileAttributes.class);
+                if (a == null || !a.isRegularFile()) return false;
+                Path real = f.toRealPath();   // only to compare with the paths this job wrote; the answer above is the descent's
+                if (wrote.contains(real) || wrote.contains(f)) return false;
                 for (Path p : real) if (p.toString().equals(".codezaiku")) return false;
-                return Files.getLastModifiedTime(real).toMillis() < began - MARGIN_MS;
+                return a.lastModifiedTime().toMillis() < began - MARGIN_MS;
             } catch (IOException | RuntimeException e) {
                 return false;
             }
@@ -147,9 +169,10 @@ public final class PathScope {
      * <p>A symlink whose target stays INSIDE the root is legitimate and is allowed — the property being
      * enforced is "the operation lands inside the root", not "no symlinks exist".
      *
-     * <p>Residual: an attacker who swaps a symlink between this check and the caller's open() is not
-     * defeated here — closing that needs O_NOFOLLOW, which the JDK file APIs do not expose. Returning the
-     * resolved real path (rather than the alias) shrinks the window to the segments above the file.
+     * <p>This check is the first one, and the place that says "outside the project" in a sentence; it is not what keeps an act inside.
+     * A command (or a process it left running) can swap a name for a link between this check and the act. What holds is the act
+     * itself: where commands run in a sandbox, the tools read and write through {@link #readString}, {@link #writeString} and the rest,
+     * which go by descent on open folders from the project's real path, no link followed ({@link Descent}).
      */
     private Path confine(Path candidate, String asWritten) {
         Path real = realOf(candidate.toAbsolutePath().normalize());
@@ -223,6 +246,129 @@ public final class PathScope {
         }
 
         return confine(root.resolve(r), relative);
+    }
+
+    // ---- the acts on what resolve() gave: by descent where commands run in a sandbox ----------------------------
+
+    /** The file's text, as {@code Files.readString} reads it (malformed text refused alike); by descent where commands run in a sandbox. */
+    public String readString(Path f) throws IOException {
+        if (!Descent.on()) return Files.readString(f);
+        byte[] b = Descent.read(root, f);
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(b)).toString();
+        } catch (CharacterCodingException e) {
+            // text that is not UTF-8: refused in the JDK's own words, as Files.readString gives them, worked out here in memory: no copy
+            // of a project's file goes to a shared temporary folder
+            int n = malformedLength(b);
+            throw new MalformedInputException(n > 0 ? n : 1);
+        }
+    }
+
+    /**
+     * The length {@code Files.readString} names when it refuses {@code b} as UTF-8 ("Input length = N"): the JDK's own String decoder's
+     * rule at the first byte it cannot take, worked out the same way (a lead byte with too few bytes after it, a byte that does not
+     * continue it, an overlong or surrogate form); -1 when all of it is UTF-8.
+     */
+    static int malformedLength(byte[] b) {
+        int sp = 0, sl = b.length;
+        while (sp < sl) {
+            int b1 = b[sp++];
+            if (b1 >= 0) continue;
+            if ((b1 >> 5) == -2 && (b1 & 0x1e) != 0) {   // two bytes
+                if (sp < sl) {
+                    if (notContinuation(b[sp])) return 1;
+                    sp++;
+                    continue;
+                }
+                return 1;
+            } else if ((b1 >> 4) == -2) {                  // three bytes
+                if (sp + 1 < sl) {
+                    int b2 = b[sp], b3 = b[sp + 1];
+                    if ((b1 == (byte) 0xe0 && (b2 & 0xe0) == 0x80) || notContinuation(b2) || notContinuation(b3)) return 3;
+                    char c = (char) ((b1 << 12) ^ (b2 << 6) ^ (b3 ^ (((byte) 0xE0 << 12) ^ ((byte) 0x80 << 6) ^ ((byte) 0x80))));
+                    if (Character.isSurrogate(c)) return 3;
+                    sp += 2;
+                    continue;
+                }
+                if (sp < sl && ((b1 == (byte) 0xe0 && (b[sp] & 0xe0) == 0x80) || notContinuation(b[sp]))) return 2;
+                return 1;
+            } else if ((b1 >> 3) == -2) {                  // four bytes
+                if (sp + 2 < sl) {
+                    int b2 = b[sp], b3 = b[sp + 1], b4 = b[sp + 2];
+                    int uc = ((b1 << 18) ^ (b2 << 12) ^ (b3 << 6) ^ (b4 ^ (((byte) 0xF0 << 18) ^ ((byte) 0x80 << 12) ^ ((byte) 0x80 << 6) ^ ((byte) 0x80))));
+                    if (notContinuation(b2) || notContinuation(b3) || notContinuation(b4) || !Character.isSupplementaryCodePoint(uc)) return 4;
+                    sp += 3;
+                    continue;
+                }
+                return 1;
+            } else {
+                return 1;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean notContinuation(int b) { return (b & 0xc0) != 0x80; }
+
+    /** The file's lines, as {@code Files.readAllLines} gives them; by descent where commands run in a sandbox. */
+    public List<String> readAllLines(Path f) throws IOException {
+        if (!Descent.on()) return Files.readAllLines(f);
+        List<String> out = new ArrayList<>();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(Descent.read(root, f)), StandardCharsets.UTF_8.newDecoder()))) {
+            for (String l; (l = r.readLine()) != null; ) out.add(l);
+        }
+        return out;
+    }
+
+    /** {@code text} written as the file, its folders made where they are not; by descent where commands run in a sandbox. */
+    public void writeString(Path f, String text) throws IOException {
+        if (!Descent.on()) {
+            if (f.getParent() != null) Files.createDirectories(f.getParent());
+            Files.writeString(f, text);
+            return;
+        }
+        ByteBuffer b = StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(text));
+        byte[] bytes = new byte[b.remaining()];
+        b.get(bytes);
+        Descent.write(root, root, f, bytes);
+    }
+
+    /** {@code from} copied as {@code to}, its folders made where they are not; by descent where commands run in a sandbox. */
+    public void copy(Path from, Path to) throws IOException {
+        if (!Descent.on()) {
+            if (to.getParent() != null) Files.createDirectories(to.getParent());
+            if (Files.exists(to) && Files.isSameFile(from, to)) throw new Descent.SameFile(from, to);   // Files.copy would do nothing, and say nothing
+            Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING);
+            return;
+        }
+        Descent.copy(root, root, from, to);
+    }
+
+    /**
+     * What stands at {@code f} (a link of the project's own followed); null when nothing does. A descent refused on the way (a link out
+     * of the project put there since resolve()) is no "nothing": its sentence is what the tool answers.
+     */
+    private BasicFileAttributes attrs(Path f) {
+        try {
+            if (Descent.on()) return Descent.attributes(root, f);
+            return Files.readAttributes(f, BasicFileAttributes.class);
+        } catch (Descent.Refused r) {
+            throw new UncheckedIOException(r.getMessage(), r);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    public boolean exists(Path f) { return attrs(f) != null; }
+
+    public boolean isRegularFile(Path f) { BasicFileAttributes a = attrs(f); return a != null && a.isRegularFile(); }
+
+    public boolean isDirectory(Path f) { BasicFileAttributes a = attrs(f); return a != null && a.isDirectory(); }
+
+    public long size(Path f) throws IOException {
+        BasicFileAttributes a = attrs(f);
+        if (a == null) throw new NoSuchFileException(f.toString());
+        return a.size();
     }
 
     public String rel(Path p) {

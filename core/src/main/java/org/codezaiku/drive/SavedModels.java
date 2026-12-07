@@ -25,7 +25,7 @@ import java.util.TreeSet;
  * machine with nothing saved works as before.
  *
  * <p>Settings: {@code model.<name>.url} (what {@code codezaiku model add} has always written), {@code .id} (the model id the server
- * selects by), {@code .prices} ("in/out" or "in/out/cache" dollars per million tokens), {@code .effort}, {@code .cap} (dollars a
+ * selects by), {@code .prices} ("in/out", "in/out/cache" or "in/out/cache/write" dollars per million tokens), {@code .effort}, {@code .cap} (dollars a
  * month), {@code .note}.
  */
 public final class SavedModels {
@@ -39,7 +39,7 @@ public final class SavedModels {
         return DriveClient.hostedApi(drive) || Claude.is(drive) || OpenAI.is(drive) || Bedrock.is(drive);
     }
     static final String PREFIX = "CODEZAIKU_MODEL_";
-    private static final List<String> FIELDS = List.of("URL", "ID", "PRICES", "EFFORT", "CAP", "NOTE", "TIER");
+    private static final List<String> FIELDS = List.of("URL", "ID", "PRICES", "EFFORT", "CAP", "NOTE", "TIER", "JOBS");
 
     /** One saved model: where, which, what it costs. {@code prices} are dollars per million tokens — in, out, cache read — or null when unknown. */
     public record Entry(String name, String drive, String model, double[] prices, String effort, double cap, String note, String tierSet) {
@@ -60,12 +60,12 @@ public final class SavedModels {
             double cacheRead = prices.length > 2 ? prices[2] : prices[0];
             return (uncached * prices[0] + cached * cacheRead + Math.max(0, usage[3]) * prices[1]) / 1e6;
         }
-        public String pricesText() { return prices == null ? "" : trim(prices[0]) + "/" + trim(prices[1]) + (prices.length > 2 ? "/" + trim(prices[2]) : ""); }
+        public String pricesText() { return prices == null ? "" : trim(prices[0]) + "/" + trim(prices[1]) + (prices.length > 2 ? "/" + trim(prices[2]) : "") + (prices.length > 3 ? "/" + trim(prices[3]) : ""); }
         static String trim(double d) { String s = String.format(Locale.ROOT, "%.4f", d); s = s.replaceAll("0+$", "").replaceAll("\\.$", ""); return s.isEmpty() ? "0" : s; }
         /** A line a person reads: "deepseek: deepseek/deepseek-v4.1-flash via openrouter.ai — $0.024/0.72 per M". */
         public String line() {
             return name + ": " + model + " via " + host() + (prices == null ? "" : " — $" + pricesText() + " per M") + (effort == null || effort.isBlank() ? "" : ", effort " + effort)
-                    + (cap > 0 ? ", cap $" + trim(cap) + " a month" : "") + ", tier " + tier() + (note == null || note.isBlank() ? "" : " (" + note + ")");
+                    + (cap > 0 ? ", cap $" + trim(cap) + " a month" : "") + ", tier " + tier() + jobsText(name) + (note == null || note.isBlank() ? "" : " (" + note + ")");
         }
         /** "deepseek (deepseek/deepseek-v4.1-flash via openrouter.ai)", or the model and host alone for an unnamed choice. */
         public String describe() { return (name == null || name.isBlank() ? "" : name + " (") + model + " via " + host() + (name == null || name.isBlank() ? "" : ")"); }
@@ -131,7 +131,7 @@ public final class SavedModels {
         }
         if (model != null) Config.set(n.equals(DEFAULT) ? "CODEZAIKU_MODEL" : key(n, "ID"), model.strip());
         if (prices != null) {
-            if (!prices.isBlank() && prices(prices) == null) throw new IllegalArgumentException("Prices are dollars per million tokens as in/out or in/out/cache, for example 0.024/0.72/0.005.");
+            if (!prices.isBlank() && prices(prices) == null) throw new IllegalArgumentException("Prices are dollars per million tokens as in/out, in/out/cache or in/out/cache/write (a write to the host's prompt cache), for example 0.024/0.72/0.005.");
             setOrUnset(key(n, "PRICES"), prices.strip());
         }
         if (effort != null) setOrUnset(key(n, "EFFORT"), effort.strip().toLowerCase(Locale.ROOT));
@@ -144,6 +144,37 @@ public final class SavedModels {
     }
 
     private static void setOrUnset(String key, String value) throws IOException { if (value.isEmpty()) Config.unset(key); else Config.set(key, value); }
+
+    /**
+     * How many jobs at once the saved model takes on its server ({@code model set <name> --jobs <n|auto>}): a whole number, {@code auto}
+     * (as many as its server says), {@code 0} (no limit, whatever the setting says); null when it says nothing (the setting jobs_at_once
+     * holds, or nothing does).
+     */
+    public static String jobsOf(String name) {
+        if (name == null || name.isBlank()) return null;
+        String v = Config.get(key(name.strip().toLowerCase(Locale.ROOT), "JOBS"));
+        if (v == null || v.isBlank()) return null;
+        String j = v.strip().toLowerCase(Locale.ROOT);
+        if (j.equals("auto")) return j;
+        try { int n = Integer.parseInt(j); return n < 0 ? null : String.valueOf(n); } catch (NumberFormatException e) { return null; }
+    }
+
+    /** Sets or takes away how many jobs at once the saved model takes: a whole number, auto, 0 for no limit, blank to say nothing. */
+    public static void putJobs(String name, String jobs) throws IOException {
+        String n = name.strip().toLowerCase(Locale.ROOT);
+        String j = jobs.strip().toLowerCase(Locale.ROOT);
+        if (!j.isEmpty() && !j.equals("auto") && !j.matches("\\d{1,4}"))
+            throw new IllegalArgumentException("--jobs is how many jobs at once: a whole number, auto for as many as its server says, 0 for no limit.");
+        setOrUnset(key(n, "JOBS"), j);
+    }
+
+    private static String jobsText(String name) {
+        String j = jobsOf(name);
+        if (j == null) return "";
+        if (j.equals("auto")) return ", as many jobs at once as its server says";
+        int n = Integer.parseInt(j);
+        return n == 0 ? ", any number of jobs at once" : ", " + n + " job" + (n == 1 ? "" : "s") + " at once";
+    }
 
     /** Takes a saved model out; the default cannot be removed. Returns whether there was one. */
     public static boolean remove(String name) throws IOException {
@@ -173,7 +204,7 @@ public final class SavedModels {
     static double[] prices(String s) {
         if (s == null || s.isBlank()) return null;
         String[] p = s.strip().split("/");
-        if (p.length < 2 || p.length > 3) return null;
+        if (p.length < 2 || p.length > 4) return null;
         try { double[] out = new double[p.length]; for (int i = 0; i < p.length; i++) { out[i] = Double.parseDouble(p[i].strip().replace("$", "")); if (out[i] < 0) return null; } return out; }
         catch (NumberFormatException e) { return null; }
     }

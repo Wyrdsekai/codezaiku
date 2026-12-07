@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.FamiliarMain;
 import org.codezaiku.loop.FamiliarLoop;
+import org.codezaiku.verify.ProjectTests;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -193,6 +194,20 @@ class RunResultContractTest {
         List<String> keysBefore = new ArrayList<>(); before.fieldNames().forEachRemaining(keysBefore::add);
         List<String> added = new ArrayList<>(keys); added.removeAll(keysBefore);
         assertEquals(List.of("servedBy"), added, "one field is added");
+        // every document ends with web (round 2: what the job asked of the web, after every other field); set aside, servedBy comes
+        // after the ones a host already reads, in their order
+        assertEquals("web", keys.get(keys.size() - 1));
+        keys.remove("web"); keysBefore.remove("web");
         assertEquals(keysBefore, keys.subList(0, keysBefore.size()), "after the ones a host already reads, in their order");
+    }
+
+    /** 1d, 4: a run stopped at the ceiling is incomplete, exit 2, whatever its check says at that moment: the work was not finished. */
+    @Test void aRunStoppedAtTheCeilingIsIncompleteWhateverItsCheckSays() {
+        String summary = ResultDocument.CEILING_REACHED + " the next model call could cost up to $0.2000";
+        ProjectTests.Verdict red = new ProjectTests.Verdict(true, false, 0, 1), green = new ProjectTests.Verdict(true, true, 1, 0);
+        assertEquals("incomplete", ResultDocument.statusForCheck(false, red, summary));
+        assertEquals("incomplete", ResultDocument.statusForCheck(false, green, summary));
+        assertEquals(2, ResultDocument.exitFor(ResultDocument.statusForCheck(false, red, summary)));
+        assertEquals("failed", ResultDocument.statusForCheck(false, red, "ran out of turns"), "a red check on a run that ran out of turns is as before");
     }
 }

@@ -1,0 +1,14 @@
+{
+  "name": "codezaiku",
+  "owner": {
+    "name": "Wyrdsekai"
+  },
+  "plugins": [
+    {
+      "name": "codezaiku",
+      "source": "./plugins/codezaiku",
+      "description": "Hand a coding task, a plan or a review to CodeZaiku on the command line, and read the one document it returns."
+    }
+  ],
+  "description": "CodeZaiku for assistants: hand coding work to a local or hosted model and read the result as data."
+}

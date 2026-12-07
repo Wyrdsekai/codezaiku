@@ -92,6 +92,8 @@ public final class GitDirGuard {
         final List<PutBack> pending = new CopyOnWriteArrayList<>();
         final List<PutBack> all = new CopyOnWriteArrayList<>();
         final List<String> startLines = new CopyOnWriteArrayList<>();
+        volatile String unguarded;              // why the guard does not run, or runs only in part, for this job; null when it runs whole
+        volatile boolean unguardedSaid;
         volatile int running;
         volatile Asker asker;
         Job(Path project) { this.project = project; }
@@ -113,8 +115,18 @@ public final class GitDirGuard {
         Job j = JOBS.computeIfAbsent(key(project), k -> new Job(project));
         synchronized (j) {
             if (j.active) return;
-            State s = read(project);
-            if (s == null) return;
+            Look look = look(project);
+            if (look.state() == null) {
+                // a guard that cannot run says so, where the job's sandbox lines and its document are read ({@link #unguarded})
+                j.unguarded = "the repository's own settings, hooks and info were not guarded for this job, so what its commands change there stays: "
+                        + look.why();
+                return;
+            }
+            String git = GitRemotes.git();
+            j.unguarded = git.startsWith(GitRemotes.NOT_RUN) ? "the repository's settings files were guarded only whole: git was not run outside the sandbox "
+                    + "to read them setting by setting (" + git.substring(GitRemotes.NOT_RUN.length()) + "), so any change to one is put back, git's "
+                    + "ordinary ones too (an upstream branch)" : null;
+            State s = look.state();
             j.start = s;
             j.active = true;
             j.signature = signature(project, s);
@@ -164,6 +176,23 @@ public final class GitDirGuard {
         return out;
     }
 
+    /**
+     * Why the git guard does not run for the job in {@code project}, or runs only in part, in a sentence: its helper's Python or the helper
+     * could not be run, or git could not; null when it runs whole. For the job's document; {@link #unguardedLine} for its sandbox lines.
+     */
+    public static String unguarded(Path project) {
+        Job j = project == null ? null : JOBS.get(key(project));
+        return j == null ? null : j.unguarded;
+    }
+
+    /** The {@code sandbox:} line of {@link #unguarded}, said once a job; empty when the guard runs whole. */
+    public static List<String> unguardedLine(Path project) {
+        Job j = project == null ? null : JOBS.get(key(project));
+        if (j == null || j.unguarded == null || j.unguardedSaid) return List.of();
+        j.unguardedSaid = true;
+        return List.of("sandbox: " + j.unguarded + ".");
+    }
+
     /** The first lines a job prints about its git folders; said once. */
     public static List<String> startLines(Path project) {
         Job j = project == null ? null : JOBS.get(key(project));
@@ -186,7 +215,8 @@ public final class GitDirGuard {
     /** Whether a process this program started is alive, besides the network keepers: a command, a background task, a language server, a build. */
     static boolean jobProcessesAlive() {
         Set<Long> keepers = NetProxy.keeperPids();
-        return ProcessHandle.current().descendants().anyMatch(p -> p.isAlive() && !keepers.contains(p.pid()));
+        Set<Long> own = JobGroup.ownPids();   // a job's group's holder and init: this program's own, not a command (what runs in it is)
+        return ProcessHandle.current().descendants().anyMatch(p -> p.isAlive() && !keepers.contains(p.pid()) && !own.contains(p.pid()));
     }
 
     /**
@@ -273,24 +303,36 @@ public final class GitDirGuard {
      * Reads the places, with the helper outside the sandbox: it reaches every folder from the project one at a time with O_NOFOLLOW,
      * so it reads nothing through a link and nothing outside the project, whatever a job swaps while it runs. Null when it could not run.
      */
-    static State read(Path project) {
+    static State read(Path project) { return look(project).state(); }
+
+    /** The places as read ({@link #read}), or null and why they could not be, in words. */
+    record Look(State state, String why) { }
+
+    static Look look(Path project) {
+        Path helper;
+        try { helper = helper(); }
+        catch (IOException e) { return new Look(null, "its helper could not be written in " + Config.home().resolve("sandbox") + " (" + e.getMessage() + ")"); }
         try {
-            Path helper = helper();
-            ProcessBuilder pb = new ProcessBuilder(python(), "-I", "-S", helper.toString(), "read", SandboxRules.real(project).toString());
+            // the python where no job writes, run isolated (-I: no PYTHON* variable, no folder of the script's or the working folder's on
+            // its path; -S: no site, so no sitecustomize); the helper is CodeZaiku's own file in ~/.codezaiku/sandbox (Programs)
+            ProcessBuilder pb = Programs.builder(project, List.of(python(), "-I", "-S", helper.toString(), "read", SandboxRules.real(project).toString()));
             pb.environment().clear();
-            pb.environment().putAll(GitRemotes.quietEnv());
+            pb.environment().putAll(Programs.environment(project, GitRemotes.quietEnv()));
             pb.redirectError(ProcessBuilder.Redirect.DISCARD).redirectInput(ProcessBuilder.Redirect.from(new File(GitRemotes.nullFile())));
             Process p = pb.start();
             byte[] out;
             try (InputStream in = p.getInputStream()) { out = in.readAllBytes(); }
-            if (!p.waitFor(60, TimeUnit.SECONDS)) { p.destroyForcibly(); return null; }
-            if (p.exitValue() != 0) return null;
-            return parse(JSON.readTree(out));
+            if (!p.waitFor(60, TimeUnit.SECONDS)) { p.destroyForcibly(); return new Look(null, "its helper did not answer within 60 seconds"); }
+            if (p.exitValue() != 0) return new Look(null, "its helper stopped with exit " + p.exitValue());
+            try { return new Look(parse(JSON.readTree(out)), null); }
+            catch (IOException | RuntimeException e) { return new Look(null, "its helper's answer could not be read"); }
+        } catch (Programs.NotFound e) {
+            return new Look(null, "its helper's " + e.getMessage());
         } catch (IOException e) {
-            return null;
+            return new Look(null, "its helper could not be started (" + e.getMessage() + ")");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return null;
+            return new Look(null, "it was interrupted");
         }
     }
 
@@ -466,6 +508,9 @@ public final class GitDirGuard {
 
     static Settings settings(String path, byte[] was, byte[] is, boolean fresh, State start) {
         byte[] base = was != null ? was : templateConfig();
+        String git = GitRemotes.git();
+        if (git.startsWith(GitRemotes.NOT_RUN))   // no git to read it setting by setting: the whole file put back, and said so (began)
+            return new Settings(base, List.of("changed, and put back whole: git was not run outside the sandbox to read it setting by setting"));
         Map<String, List<String>> before = list(base), after = list(is);
         if (after == null) return new Settings(base, List.of("the settings file was made unreadable"));
         if (before == null) before = new LinkedHashMap<>();
@@ -820,7 +865,7 @@ public final class GitDirGuard {
             Path dir = Files.createTempDirectory(GitRemotes.neutralDir().getParent(), "init-");
             try {
                 GitRemotes.run(List.of(GitRemotes.git(), "init", "-q", dir.resolve("t").toString()), GitRemotes.neutralDir(), GitRemotes.quietEnv(), 30);
-                ProcessBuilder pb = new ProcessBuilder(python(), "-I", "-S", helper().toString(), "read", dir.resolve("t").toString()).redirectError(ProcessBuilder.Redirect.DISCARD);
+                ProcessBuilder pb = Programs.builder(null, List.of(python(), "-I", "-S", helper().toString(), "read", dir.resolve("t").toString())).redirectError(ProcessBuilder.Redirect.DISCARD);
                 Process p = pb.start();
                 byte[] o;
                 try (InputStream in = p.getInputStream()) { o = in.readAllBytes(); }
@@ -872,7 +917,8 @@ public final class GitDirGuard {
         Sandbox.Found f = Sandbox.found();
         if (f.kind() == Sandbox.Kind.LANDLOCK && f.launcher() != null) return f.launcher();
         for (String p : List.of("/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3")) if (Files.isExecutable(Path.of(p))) return p;
-        return "python3";
+        Programs.Found py = Programs.find(null, "python3");   // on the PATH, where no job writes
+        return py.found() ? py.path().toString() : "python3";
     }
 
     private static byte[] sha256(byte[] b) {

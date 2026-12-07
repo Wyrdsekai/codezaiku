@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.22
+
+What's new: options on `run` for handing coding work over from another agent, `review` and `ask` as jobs, MCP tools that return a job as a task, a stronger sandbox, and bug fixes. If you use the sandbox of 0.3.20 or 0.3.21, update.
+
+### New
+
+- Handing work over: `codezaiku run` takes your own check (`--check`), your rules (`--rules`), a hand-back of what was assumed and what is left (`--report`), a plan before any file is written (`--plan`), a follow-up to the same worker (`--keep`, `--continue`), a spending ceiling (`--max-usd`), no commit (`--no-commit`) and no web (`--no-web`).
+- `codezaiku review --uncommitted` reviews changes that are not committed yet. It returns one JSON document with each finding on its line.
+- `codezaiku ask <project> --text <question>` answers a question about the code and shows the lines the answer rests on.
+- `--status-file <path>` on `run`, `review` and `ask` shows what a job is doing while it runs.
+- Jobs side by side: `codezaiku model set <name> --jobs <n|auto>` gives each job a place in line on its model server.
+- MCP: the `code`, `review` and `ask` tools take the same options as the commands and return the job's document. An assistant that runs tasks gets the job as a task, and the job carries on if the server stops.
+- A skill for coding assistants (`plugins/codezaiku`) says when and how to hand work to CodeZaiku.
+- Sandbox: what a job's commands leave running (a test server, a watcher) ends with the job, and `run`'s document lists it (`leftRunning`). A follow-up round starts its own servers again.
+- Sandbox: a job in a linked git worktree can commit, and cannot move the repository's branches, tags or stash. `--open-refs` turns that off.
+- Sandbox: an MCP server you set up for the chat starts in a folder of its own, not in the project. Write `{project}` in its line where it needs the project's path.
+- Every job's document says what the job asked of the web (`web`).
+
+### Bug fixes
+
+- Sandbox: a job's commands could reach outside the project in several ways: through links they made, through git's own pointer files, through a program placed where CodeZaiku looks for git, and through an MCP server started in the project folder. All are closed. SECURITY.md has the details.
+- In source files, ordinary code after a word like `token` or `password` was masked (`token: string`). Code is now shown as written; a secret written as a string is masked.
+- Masking a key that spans several lines shifted the line numbers below it.
+- "All 9 tests pass: …" was masked as a password.
+- A run that was killed could take two minutes to write its result. It now takes at most eight seconds.
+- A job that began while its model was still loading worked with a small context window to its end.
+- A model that has its own "off" setting for thinking answered every request with an error.
+- `codezaiku doctor` said a ResearchZosho library was not running when it was only slow to answer.
+- macOS: a project's proxy port could change from one job to the next.
+- macOS: a JDK or another toolchain reached through a link could not be used by a job's commands.
+- macOS: a check or a test suite that ran out of time was reported as failing. It is now reported as timed out, and stops at its limit.
+- macOS: `timeout` did not exist for a job's commands. It does now.
+- A Gradle project whose build failed before its tests ran was reported as untested. It is now reported as failed.
+
 ## 0.3.21
 
 What's new: bug fixes for stopping a chat or a job, for a ResearchZosho library that is locked or on another computer, and for setting keys.

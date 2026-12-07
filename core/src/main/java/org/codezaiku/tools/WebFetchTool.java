@@ -100,6 +100,7 @@ public final class WebFetchTool implements Tool {
                     + " in this session — its content is above in your history. Do NOT repeat this fetch. "
                     + "Fetch a DIFFERENT source, or re-read this one with a different `find` if you need "
                     + "another part of it, or write the answer now and call task_done.";
+        WebLedger.read(url);   // what leaves the machine, for the job's document
         Fetch.Result resp;
         try {
             resp = Fetch.get(url, Duration.ofSeconds(30));

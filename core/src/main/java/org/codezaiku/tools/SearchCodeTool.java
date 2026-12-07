@@ -76,7 +76,7 @@ public final class SearchCodeTool implements Tool {
         try {
             String rel = args.path("path").asText(".");
             Path target = rel.equals(".") ? scope.root() : scope.resolve(rel);
-            if (Files.isRegularFile(target)) return scope.asItWas(target) ? answer : null;
+            if (scope.isRegularFile(target)) return scope.asItWas(target) ? answer : null;   // by descent (PathScope)
             StringBuilder b = new StringBuilder();
             for (String line : answer.split("\n")) {
                 Matcher m = MATCH_LINE.matcher(line);

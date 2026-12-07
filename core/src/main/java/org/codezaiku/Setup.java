@@ -1,5 +1,6 @@
 package org.codezaiku;
 
+import org.codezaiku.exec.Programs;
 import org.codezaiku.research.LibraryBridge;
 import org.codezaiku.tools.WebSearchTool;
 
@@ -146,17 +147,11 @@ public final class Setup {
     public static Acts liveActs() {
         return new Acts() {
             @Override public boolean have(String command) {
-                try {
-                    String probe = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win") ? "where" : "command";
-                    List<String> cmd = probe.equals("where") ? List.of("where", command) : List.of("sh", "-c", "command -v " + command);
-                    Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-                    p.getInputStream().readAllBytes();
-                    return p.waitFor() == 0;
-                } catch (Exception e) { return false; }
+                return Programs.find(null, command).found();   // on the PATH where no job writes: the one that would be run
             }
             @Override public String register(String command, List<String> args) throws Exception {
                 List<String> cmd = new ArrayList<>(); cmd.add(command); cmd.addAll(args);
-                Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+                Process p = Programs.builder(null, cmd).redirectErrorStream(true).start();
                 String o = new String(p.getInputStream().readAllBytes());
                 return p.waitFor() == 0 ? "connected" : "!" + o.strip();
             }

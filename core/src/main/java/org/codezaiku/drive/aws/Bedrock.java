@@ -3,6 +3,7 @@ package org.codezaiku.drive.aws;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.codezaiku.drive.SendGate;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -60,7 +61,11 @@ public final class Bedrock {
         HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(timeout);
         headers.forEach(b::header);
         b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
-        HttpResponse<String> r = HTTP.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        boolean[] answered = new boolean[1];
+        long t0 = System.nanoTime();
+        HttpResponse<String> r;
+        try { r = HTTP.send(b.build(), info -> { answered[0] = true; return HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8); }); }
+        catch (IOException e) { throw answered[0] ? e : SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000); }
         return new Answer(r.statusCode(), r.body());
     };
 
@@ -68,6 +73,11 @@ public final class Bedrock {
     private final Transport transport;
     private final Function<String, AwsCredentials.Keys> credentials;
     private final LongConsumer pause;
+    /** What each request of a reply passes as it is sent: the run's ceiling, when the drive has one. */
+    private volatile SendGate gate = SendGate.OPEN;
+
+    /** Every request of a reply passes {@code g} as it is about to be sent, and tells it when an answer says nothing was generated. */
+    public Bedrock gate(SendGate g) { this.gate = g == null ? SendGate.OPEN : g; return this; }
 
     public Bedrock(Settings settings) { this(settings, REAL, AwsCredentials::get, ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }); }
 
@@ -110,7 +120,7 @@ public final class Bedrock {
         URI uri = URI.create("https://" + settings.runtimeHost() + "/model/" + SigV4.encode(model) + "/converse");
         Answer a = null;
         for (int adjusted = 0; a == null; adjusted++) {
-            try { a = call("POST", uri, request.toString(), timeout); }
+            try { a = call("POST", uri, request.toString(), timeout, gate); }
             catch (Refused r) {
                 String said = r.getMessage().toLowerCase(Locale.ROOT);
                 Matcher limit = Pattern.compile("model limit of (\\d+)").matcher(said);
@@ -198,17 +208,24 @@ public final class Bedrock {
     }
 
     /** One signed call. Throttling waits and asks again; credentials AWS refuses as run out are fetched anew once; anything else is said plainly. */
-    Answer call(String method, URI uri, String body, Duration timeout) {
-        byte[] bytes = body == null ? null : body.getBytes(StandardCharsets.UTF_8);
+    Answer call(String method, URI uri, String body, Duration timeout) { return call(method, uri, body, timeout, SendGate.OPEN); }
+
+    /** {@code gate}: what a request that makes the model write passes as it is about to be sent, each time it is sent (before it is signed). */
+    Answer call(String method, URI uri, String body, Duration timeout, SendGate gate) {
         boolean refetched = false;
         for (int attempt = 1; ; attempt++) {
             AwsCredentials.Keys keys = credentials.apply(settings.profile());
+            byte[] bytes = body == null ? null : gate.sending(body).getBytes(StandardCharsets.UTF_8);   // the request as it goes, held to the run's ceiling
             Map<String, String> headers = new LinkedHashMap<>(SigV4.sign(method, uri, bytes == null ? null : "application/json", bytes, settings.region(), "bedrock", keys, Instant.now()));
             if (bytes != null) headers.put("content-type", "application/json");
             Answer a;
             try { a = transport.send(method, uri, headers, bytes, timeout); }
-            catch (Exception e) { throw new Refused(0, "Bedrock in " + settings.region() + " could not be reached: " + e.getMessage()); }
+            catch (Exception e) {
+                if (bytes != null && SendGate.neverReached(e)) gate.generatedNothing();   // it reached no server: it costs nothing
+                throw new Refused(0, "Bedrock in " + settings.region() + " could not be reached: " + e.getMessage());
+            }
             if (a.status() / 100 == 2) return a;
+            gate.generatedNothing();   // an error status: nothing was generated, and nothing is counted for it
             String said = message(a.body()), kind = (a.body() + " " + said).toLowerCase(Locale.ROOT);
             boolean staleKeys = a.status() == 403 && (kind.contains("expired") || kind.contains("security token") || kind.contains("invalidclienttokenid") || kind.contains("unrecognizedclient"));
             if (staleKeys && !refetched) { AwsCredentials.forget(settings.profile()); refetched = true; continue; }

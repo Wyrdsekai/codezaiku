@@ -1,5 +1,7 @@
 package org.codezaiku.tools;
 
+import org.codezaiku.exec.Descent;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -72,8 +74,7 @@ public final class WriteFileTool implements Tool {
             return "wrote " + content.length() + " chars to " + rel + NO_READ_BACK;
         }
         Path f = scope.resolve(rel);
-        if (f.getParent() != null) Files.createDirectories(f.getParent());
-        Files.writeString(f, content);
+        scope.writeString(f, content);   // by descent where commands run in a sandbox: a new name renamed over the file, no link followed
         String landed = scope.rel(f);
         scope.recordWrite(landed);
         String redirect = pathNote(rel, landed);
@@ -87,14 +88,17 @@ public final class WriteFileTool implements Tool {
     private String copy(String rel, String from) throws Exception {
         if (ContainerExec.active()) return "ERROR: copy_from is not available here. Give the file's text as `content`.";
         Path source = scope.resolve(from);
-        if (!Files.isRegularFile(source)) return "ERROR: copy_from names `" + from + "`, and the project has no such file. Give the path of an existing file, or the file's text as `content`.";
+        if (!scope.isRegularFile(source)) return "ERROR: copy_from names `" + from + "`, and the project has no such file. Give the path of an existing file, or the file's text as `content`.";
         Path f = scope.resolve(rel);
         if (source.equals(f)) return "ERROR: copy_from and path are the same file.";
-        if (f.getParent() != null) Files.createDirectories(f.getParent());
-        Files.copy(source, f, StandardCopyOption.REPLACE_EXISTING);
+        try { scope.copy(source, f); }
+        catch (Descent.SameFile e) {   // two names of one file (a hard link): it holds that text already
+            return "ERROR: copy_from and path are two names of the same file (a hard link), which already holds that text: nothing was copied, "
+                    + "and the file is as it was.";
+        }
         String landed = scope.rel(f);
         scope.recordWrite(landed);
-        return "copied " + scope.rel(source) + " to " + landed + " (" + Files.size(f) + " bytes)" + pathNote(rel, landed) + SyntaxCheck.check(scope, landed);
+        return "copied " + scope.rel(source) + " to " + landed + " (" + scope.size(f) + " bytes)" + pathNote(rel, landed) + SyntaxCheck.check(scope, landed);
     }
 
     /** Tell the model when its path was redirected to the real build root (so it stops re-nesting). */

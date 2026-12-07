@@ -27,6 +27,26 @@ server, all runs the same day:
 The macOS run reached the model server through an ssh tunnel to `127.0.0.1`. The Debian package was
 installed and run on a second Linux machine before publishing.
 
+### Acceptance run for 0.3.21 (2026-11-26)
+
+The same 28-check pass, run on the 0.3.21 tarballs the day they were built:
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 28 | 0 | 0 | a 27B on another machine on the LAN |
+| macOS arm64 | 28 | 0 | 0 | the one `codezaiku model serve install` set up on the Mac itself: a 9B on Metal |
+| Windows 11 native | 13 | 0 | 0 | its own PowerShell pass, with fewer checks, on the release installed by `install.ps1` |
+| WSL2 | not re-run | | | |
+
+The Debian package installed, ran, and was removed and purged cleanly in a fresh Ubuntu 24.04 container.
+The Linux build with its own Java runtime ran in that container, which has no Java, and the tarball checked
+against its `SHA256SUMS` and ran on a second Linux machine. The suite of the exported tree passed on Java 25 and
+Java 21 on Linux and on the Mac, and the npm launcher's tests passed against the built release. The release
+build's `codezaiku model serve check` found each model file at its pinned revision.
+
+Not run for this release: WSL2, a hosted model on any platform, and stopping a chat turn with an interrupt on
+the Mac, on Windows or with a hosted model.
+
 ### Acceptance run for 0.3.20 (2026-11-26)
 
 The same 28-check pass, run on the 0.3.20 tarballs the day they were built:
@@ -195,9 +215,34 @@ have found, all fixed:
 - the build demanded a JDK **21 toolchain exactly**, so a machine holding only JDK 25 — every stock Mac
   with current Temurin — could not build at all. It now compiles with any JDK 21+ and targets 21.
 - macOS ships neither `timeout` nor `gtimeout`, so the test oracle's wrapper failed with "command not
-  found" and every project reported its suite as FAILED. It now falls back to `perl`'s `alarm`.
+  found" and every project reported its suite as FAILED. It now falls back to `perl`.
 - a stock Mac has no `pytest`, and an absent runner was likewise reported as a failing suite rather
   than as "no tests ran".
+
+A second run on the Mac (macOS 26.5) found these, all fixed:
+
+- a toolchain reached through a link (sdkman's `current`, a `JAVA_HOME` that is a link) was refused to
+  a job's commands with "Operation not permitted": the sandbox there needs to read each link on the way.
+  0.3.21 and earlier had this too.
+- a check or a test suite that ran out of time was killed by `perl`'s `alarm` with exit 142, which was
+  not read as "ran out of time"; the bound now answers as GNU `timeout` does (124), and what the command
+  started ends with it, inside the sandbox too. The scripts of a run measured against dev answers called
+  `timeout` by name.
+- the shell tool tells the model to write `timeout 5 …` or `timeout 600 …`, and a stock Mac has no
+  `timeout`, so such a command answered "command not found". Where the machine has no `timeout` of its
+  own, a job's commands now find one of CodeZaiku's first on their PATH, which takes GNU timeout's
+  options and answers as it does.
+- a Gradle project whose wrapper failed with no report (a compile error) went on to `gradle test`, and
+  where no `gradle` is installed, as on most Macs, the red build read as "untested". A wrapper that
+  starts now gives the result; one that cannot start (its jar missing, its download refused) hands on
+  to a `gradle` on the PATH, as before.
+- macOS shows no environment of its own programs (a shell, `sleep`, `perl`), so the end of a job, which
+  finds what its commands left running by a tag in their environment, missed them. Each command now
+  runs in a session of its own, and the job's end ends what is still in it. A process that put itself
+  in a session of its own may still outlive the job; the job's last line says so. A job that left
+  nothing running says nothing at its end.
+- the name of a process left running was read from a column `ps` cuts to 16 characters ("Xc" for
+  Xcode's Python); it is now its program's own name.
 
 **A model server reached through an ssh tunnel:** `ssh -N -L 8200:127.0.0.1:8200 user@drive-host`, then point
 `CODEZAIKU_DRIVE` at `http://127.0.0.1:8200`. Verified: a full multi-file coding task with a 9B model over that tunnel.

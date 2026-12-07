@@ -1,11 +1,8 @@
 package org.codezaiku.shape;
 
-import java.io.IOException;
-import java.nio.file.FileVisitResult;
-import java.nio.file.Files;
+import org.codezaiku.exec.Descent;
+
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -16,6 +13,9 @@ import java.util.Set;
  * live language server's background {@code cargo check} constantly creates and deletes temp files under
  * {@code target/}, which crashed naive {@code Files.walk} with {@code NoSuchFileException} (seen twice:
  * ProjectShape, then ProjectFacts). Every project-root walk in the harness goes through here.
+ *
+ * <p>The walk goes by descent on open folders from the project's real path, no link followed ({@link Descent}): a link a job put in
+ * the project (to a folder of the person's, or one swapped in for a folder while the walk runs) is an entry of its own, never a way in.
  */
 public final class TreeWalk {
     private TreeWalk() {
@@ -42,39 +42,34 @@ public final class TreeWalk {
     /** As above, stopping after {@code max} entries. */
     public static List<Path> entries(Path base, Set<String> ignoreDirs, int max) {
         List<Path> out = new ArrayList<>();
-        try {
-            Files.walkFileTree(base, new SimpleFileVisitor<>() {
-                @Override
-                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes a) {
-                    if (skip(dir, base, ignoreDirs)) return FileVisitResult.SKIP_SUBTREE;
-                    if (!dir.equals(base)) out.add(dir);
-                    return out.size() >= max ? FileVisitResult.TERMINATE : FileVisitResult.CONTINUE;
-                }
-
-                @Override
-                public FileVisitResult visitFile(Path f, BasicFileAttributes a) {
-                    out.add(f);
-                    return out.size() >= max ? FileVisitResult.TERMINATE : FileVisitResult.CONTINUE;
-                }
-
-                @Override
-                public FileVisitResult visitFileFailed(Path f, IOException e) {
-                    return FileVisitResult.CONTINUE; // vanished mid-walk (target/ churn) — skip it
-                }
-            });
-        } catch (IOException ignored) {
-            // whole-walk failure → return whatever was collected
-        }
+        for (Descent.Entry e : walk(base, base, ignoreDirs, max)) out.add(e.path());
         return out;
     }
 
-    /** Regular files under {@code base}, ignored subtrees pruned. */
+    /**
+     * What a walk of {@code base} saw, beneath the project {@code project} (the project itself, or a folder of it): by descent on open
+     * folders from the project's real path, no link followed ({@link Descent#walkIn}; on the path where acts do not go by descent), each
+     * entry with what it is, so that a reader never asks the path again.
+     */
+    public static List<Descent.Entry> walk(Path project, Path base, Set<String> ignoreDirs, int max) {
+        Path p = project.toAbsolutePath().normalize(), b = base.toAbsolutePath().normalize();
+        return Descent.walkIn(p, b, dir -> skip(dir, b, ignoreDirs), max);
+    }
+
+    /** Regular files under {@code base}, ignored subtrees pruned (a link is none: it is not followed). */
     public static List<Path> files(Path base, Set<String> ignoreDirs) {
-        return entries(base, ignoreDirs).stream().filter(Files::isRegularFile).toList();
+        return files(base, base, ignoreDirs, MAX_ENTRIES);
     }
 
     /** Regular files under {@code base}, stopping once the walk has seen {@code max} entries. */
     public static List<Path> files(Path base, Set<String> ignoreDirs, int max) {
-        return entries(base, ignoreDirs, max).stream().filter(Files::isRegularFile).toList();
+        return files(base, base, ignoreDirs, max);
+    }
+
+    /** Regular files under {@code base}, a folder of the project {@code project}, as {@link #walk} sees them. */
+    public static List<Path> files(Path project, Path base, Set<String> ignoreDirs, int max) {
+        List<Path> out = new ArrayList<>();
+        for (Descent.Entry e : walk(project, base, ignoreDirs, max)) if (e.file()) out.add(e.path());
+        return out;
     }
 }

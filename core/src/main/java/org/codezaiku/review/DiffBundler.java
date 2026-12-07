@@ -71,6 +71,9 @@ public final class DiffBundler {
         return out;
     }
 
+    /** The diff's parts, one per file, in order, keyed by the file's path: what {@link #bundle} packs. */
+    public static Map<String, String> parts(String unifiedDiff) { return splitByFile(unifiedDiff); }
+
     /**
      * Break a diff into one text per file, preserving each file's own header block so every piece is
      * a VALID unified diff on its own — {@link DiffAnchor} parses the pieces exactly as it parses the

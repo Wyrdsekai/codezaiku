@@ -1,20 +1,24 @@
 package org.codezaiku.run;
 
+import org.codezaiku.exec.Descent;
+import org.codezaiku.exec.GitFolders;
 import org.codezaiku.exec.Sandbox;
 import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 /**
@@ -79,19 +83,38 @@ public final class WorkspaceFiles {
         // is clean on both sides, so HEAD is recorded and the commits made in between are read in changedSince.
         Map<String, String> prints = new LinkedHashMap<>();
         Path ws = real(workspace);
-        for (String rel : byPath.keySet()) prints.put(rel, fingerprint(ws.resolve(rel)));
+        for (String rel : byPath.keySet()) prints.put(rel, fingerprint(ws, ws.resolve(rel)));
         String head = git(workspace, "rev-parse", "--verify", "-q", "HEAD");
         return new Snapshot(byPath, true, prints, head == null ? null : head.trim());
     }
 
-    /** Content hash of a file up to 16 MB, size and mtime beyond that, "-" for a path that is not a readable file. */
+    /**
+     * Content hash of a file up to 16 MB, size and mtime beyond that, "-" for a path that is not a readable file. By descent from the
+     * workspace's real path, no link followed out of it, never more than the size seen nor than 16 MB (Descent): a named pipe put at a
+     * dirty file's name, with a writer behind it, is read no further than that.
+     */
+    private static final long BIG = 16L * 1024 * 1024;
+
+    /**
+     * As {@link #fingerprint(Path, Path)}, for a file whose folder is not the workspace (the git folder's index): from the folder settled
+     * for a job that holds it ({@link Descent#rootOf}), else from its own folder.
+     */
     static String fingerprint(Path file) {
+        Path f = file.toAbsolutePath().normalize();
+        Path root = Descent.rootOf(f);
+        return fingerprint(root != null ? root : f.getParent(), f);
+    }
+
+    static String fingerprint(Path ws, Path file) {
         try {
-            if (!Files.isRegularFile(file)) return "-";
-            long size = Files.size(file);
-            if (size > 16L * 1024 * 1024) return size + "@" + Files.getLastModifiedTime(file).toMillis();
+            BasicFileAttributes a = Descent.lookIn(ws, file);
+            if (a == null || !a.isRegularFile()) return "-";
+            long size = a.size();
+            if (size > BIG) return size + "@" + a.lastModifiedTime().toMillis();
+            byte[] b = Descent.readIn(ws, file, BIG);
+            if (b == null) return "-";
             var md = MessageDigest.getInstance("SHA-1");
-            return HexFormat.of().formatHex(md.digest(Files.readAllBytes(file)));
+            return HexFormat.of().formatHex(md.digest(b));
         } catch (Exception e) {
             return "-";
         }
@@ -102,9 +125,16 @@ public final class WorkspaceFiles {
      * changed. Empty when git is unavailable on either side.
      */
     public static List<String> changedSince(Path workspace, Snapshot before) {
+        List<String> c = changedSinceOrNull(workspace, before);
+        return c == null ? List.of() : c;
+    }
+
+    /** As {@link #changedSince}, null when git could not be read now (the end of a program that ran out of time for it, among others). */
+    public static List<String> changedSinceOrNull(Path workspace, Snapshot before) {
         Snapshot after = snapshot(workspace);
         excluded = 0;
-        if (!before.available() || !after.available()) return List.of();
+        if (!before.available()) return List.of();
+        if (!after.available()) return null;
         List<String> changed = new ArrayList<>();
         for (var e : after.statusByPath().entrySet()) {
             String was = before.statusByPath().get(e.getKey());
@@ -192,6 +222,11 @@ public final class WorkspaceFiles {
         return Path.of(out.trim());
     }
 
+    /** Whether two paths are the same folder, links followed. */
+    static boolean sameFolder(Path a, Path b) {
+        return real(a.toAbsolutePath().normalize()).equals(real(b.toAbsolutePath().normalize()));
+    }
+
     /** The real path, symlinks resolved — or the plain absolute one if it cannot be resolved.
      *
      *  Both sides of the containment test below must be canonical or the test silently fails open.
@@ -238,8 +273,29 @@ public final class WorkspaceFiles {
      * come from the wrong tree. {@code GIT_OPTIONAL_LOCKS=0} keeps {@code status} from taking the index lock under
      * a user's own git, {@code LC_ALL=C} keeps the output parseable, and nothing may prompt.
      */
-    static String git(Path dir, String... args) {
+    static String git(Path dir, String... args) { return git(dir, GIT_TIMEOUT_SECONDS * 1000L, args); }
+
+    /** As above, killed at {@code limitMs}: the put-back's calls fit the budget of a program that is ending. */
+    static String git(Path dir, long limitMs, String... args) {
+        Ran r = run(dir, limitMs, args);
+        return r.finished() && r.exit() == 0 ? r.out() : null;
+    }
+
+    /**
+     * One git call as it went: its output and exit code when it {@code finished}; not finished when it was not started (no git of ours
+     * starts once the program's end has stopped them, {@link #stopAll}), ran out of its limit, or could not be run.
+     */
+    record Ran(boolean finished, int exit, String out) {
+        static final Ran NOT = new Ran(false, -1, null);
+    }
+
+    /**
+     * As {@link #git(Path, long, String...)}, the whole of how it went. While the program is ending, a call is also held to what is left
+     * of the way to the document ({@link #ENDS_BY}), its output's collection included.
+     */
+    static Ran run(Path dir, long limitMs, String... args) {
         List<String> cmd = new ArrayList<>(List.of("git"));
+        cmd.addAll(GitFolders.SAFE);   // no hook and no file monitor of the project's runs for this program's own git
         cmd.addAll(List.of(args));
         Process p = null;
         try {
@@ -249,28 +305,69 @@ public final class WorkspaceFiles {
             pb.redirectInput(ProcessBuilder.Redirect.from(new File(System.getProperty("os.name", "").toLowerCase().contains("win") ? "NUL" : "/dev/null")));
             var env = pb.environment();
             for (String k : List.of("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX")) env.remove(k);
+            env.putAll(GitFolders.env(dir));   // the git folders read at the start, named to git: never found again through the tree
             env.put("GIT_OPTIONAL_LOCKS", "0");
             env.put("GIT_TERMINAL_PROMPT", "0");
             env.put("LC_ALL", "C");
-            p = pb.start();
+            long limit = Math.min(limitMs, ENDS_BY - System.currentTimeMillis());
+            if (limit <= 0) return Ran.NOT;
+            // the one place a git of ours starts: looked at, and the process registered, under the lock stopAll takes
+            synchronized (RUNNING) {
+                if (NO_MORE_GIT) return Ran.NOT;
+                p = pb.start();
+                RUNNING.add(p);
+            }
+            if (SPARE.get()) SPARED.add(p.pid());
             Process proc = p;
             var buf = new ByteArrayOutputStream();
             Thread drain = new Thread(() -> { try { proc.getInputStream().transferTo(buf); } catch (Exception ignored) { } });
             drain.setDaemon(true);
             drain.start();
-            if (!p.waitFor(GIT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            if (!p.waitFor(Math.max(1, limit), TimeUnit.MILLISECONDS)) {
+                p.descendants().forEach(ProcessHandle::destroyForcibly);
                 p.destroyForcibly();
-                return null;
+                return Ran.NOT;
             }
-            drain.join(2000);
-            return p.exitValue() == 0 ? buf.toString(StandardCharsets.UTF_8) : null;
+            drain.join(Math.max(1, Math.min(2000, ENDS_BY - System.currentTimeMillis())));
+            if (drain.isAlive()) return Ran.NOT;   // its output was not all collected in the time there was
+            return new Ran(true, p.exitValue(), buf.toString(StandardCharsets.UTF_8));
         } catch (Exception e) {
-            if (p != null) p.destroyForcibly();
-            return null;
+            if (p != null) { p.descendants().forEach(ProcessHandle::destroyForcibly); p.destroyForcibly(); }
+            return Ran.NOT;
+        } finally {
+            if (p != null) { SPARED.remove(p.pid()); synchronized (RUNNING) { RUNNING.remove(p); } }
         }
     }
 
+    /** While the program is ending: when the way to the document ends; every git call is held to it. Not ending: never. */
+    static volatile long ENDS_BY = Long.MAX_VALUE;
+    /** Set once by {@link #stopAll}: no git of ours starts any more, on any thread. */
+    private static volatile boolean NO_MORE_GIT;
+    /** Every git of ours running now. */
+    private static final Set<Process> RUNNING = new HashSet<>();
+
+    /**
+     * The program's end gave up on git: from here no git of ours starts on any thread (the flag is looked at before every start, under
+     * the same lock), and every one running is ended with what it started.
+     */
+    static void stopAll() {
+        List<Process> now;
+        synchronized (RUNNING) { NO_MORE_GIT = true; now = new ArrayList<>(RUNNING); }
+        for (Process p : now) { p.descendants().forEach(ProcessHandle::destroyForcibly); p.destroyForcibly(); }
+    }
+
+    /** Whether git of ours was stopped ({@link #stopAll}). */
+    static boolean stopped() { return NO_MORE_GIT; }
+
+    /** Tests in this process: git of ours starts again, with no end in force. */
+    static void startAgainForTests() { synchronized (RUNNING) { NO_MORE_GIT = false; } ENDS_BY = Long.MAX_VALUE; }
+
     static final int GIT_TIMEOUT_SECONDS = 20;
+
+    /** On a thread where this is set, the git processes started are spared when the program is ended ({@link #SPARED}): the put-back's. */
+    static final ThreadLocal<Boolean> SPARE = ThreadLocal.withInitial(() -> false);
+    /** The process ids of the git commands running now that the program's end leaves to finish. */
+    static final Set<Long> SPARED = ConcurrentHashMap.newKeySet();
 
     private WorkspaceFiles() { }
 }

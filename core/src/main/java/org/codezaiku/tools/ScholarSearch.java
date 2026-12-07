@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.codezaiku.FamiliarMain;
 /**
@@ -33,6 +34,8 @@ public final class ScholarSearch {
     private static final ObjectMapper M = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).build();
     public static final AtomicInteger SCHOLAR_USED = new AtomicInteger();
+    /** The two services' addresses; a test points them at a stand-in, as {@link WebSearchTool#GOOGLE}. */
+    public static final Map<String, String> BASE = new ConcurrentHashMap<>(Map.of("crossref", "https://api.crossref.org", "openalex", "https://api.openalex.org"));
     static final String UA = "CodeZaiku/" + FamiliarMain.VERSION + " (a research library; https://codezaiku.org; mailto:support@codezaiku.org)";
 
     /** One work: the title, where to read it (a DOI URL when there is one), and a line of context. */
@@ -54,19 +57,20 @@ public final class ScholarSearch {
 
     public static List<Row> crossref(String query, int limit) {
         try {
-            String body = get("https://api.crossref.org/works?rows=" + Math.min(limit, 20) + "&select=DOI,URL,title,container-title,issued,author,type&query=" + URLEncoder.encode(query, StandardCharsets.UTF_8));
+            String body = get(BASE.get("crossref") + "/works?rows=" + Math.min(limit, 20) + "&select=DOI,URL,title,container-title,issued,author,type&query=" + URLEncoder.encode(query, StandardCharsets.UTF_8));
             return body == null ? List.of() : parseCrossref(body);
         } catch (Exception e) { return List.of(); }
     }
 
     public static List<Row> openalex(String query, int limit) {
         try {
-            String body = get("https://api.openalex.org/works?per-page=" + Math.min(limit, 20) + "&mailto=support@codezaiku.org&search=" + URLEncoder.encode(query, StandardCharsets.UTF_8));
+            String body = get(BASE.get("openalex") + "/works?per-page=" + Math.min(limit, 20) + "&mailto=support@codezaiku.org&search=" + URLEncoder.encode(query, StandardCharsets.UTF_8));
             return body == null ? List.of() : parseOpenAlex(body);
         } catch (Exception e) { return List.of(); }
     }
 
     private static String get(String url) throws Exception {
+        WebLedger.sent(URI.create(url), url, true);   // what leaves the machine, for a job's document
         HttpResponse<String> r = HTTP.send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(20))
                 .header("User-Agent", UA).header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString());
         return r.statusCode() == 200 ? r.body() : null;

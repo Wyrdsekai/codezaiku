@@ -75,8 +75,8 @@ public final class FindSymbolTool implements Tool {
         } catch (IllegalArgumentException e) {
             return "ERROR: " + e.getMessage();
         }
-        if (!Files.isRegularFile(file)) return "ERROR: no such file: " + args.path("path").asText("");
-        String text = Files.readString(file);
+        if (!scope.isRegularFile(file)) return "ERROR: no such file: " + args.path("path").asText("");
+        String text = scope.readString(file);   // by descent where commands run in a sandbox (PathScope)
 
         List<LspClient.Sym> syms = lsp.symbols(file, text);
         if (syms.isEmpty()) {

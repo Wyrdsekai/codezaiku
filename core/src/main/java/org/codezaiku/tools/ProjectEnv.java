@@ -1,6 +1,10 @@
 package org.codezaiku.tools;
 
+import org.codezaiku.exec.Without;
+
 import org.codezaiku.Config;
+import org.codezaiku.exec.Descent;
+import org.codezaiku.exec.RulePaths;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.exec.Shell;
 import org.slf4j.Logger;
@@ -9,10 +13,10 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
@@ -43,6 +47,9 @@ public final class ProjectEnv {
     /** For tests: on whatever the setting says (the test run turns the setting off for every other test). */
     static volatile boolean forceOn = false;
 
+    /** For tests in other packages: the project environment on whatever the setting says, or back to the setting. */
+    public static void forceOnForTests(boolean on) { forceOn = on; }
+
     public static boolean enabled() {
         if (forceOn) return true;
         String v = Config.get("CODEZAIKU_PROJECT_ENV", "on");
@@ -54,8 +61,13 @@ public final class ProjectEnv {
     public static Path dirFor(Path projectRoot) {
         Path real;
         try { real = projectRoot.toRealPath(); } catch (IOException e) { real = projectRoot.toAbsolutePath().normalize(); }
+        return Config.home().resolve("envs").resolve(nameFor(real));
+    }
+
+    /** The name a project's folders of CodeZaiku's own are given: its folder's name and a short hash of its real path {@code real}. */
+    public static String nameFor(Path real) {
         String name = real.getFileName() == null ? "root" : real.getFileName().toString().replaceAll("[^A-Za-z0-9._-]", "_");
-        return Config.home().resolve("envs").resolve(name + "-" + hash(real.toString()));
+        return name + "-" + hash(real.toString());
     }
 
     private static String hash(String s) {
@@ -69,21 +81,33 @@ public final class ProjectEnv {
     /** The shell text that switches the project's environment on, made once per project; empty when turned off. */
     public static String prelude(Path projectRoot) {
         if (!enabled()) return "";
-        return PRELUDES.computeIfAbsent(projectRoot.toAbsolutePath().normalize(), root -> build(dirFor(root), root));
+        Path at = projectRoot.toAbsolutePath().normalize();
+        if (Sandbox.reading(at)) {
+            // a job that writes nothing (a review, a plan) uses the environment as it is, and makes none: no venv is created for it, no
+            // other project's environment is removed, and nothing is kept for a later job of this program, which makes its own
+            String made = PRELUDES.get(at);
+            return made != null ? made : build(dirFor(at), at, false);
+        }
+        return PRELUDES.computeIfAbsent(at, root -> build(dirFor(root), root, true));
     }
 
-    static String build(Path dir, Path projectRoot) {
-        try {
+    static String build(Path dir, Path projectRoot) { return build(dir, projectRoot, true); }
+
+    /** The prelude of the environment in {@code dir}; {@code make}: the environment is made where it is not there yet (a venv started). */
+    static String build(Path dir, Path projectRoot, boolean make) {
+        if (!make && !Files.isDirectory(dir)) return "";   // a job that writes nothing makes no environment: none there, none used
+        if (make) try {
             Files.createDirectories(dir);
-            Files.writeString(dir.resolve(PROJECT_FILE), projectRoot.toAbsolutePath().normalize().toString(), StandardCharsets.UTF_8);
+            // by a rename, never through a link a command left there
+            RulePaths.writeOwnFile(dir.resolve(PROJECT_FILE), projectRoot.toAbsolutePath().normalize().toString(), true);
         } catch (IOException e) {
             log.warn("project environment {} could not be made: {}", dir, e.toString());
             return "";
         }
-        prune(dir.getParent());
+        if (make) prune(dir.getParent());
         Path py = dir.resolve("py");
         Path pyBin = pythonBin(py);
-        if (pyBin == null) {
+        if (pyBin == null && make) {
             try {
                 Process p = Sandbox.in(projectRoot).shell("python3 -m venv --system-site-packages " + quote(py.toString()) + " >/dev/null 2>&1 || python -m venv --system-site-packages "
                         + quote(py.toString()) + " >/dev/null 2>&1").redirectErrorStream(true).start();
@@ -113,25 +137,39 @@ public final class ProjectEnv {
         return s.toString();
     }
 
+    /**
+     * THE line a command run in a job's name is run as, whoever starts it (the shell tool, the done check and its prepare step, the
+     * project's tests, the caller's check, the boot check): the project environment's prelude ({@code withPrelude}), then the
+     * stand-ins of the programs the job is without first on PATH ({@link Without#prefix}), then the command. A test file is a program
+     * the model wrote; the stand-ins hold for it as for the model's own commands.
+     */
+    public static String jobLine(Path root, String cmd, boolean withPrelude) {
+        return (withPrelude ? prelude(root) : "") + Without.prefix(root) + cmd;
+    }
+
     /** The file in each environment that names its project. */
     public static final String PROJECT_FILE = "project.txt";
 
     /**
      * Remove the environments whose project folder no longer exists, so they do not pile up. Only folders directly under the envs
-     * folder that name their project in {@link #PROJECT_FILE} are ever removed.
+     * folder that name their project in {@link #PROJECT_FILE} are ever removed. That file lies in the environment, which its project's
+     * jobs write: what a job that rewrites it can make this do is remove its own environment (which its commands can empty anyway), or
+     * keep it after its project is gone. Nothing else reads it to decide anything: the projects jobs have run in, which the programs
+     * started outside the sandbox are not taken from, are written down by CodeZaiku where no job writes ({@code Programs#record}).
      */
     static int prune(Path envs) {
         int removed = 0;
         if (envs == null || !Files.isDirectory(envs)) return 0;
         try (var list = Files.list(envs)) {
             for (Path env : list.toList()) {
-                Path named = env.resolve(PROJECT_FILE);
-                if (!Files.isRegularFile(named)) continue;
-                String project = Files.readString(named, StandardCharsets.UTF_8).strip();
+                // each environment is a folder its project's jobs write: its name file is read, and the folder removed, by descent from
+                // the envs folder (which no job writes), no link followed (Descent), so nothing a command put there leads out of it
+                if (!Files.isDirectory(env, LinkOption.NOFOLLOW_LINKS)) continue;
+                String project = Descent.textIn(envs, env.resolve(PROJECT_FILE), 4096);
+                if (project == null) continue;
+                project = project.strip();
                 if (project.isEmpty() || Files.isDirectory(Path.of(project))) continue;
-                try (var walk = Files.walk(env)) {
-                    for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(p);
-                }
+                Descent.deleteTreeIn(envs, env);
                 removed++;
                 log.info("removed the environment of {}, which no longer exists: {}", project, env);
             }

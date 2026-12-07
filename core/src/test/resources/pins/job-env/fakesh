@@ -1,0 +1,11 @@
+#!/bin/bash
+# A login shell's stand-in for the pins of round 6d. As `-lc`, a profile: a folder put before the PATH and one after it, and
+# /usr/local/bin put first only where the PATH lacks it; then the command, in a plain bash. Anything else: a plain bash.
+if [ "$1" = "-lc" ]; then
+  PATH="/opt/profile-first/bin:$PATH:/opt/profile-last/bin"
+  case ":$PATH:" in *":/usr/local/bin:"*) ;; *) PATH="/usr/local/bin:$PATH";; esac
+  export PATH PROFILE_READ=1
+  shift
+  exec /bin/bash -c "$1"
+fi
+exec /bin/bash "$@"

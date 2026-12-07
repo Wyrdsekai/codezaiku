@@ -4,9 +4,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.Config;
+import org.codezaiku.drive.SendGate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -58,7 +60,11 @@ public final class OpenAI {
         HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(timeout);
         headers.forEach(b::header);
         b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
-        HttpResponse<String> r = HTTP.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        boolean[] answered = new boolean[1];
+        long t0 = System.nanoTime();
+        HttpResponse<String> r;
+        try { r = HTTP.send(b.build(), info -> { answered[0] = true; return HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8); }); }
+        catch (IOException e) { throw answered[0] ? e : SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000); }
         Map<String, String> h = new ConcurrentHashMap<>();
         r.headers().map().forEach((k, v) -> { if (!v.isEmpty()) h.put(k, v.get(0)); });
         return new Answer(r.statusCode(), r.body(), h);
@@ -70,6 +76,11 @@ public final class OpenAI {
     private final LongConsumer sleeper;
     /** The moment the minute's tokens are back, when the last answer said they were nearly spent; 0 when they were not. */
     private volatile long waitUntilMillis;
+    /** What each request of a reply passes as it is sent: the run's ceiling, when the drive has one. */
+    private volatile SendGate gate = SendGate.OPEN;
+
+    /** Every request of a reply passes {@code g} as it is about to be sent, and tells it when an answer says nothing was generated. */
+    public OpenAI gate(SendGate g) { this.gate = g == null ? SendGate.OPEN : g; return this; }
 
     /** {@code key}: read per call, so a key rotated in the settings takes effect without a restart. */
     public OpenAI(String base, Supplier<String> key) { this(base, key, REAL, ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }); }
@@ -106,7 +117,7 @@ public final class OpenAI {
         int cap = maxOutput(model);
         if (request.path("max_output_tokens").asInt(0) > cap) request.put("max_output_tokens", cap);
         Answer a;
-        try { a = call("POST", base + "/v1/responses", request.toString(), timeout); }
+        try { a = call("POST", base + "/v1/responses", request.toString(), timeout, gate); }
         catch (Refused r) {
             // the cap the API names, when ours was wrong: learnt, and asked once more
             Matcher m = Pattern.compile("max_output_tokens.*?<= (\\d+)").matcher(r.getMessage());
@@ -114,7 +125,7 @@ public final class OpenAI {
             int learnt = Integer.parseInt(m.group(1));
             OUTPUTS.put(model, learnt);
             request.put("max_output_tokens", Math.min(request.path("max_output_tokens").asInt(), learnt));
-            a = call("POST", base + "/v1/responses", request.toString(), timeout);
+            a = call("POST", base + "/v1/responses", request.toString(), timeout, gate);
         }
         JsonNode reply;
         try { reply = J.readTree(a.body()); }
@@ -124,16 +135,24 @@ public final class OpenAI {
     }
 
     /** The call, with the waiting the limits ask for: the headers' wait on a 429, a growing wait on a 5xx, and the minute's reset when the headers say it is nearly spent. */
-    Answer call(String method, String url, String body, Duration timeout) {
+    Answer call(String method, String url, String body, Duration timeout) { return call(method, url, body, timeout, SendGate.OPEN); }
+
+    /** {@code gate}: what a request that makes the model write passes as it is about to be sent, each time it is sent. */
+    Answer call(String method, String url, String body, Duration timeout, SendGate gate) {
         long wait = waitUntilMillis - System.currentTimeMillis();
         if (wait > 0) { log.info("openai: the minute's tokens are nearly spent; waiting {} s for the reset", wait / 1000); sleeper.accept(Math.min(wait, 60_000)); }
         Answer a;
         long overloadWait = 2_000;
         for (int attempt = 1; ; attempt++) {
-            try { a = transport.send(method, URI.create(url), headers(body != null), body, timeout); }
-            catch (Exception e) { throw new RuntimeException("OpenAI could not be reached: " + e.getMessage(), e); }
+            String sent = body == null ? null : gate.sending(body);   // the request as it goes, held to the run's ceiling: each one, a resend too
+            try { a = transport.send(method, URI.create(url), headers(body != null), sent, timeout); }
+            catch (Exception e) {
+                if (body != null && SendGate.neverReached(e)) gate.generatedNothing();   // it reached no server: it costs nothing
+                throw new RuntimeException("OpenAI could not be reached: " + e.getMessage(), e);
+            }
             int s = a.status();
             if (s == 200) { pace(a); return a; }
+            gate.generatedNothing();   // an error status: nothing was generated, and nothing is counted for it
             String message = message(a.body());
             if (s == 429) {
                 if (message.contains("insufficient_quota") || body(a.body()).path("error").path("code").asText("").equals("insufficient_quota"))

@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -43,7 +44,12 @@ public final class ReportFindingTool implements Tool {
     }
 
     /** Everything reported this run, in call order. */
-    public List<ReviewReport.Finding> findings() { return List.copyOf(findings); }
+    public List<ReviewReport.Finding> findings() { synchronized (findings) { return List.copyOf(findings); } }
+
+    private volatile Consumer<List<ReviewReport.Finding>> onReport;
+
+    /** Told the findings so far each time one is reported: a review that is ended still says what it found. */
+    public ReportFindingTool onReport(Consumer<List<ReviewReport.Finding>> listener) { this.onReport = listener; return this; }
 
     /** The tool's name: a review's closing turns offer it and the finishing tool alone ({@code FamiliarLoop}). */
     public static final String NAME = "report_finding";
@@ -104,7 +110,9 @@ public final class ReportFindingTool implements Tool {
         }
 
         String body = fix.isBlank() ? problem : problem + " — " + fix;
-        findings.add(new ReviewReport.Finding(severity, file, snippet, body, anchor));
+        synchronized (findings) { findings.add(new ReviewReport.Finding(severity, file, snippet, body, anchor)); }
+        Consumer<List<ReviewReport.Finding>> l = onReport;
+        if (l != null) l.accept(findings());
 
         if (anchor.isPresent()) {
             DiffAnchor.Anchor a = anchor.get();

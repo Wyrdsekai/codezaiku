@@ -40,6 +40,28 @@ class ChatTasksTest {
         assertTrue(t.digestInto().contains("FAILED"));
     }
 
+    /** Round 6b: a link a task of an earlier session left at a log's name (the folder was open to tasks then) is removed as itself. */
+    @Test
+    void aLinkLeftAtALogsNameIsRemovedNotWrittenThrough(@TempDir Path tmp) throws Exception {
+        Path person = Files.writeString(tmp.resolve("persons-file"), "the person's own\n");   // a scratch "person's file"
+        Path logs = Files.createDirectories(tmp.resolve("tasks"));
+        Files.createSymbolicLink(logs.resolve("task-1.log"), person);
+        ChatTasks t = new ChatTasks(logs, line -> { });
+        ChatTasks.Job j = t.startShell("echo the-task-output", "echo");
+        j.runner.join(10_000);
+        assertEquals("the person's own\n", Files.readString(person), "the person's file as it was");
+        assertFalse(Files.isSymbolicLink(j.outFile));
+        assertTrue(Files.readString(j.outFile).contains("the-task-output"));
+        assertTrue(j.result.contains("the-task-output"), j.result);
+    }
+
+    /** The end of a log is read without reading the whole of it: a task may write any amount. */
+    @Test
+    void theTailIsTheEndOfTheLog(@TempDir Path tmp) throws Exception {
+        Path log = Files.writeString(tmp.resolve("big.log"), "x".repeat(200_000) + "\nthe end\n");
+        assertTrue(ChatTasks.tail(log, 50).endsWith("the end"), ChatTasks.tail(log, 50));
+    }
+
     @Test
     void externalJobsCompleteThroughTheCallback(@TempDir Path tmp) {
         List<String> notes = new ArrayList<>();

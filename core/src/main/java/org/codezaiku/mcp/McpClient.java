@@ -1,5 +1,7 @@
 package org.codezaiku.mcp;
 
+import org.codezaiku.exec.Programs;
+import org.codezaiku.exec.RulePaths;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -11,10 +13,16 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
+import java.nio.file.Files;
+import java.util.stream.Stream;
+import java.util.Set;
+import java.util.Comparator;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.Map;
@@ -60,24 +68,44 @@ public final class McpClient implements AutoCloseable {
     private final ArrayDeque<String> stderrTail = new ArrayDeque<>();
     private volatile long lastProgressNanos = System.nanoTime();
     private final int timeoutSeconds;
+    private Path folder;
+    private String notice;
 
     public McpClient(String serverName, List<String> command) throws IOException { this(serverName, command, TIMEOUT_SECONDS); }
 
-    McpClient(String serverName, List<String> command, int timeoutSeconds) throws IOException { this(serverName, command, Map.of(), null, timeoutSeconds); }
+    McpClient(String serverName, List<String> command, int timeoutSeconds) throws IOException { this(serverName, command, Map.of(), timeoutSeconds); }
 
-    /** A server a host described: its own environment variables on top of ours, started in {@code cwd} when one is given. */
-    public McpClient(String serverName, List<String> command, Map<String, String> env, Path cwd) throws IOException { this(serverName, command, env, cwd, TIMEOUT_SECONDS); }
+    /** A server a host described: its own environment variables on top of ours. */
+    public McpClient(String serverName, List<String> command, Map<String, String> env) throws IOException { this(serverName, command, env, TIMEOUT_SECONDS); }
 
-    McpClient(String serverName, List<String> command, Map<String, String> env, Path cwd, int timeoutSeconds) throws IOException {
+    /**
+     * Every MCP server this program starts (a chat's configured ones, the ones an editor names over ACP) is started the same way,
+     * outside the sandbox: its program found where no job writes and run by its full path (Programs); in a folder of CodeZaiku's own
+     * ({@link #serverFolder}), never in the project or another folder a job writes, so that what loads code from the folder it starts
+     * in ({@code python -m}, {@code npx}'s {@code ./node_modules/.bin}, {@code node ./server.js}, {@code go run .}) loads nothing a job
+     * wrote; and with no variable that makes its program load code from such a folder ({@link Programs#forAServer}). A server meant to
+     * work on the project is told where it is by its line ({@code {project}} in a chat's line, an argument from the editor).
+     */
+    McpClient(String serverName, List<String> command, Map<String, String> env, int timeoutSeconds) throws IOException {
         this.serverName = serverName;
         this.timeoutSeconds = Math.max(1, timeoutSeconds);
-        ProcessBuilder pb = new ProcessBuilder(command).redirectErrorStream(false);
+        ProcessBuilder pb = Programs.builder(null, command).redirectErrorStream(false);   // the configured server where no job writes
         if (env != null) pb.environment().putAll(env);
-        if (cwd != null) pb.directory(cwd.toFile());
-        this.proc = pb.start();
+        this.notice = runsAJobsFile(serverName, pb.command());
+        Path folder = freshFolder();
+        this.folder = folder;
+        Map<String, Programs.Named> leftOut = new LinkedHashMap<>();
+        Map<String, String> scrubbed = Programs.forAServer(pb.environment(), folder, leftOut);
+        String vars = leftOutOnce(serverName, leftOut);
+        if (vars != null) this.notice = this.notice == null ? vars : this.notice + ". " + vars;
+        pb.environment().clear();
+        pb.environment().putAll(scrubbed);
+        pb.directory(folder.toFile());
+        try { this.proc = pb.start(); }
+        catch (IOException e) { removeTree(folder); throw e; }
         this.out = proc.getOutputStream();
         daemon("mcp-" + serverName + "-out", this::readLoop);
-        daemon("mcp-" + serverName + "-err", this::drainStderr);
+        Thread errs = daemon("mcp-" + serverName + "-err", this::drainStderr);
         ObjectNode init;
         try {
             init = request("initialize", json.createObjectNode()
@@ -85,12 +113,18 @@ public final class McpClient implements AutoCloseable {
                     .<ObjectNode>set("capabilities", json.createObjectNode())
                     .set("clientInfo", json.createObjectNode()
                             .put("name", "codezaiku").put("version", FamiliarMain.VERSION)));
-        } catch (IOException e) { close(); throw e; }
+        } catch (IOException e) {
+            // a server that stopped before it answered (a module not there, a missing key): what it wrote says why, not "Stream closed"
+            try { if (proc.waitFor(2, TimeUnit.SECONDS)) errs.join(1000); } catch (InterruptedException x) { Thread.currentThread().interrupt(); }
+            String why = stderrTail();
+            close();
+            throw new IOException("mcp server '" + serverName + "' stopped before it answered" + (why.isEmpty() ? " (" + e.getMessage() + ")" : " — it said: " + why), e);
+        }
         if (init == null) { String why = stderrTail(); close(); throw new IOException("mcp server '" + serverName + "' did not answer initialize" + (why.isEmpty() ? "" : " — it said: " + why)); }
         notify("notifications/initialized");
     }
 
-    private static void daemon(String name, Runnable r) { Thread t = new Thread(r, name); t.setDaemon(true); t.start(); }
+    private static Thread daemon(String name, Runnable r) { Thread t = new Thread(r, name); t.setDaemon(true); t.start(); return t; }
 
     public String serverName() {
         return serverName;
@@ -268,19 +302,111 @@ public final class McpClient implements AutoCloseable {
     public void close() {
         proc.destroy();
         try {
-            if (!proc.waitFor(3, TimeUnit.SECONDS)) proc.destroyForcibly();
+            if (!proc.waitFor(3, TimeUnit.SECONDS)) { proc.destroyForcibly(); proc.waitFor(3, TimeUnit.SECONDS); }
         } catch (InterruptedException e) {
             proc.destroyForcibly();
             Thread.currentThread().interrupt();
         }
+        if (!proc.isAlive()) removeTree(folder);   // the server's own folder goes with it
     }
+
+    /** The folder this server runs in, a new empty one of its own ({@link #freshFolder}); gone once it is closed. */
+    public Path folder() { return folder; }
+
+    /** One line for the person, said once, when the server's line runs a file a job's commands can change; null otherwise. */
+    public String notice() { return notice; }
+
+    /** Where the MCP servers this program starts run: each in a new empty folder of its own under this one of CodeZaiku's. */
+    public static Path serverFolder() throws IOException {
+        Path d = Config.home().resolve("mcp").resolve("servers");
+        Files.createDirectories(d);
+        return d;
+    }
+
+    private static final AtomicLong STARTS = new AtomicLong();
+
+    /**
+     * A new empty folder for one server, {@code <this program's pid>-<n>} under {@link #serverFolder}: what one server writes in the
+     * folder it runs in (a module, a log, a download) is never where a later server starts. What a server of a program that is gone
+     * left (it was killed, or the machine stopped) is removed first.
+     */
+    static Path freshFolder() throws IOException {
+        Path base = serverFolder();
+        try (DirectoryStream<Path> s = Files.newDirectoryStream(base)) {
+            for (Path d : s) {
+                String n = d.getFileName().toString();
+                int dash = n.indexOf('-');
+                long pid;
+                try { pid = Long.parseLong(dash > 0 ? n.substring(0, dash) : n); } catch (NumberFormatException e) { continue; }
+                if (pid == ProcessHandle.current().pid() || ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)) continue;   // a program that runs
+                removeTree(d);
+            }
+        }
+        return Files.createDirectory(base.resolve(ProcessHandle.current().pid() + "-" + STARTS.incrementAndGet()));
+    }
+
+    /** {@code d} and all beneath it removed, no link followed (a link a server left is removed as itself). */
+    static void removeTree(Path d) {
+        if (d == null) return;
+        try (Stream<Path> w = Files.walk(d)) {
+            for (Path p : w.sorted(Comparator.reverseOrder()).toList()) { try { Files.deleteIfExists(p); } catch (IOException e) { /* the rest */ } }
+        } catch (IOException | RuntimeException e) {
+            // what could be removed was
+        }
+    }
+
+    private static final Set<String> SAID = ConcurrentHashMap.newKeySet();
+
+    /** The line, once for each server and variable, that names the variables of its environment left out and why; null when none. */
+    static String leftOutOnce(String serverName, Map<String, Programs.Named> leftOut) {
+        List<String> each = new ArrayList<>();
+        Map<Path, String> records = new LinkedHashMap<>();   // a project of the record, and the command that takes it off: said last
+        for (Map.Entry<String, Programs.Named> e : leftOut.entrySet()) {
+            if (!SAID.add(serverName + "\n=" + e.getKey())) continue;
+            each.add(e.getKey() + " (it names " + e.getValue().said() + ")");
+            if (e.getValue().recorded() != null) records.putIfAbsent(e.getValue().recorded(), e.getValue().rm().substring("rm ".length()));
+        }
+        if (each.isEmpty()) return null;
+        return "mcp: server '" + serverName + "' was started without " + String.join(", ", each) + ": a job's commands write there, and the server "
+                + "runs with your rights, outside the sandbox, so what a variable makes it load must not lie there. A server that works on the "
+                + "project is told where it is by its line ({project}) or the editor's arguments."
+                + (records.isEmpty() ? "" : " If no job of CodeZaiku's will run in " + String.join(" or ", records.keySet().stream().map(Path::toString).toList())
+                        + " again, this takes " + (records.size() == 1 ? "it" : "them") + " off the record of projects its jobs ran in: rm "
+                        + String.join(" ", records.values()));
+    }
+
+    /**
+     * The line said once when a server's line names a file to run, or one it reads, that lies in a folder a job's commands write
+     * ({@code python3 <project>/server.py}): the server is started, it is the person's line, but a job can change that file between
+     * sessions, and the server runs it with the person's rights, outside the sandbox. Null when none does, or when it was said.
+     */
+    static String runsAJobsFile(String serverName, List<String> command) {
+        for (String arg : command.subList(1, command.size())) {
+            String a = arg.startsWith("-") && arg.contains("=") ? arg.substring(arg.indexOf('=') + 1) : arg;
+            Path p;
+            try { p = Path.of(a); } catch (RuntimeException e) { continue; }
+            if (!p.isAbsolute() || !Files.isRegularFile(p)) continue;
+            String why = Programs.jobsWrite(p);
+            if (why == null || !SAID.add(serverName + "\n" + p)) continue;
+            return "mcp: server '" + serverName + "' runs " + p + ", which lies in " + why + ": a job's commands can change that file between sessions, "
+                    + "and the server runs it with your rights, outside the sandbox";
+        }
+        return null;
+    }
+
+    /** As below, for a chat with no project. */
+    public static List<McpClient> fromConfig(String spec, Consumer<String> report) { return fromConfig(spec, null, report); }
 
     /**
      * Parse {@code CODEZAIKU_MCP_SERVERS}: {@code name=command args…} entries separated by
      * {@code ;}. Returns started clients; a server that fails to start is reported and skipped —
-     * one broken config entry must not take the chat down.
+     * one broken config entry must not take the chat down. Each line is a program and its arguments, as a shell splits and quotes
+     * them, not a line of the person's profile (Programs.line); {@code {project}} in it is the chat's project's path, as one word.
      */
-    public static List<McpClient> fromConfig(String spec, Consumer<String> report) {
+    /** In a chat's server line, the chat's project's path. */
+    public static final String PROJECT = "{project}";
+
+    public static List<McpClient> fromConfig(String spec, Path project, Consumer<String> report) {
         List<McpClient> clients = new ArrayList<>();
         if (spec == null || spec.isBlank()) return clients;
         for (String entry : spec.split(";")) {
@@ -292,9 +418,19 @@ public final class McpClient implements AutoCloseable {
                 continue;
             }
             String name = entry.substring(0, eq).strip();
-            List<String> cmd = List.of("bash", "-lc", entry.substring(eq + 1).strip());
+            String text = entry.substring(eq + 1).strip();
+            if (text.contains(PROJECT)) {
+                if (project == null) { report.accept("mcp: server '" + name + "' was not started: its line names " + PROJECT + ", and there is no project here"); continue; }
+                text = text.replace(PROJECT, RulePaths.shellWord(project.toAbsolutePath().normalize().toString()));
+            }
             try {
-                clients.add(new McpClient(name, cmd));
+                // the project's folders settled first, so that nothing of them reaches the server's environment (Programs.forAServer)
+                if (project != null) RulePaths.of(project);
+                // its program found where no job writes on the login profile's PATH, cleaned, and started by its full path (Programs.line)
+                Programs.Line line = Programs.line(text);
+                McpClient c = new McpClient(name, line.command(), line.env());
+                if (c.notice() != null) report.accept(c.notice());
+                clients.add(c);
             } catch (Exception e) {
                 report.accept("mcp: server '" + name + "' failed to start: " + e.getMessage());
             }

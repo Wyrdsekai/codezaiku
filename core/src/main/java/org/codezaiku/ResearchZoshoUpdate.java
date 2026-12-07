@@ -1,5 +1,6 @@
 package org.codezaiku;
 
+import org.codezaiku.exec.Programs;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.BufferedReader;
@@ -132,7 +133,7 @@ public final class ResearchZoshoUpdate {
      */
     static Ran run(List<String> cmd, PrintStream progress, boolean showOut, long seconds) {
         try {
-            Process p = new ProcessBuilder(cmd).start();
+            Process p = Programs.builder(null, cmd).start();
             p.getOutputStream().close();
             StringBuffer out = new StringBuffer();
             Thread err = pump(p.getErrorStream(), progress, null);

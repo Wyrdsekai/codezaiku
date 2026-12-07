@@ -127,7 +127,9 @@ public final class DiffAnchor {
 
     /**
      * Fallback for when the diff does not contain the quoted code — typically a whole-file review
-     * (no meaningful diff), or a comment about a region the diff only touches at its edge.
+     * (no meaningful diff), or a comment about a region the diff only touches at its edge. The file
+     * as the model was shown it, redacted by the redaction that keeps its lines, so a quote of a
+     * masked line matches and the line found is the file's own.
      */
     public static Optional<Anchor> resolveInFile(String fileContent, String snippet) {
         List<String> target = normalizeSnippet(snippet);
@@ -232,7 +234,7 @@ public final class DiffAnchor {
      * about which code is meant, so both are normalized away. Blank lines are dropped so a stray
      * trailing newline does not defeat the match.
      */
-    private static List<String> normalizeSnippet(String snippet) {
+    static List<String> normalizeSnippet(String snippet) {
         List<String> out = new ArrayList<>();
         if (snippet == null) return out;
         for (String raw : snippet.split("\n", -1)) {
@@ -257,7 +259,7 @@ public final class DiffAnchor {
     }
 
     /** Collapse internal whitespace runs and trim, so indentation drift does not defeat a match. */
-    private static String normalizeLine(String s) {
+    static String normalizeLine(String s) {
         return s.strip().replaceAll("\\s+", " ");
     }
 

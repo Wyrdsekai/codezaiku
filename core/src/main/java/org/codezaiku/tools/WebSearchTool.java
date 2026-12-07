@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -75,9 +76,9 @@ public final class WebSearchTool implements Tool {
                 if (sc == Character.UnicodeScript.HANGUL) { wiki = "ko"; break; }
                 if (sc == Character.UnicodeScript.HAN) wiki = "zh";
             }
-            HttpResponse<String> resp = HTTP.send(HttpRequest.newBuilder(URI.create("https://" + wiki + ".wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit="
+            HttpResponse<String> resp = send(HttpRequest.newBuilder(URI.create("https://" + wiki + ".wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit="
                             + Math.min(limit, 20) + "&srsearch=" + URLEncoder.encode(query, StandardCharsets.UTF_8)))
-                    .timeout(Duration.ofSeconds(20)).header("User-Agent", ScholarSearch.UA).header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString());
+                    .timeout(Duration.ofSeconds(20)).header("User-Agent", ScholarSearch.UA).header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString(), query);
             if (resp.statusCode() == 200) {
                 for (JsonNode h : M.readTree(resp.body()).path("query").path("search")) {
                     String title = h.path("title").asText("");
@@ -106,6 +107,15 @@ public final class WebSearchTool implements Tool {
     }
 
     private static final ObjectMapper M = new ObjectMapper();
+
+    /** The one place this tool's requests leave: each recorded for the job's document ({@link WebLedger#sent}), with what it carries. */
+    private static <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> body, String what) throws IOException, InterruptedException {
+        WebLedger.sent(request.uri(), what, what != null && what.startsWith(RESOLVE_SAID));   // the resolve call carries addresses; a search, its words
+        return HTTP.send(request, body);
+    }
+
+    /** How the resolve call's request is said in the account: these words, then the links it carried. */
+    static final String RESOLVE_SAID = "the addresses behind ";
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .followRedirects(HttpClient.Redirect.NORMAL).build();
@@ -160,8 +170,8 @@ public final class WebSearchTool implements Tool {
         String b = base == null ? "" : base.strip().replaceAll("/+$", "");
         HttpResponse<String> r;
         try {
-            r = HTTP.send(HttpRequest.newBuilder(URI.create(b + "/search?format=json")).timeout(Duration.ofSeconds(10))
-                    .header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString());
+            r = send(HttpRequest.newBuilder(URI.create(b + "/search?format=json")).timeout(Duration.ofSeconds(10))
+                    .header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString(), "a check that the search service answers");
         } catch (Exception e) {
             return new SearxCheck(false, "nothing answered at " + b);
         }
@@ -173,8 +183,8 @@ public final class WebSearchTool implements Tool {
         if (!json || (code != 400 && code != 200)) return new SearxCheck(false, "what answered at " + b + " is not a SearXNG with its JSON output on (HTTP " + code + ")");
         String version = "", engines = "";
         try {
-            HttpResponse<String> c = HTTP.send(HttpRequest.newBuilder(URI.create(b + "/config")).timeout(Duration.ofSeconds(10))
-                    .header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> c = send(HttpRequest.newBuilder(URI.create(b + "/config")).timeout(Duration.ofSeconds(10))
+                    .header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString(), "a check of the search service's settings");
             if (c.statusCode() == 200) {
                 JsonNode d = M.readTree(c.body());
                 version = d.path("version").asText("").replaceFirst("\\+.*$", "");
@@ -223,14 +233,14 @@ public final class WebSearchTool implements Tool {
         String key = Config.get("CODEZAIKU_BRAVE_KEY");
         if (key == null || key.isBlank()) return null;
         try {
-            HttpResponse<String> resp = HTTP.send(HttpRequest.newBuilder(URI.create(
+            HttpResponse<String> resp = send(HttpRequest.newBuilder(URI.create(
                             "https://api.search.brave.com/res/v1/web/search?count="
                             + Math.min(limit, 20) + "&q="
                             + URLEncoder.encode(query, StandardCharsets.UTF_8)))
                     .timeout(Duration.ofSeconds(20))
                     .header("Accept", "application/json")
                     .header("X-Subscription-Token", key.strip())
-                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+                    .GET().build(), HttpResponse.BodyHandlers.ofString(), query);
             if (resp.statusCode() != 200) return null;   // 401/429/5xx → SearXNG carries on
             JsonNode rs = M.readTree(resp.body()).path("web").path("results");
             if (!rs.isArray() || rs.isEmpty()) return null;
@@ -261,9 +271,9 @@ public final class WebSearchTool implements Tool {
         if (blank(key)) return null;
         try {
             var body = M.createObjectNode().put("q", query).put("num", Math.min(Math.max(limit, 1), 20));
-            HttpResponse<String> resp = HTTP.send(HttpRequest.newBuilder(URI.create(GOOGLE.get("serper"))).timeout(Duration.ofSeconds(20))
+            HttpResponse<String> resp = send(HttpRequest.newBuilder(URI.create(GOOGLE.get("serper"))).timeout(Duration.ofSeconds(20))
                     .header("Accept", "application/json").header("Content-Type", "application/json").header("X-API-KEY", key.strip())
-                    .POST(HttpRequest.BodyPublishers.ofString(M.writeValueAsString(body))).build(), HttpResponse.BodyHandlers.ofString());
+                    .POST(HttpRequest.BodyPublishers.ofString(M.writeValueAsString(body))).build(), HttpResponse.BodyHandlers.ofString(), query);
             if (resp.statusCode() != 200) return null;
             JsonNode answer = M.readTree(resp.body());
             JsonNode rs = answer.path("organic");
@@ -306,9 +316,10 @@ public final class WebSearchTool implements Tool {
         for (int attempt = 0; attempt < 2 && !left.isEmpty(); attempt++) {
             try {
                 var body = M.createObjectNode(); var arr = body.putArray("links"); for (String l : left) arr.add(l);
-                HttpResponse<String> resp = HTTP.send(HttpRequest.newBuilder(URI.create(GOOGLE.get("serper_resolve"))).timeout(Duration.ofSeconds(40))
+                HttpResponse<String> resp = send(HttpRequest.newBuilder(URI.create(GOOGLE.get("serper_resolve"))).timeout(Duration.ofSeconds(40))
                         .header("Accept", "application/json").header("Content-Type", "application/json").header("X-API-KEY", key)
-                        .POST(HttpRequest.BodyPublishers.ofString(M.writeValueAsString(body))).build(), HttpResponse.BodyHandlers.ofString());
+                        .POST(HttpRequest.BodyPublishers.ofString(M.writeValueAsString(body))).build(), HttpResponse.BodyHandlers.ofString(),
+                        RESOLVE_SAID + left.size() + " result link" + (left.size() == 1 ? "" : "s") + ": " + String.join(" ", left));
                 if (resp.statusCode() != 200) return out;
                 JsonNode j = M.readTree(resp.body());
                 JsonNode list = null;
@@ -343,7 +354,7 @@ public final class WebSearchTool implements Tool {
         if (blank(key)) return null;
         try {
             String url = GOOGLE.get("serpapi") + "?engine=google&q=" + URLEncoder.encode(query, StandardCharsets.UTF_8) + "&num=" + Math.min(Math.max(limit, 1), 20) + "&api_key=" + URLEncoder.encode(key.strip(), StandardCharsets.UTF_8);
-            HttpResponse<String> resp = HTTP.send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(25)).header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> resp = send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(25)).header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString(), query);
             if (resp.statusCode() != 200) return null;
             JsonNode j = M.readTree(resp.body());
             if (j.has("error")) return null;
@@ -411,6 +422,7 @@ public final class WebSearchTool implements Tool {
             return "ALREADY SEARCHED: you already ran this exact query; its results are above in your history. "
                     + "Use a DIFFERENT query, web_fetch one of the results you have not read yet, or write your "
                     + "answer and call task_done.";
+        WebLedger.searched(query.strip());   // what leaves the machine, for the job's document
         String brave = serperSearch(query, limit);   // Google first, through the key the person set: Serper, else SerpApi; then Brave
         if (brave == null) brave = serpApiSearch(query, limit);
         if (brave == null) { brave = braveSearch(query, limit); if (brave != null) { BRAVE_USED.incrementAndGet(); SearchTally.count("Brave", 0); } }
@@ -437,9 +449,9 @@ public final class WebSearchTool implements Tool {
         for (int attempt = 1; attempt <= 2 && body == null; attempt++) {
             HttpResponse<String> resp;
             try {
-                resp = HTTP.send(HttpRequest.newBuilder(URI.create(url))
+                resp = send(HttpRequest.newBuilder(URI.create(url))
                         .timeout(Duration.ofSeconds(30)).header("Accept", "application/json").GET().build(),
-                        HttpResponse.BodyHandlers.ofString());
+                        HttpResponse.BodyHandlers.ofString(), query);
             } catch (Exception e) {
                 searxDownAt = System.currentTimeMillis();
                 String fb = fallbackSearch(query, limit);

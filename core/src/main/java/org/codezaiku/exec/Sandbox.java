@@ -2,10 +2,12 @@ package org.codezaiku.exec;
 
 import org.codezaiku.Config;
 import org.codezaiku.tools.ProjectEnv;
+import org.codezaiku.verify.Timeout;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -140,8 +142,9 @@ public final class Sandbox {
         }
         Path helper;
         try { helper = helper(); } catch (IOException e) { return none("its helper could not be written (" + e.getMessage() + ")"); }
-        for (String python : new String[]{"/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3", "python3"}) {
-            if (python.startsWith("/") && !Files.isExecutable(Path.of(python))) continue;
+        Programs.Found onPath = Programs.find(null, "python3");   // the last one tried: on the PATH, where no job writes (Programs)
+        for (String python : new String[]{"/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3", onPath.found() ? onPath.path().toString() : null}) {
+            if (python == null || !Files.isExecutable(Path.of(python))) continue;
             Ran r = run(List.of(python, "-I", "-S", helper.toString(), "--probe"), 10);
             String out = r.out().strip();
             if (!out.startsWith("landlock=")) continue;       // not a Python that can run the helper: the next one
@@ -246,17 +249,40 @@ public final class Sandbox {
         Wanted w = WANTED.computeIfAbsent(key(project), k -> wantedNow(project));
         try {
             Folders at = folders(project);
-            String gradle = GradleDistribution.prepareFrom(w.gradleSettings(), at.cache().resolve("gradle"));
+            // fetched and unpacked in CodeZaiku's own folder, then put in the cache by a command with the job's own rules (Descent's rule:
+            // nothing is written into a folder a job's commands can write by this program, which no sandbox confines)
+            String gradle = GradleDistribution.prepareInto(w.gradleSettings(), at.cache().resolve("gradle"), p -> RulePaths.noLinkOnTheWay(project, p),
+                    (made, dir) -> placeInSandbox(project, made, dir));
             if (gradle != null) said.add(gradle);
             if (w.python() != null) {
-                Map<String, String> env = SandboxEnv.build(loginEnv(), at, keptNames(), homes());
-                String uv = UvPython.prepare(w.python(), env, List.of(SandboxRules.real(at.dir()), SandboxRules.real(at.cache()), SandboxRules.real(at.home())), UvPython.REAL);
+                // the person's uv where no job writes, found for the job; it runs outside the sandbox with the environment every program
+                // started there gets (Programs.environment: a PATH from which every folder a job writes is left out, and no variable that
+                // names one), not the job's, whose home and caches lie in the run's own folders
+                Map<String, String> uvEnv = Programs.environment(project, Programs.person(), "uv");
+                String uv = UvPython.prepare(w.python(), uvEnv, List.of(at.dir(), at.cache(), at.home()), p -> RulePaths.noLinkOnTheWay(project, p), UvPython.REAL,
+                        Programs.find(project, "uv"));
                 if (uv != null) said.add(uv);
             }
         } catch (IOException | RuntimeException e) {
             said.add("sandbox: the run's own folders could not be made (" + e.getMessage() + ").");
         }
         return said;
+    }
+
+    /** {@code made} (a folder of CodeZaiku's own) put in place as {@code dir}'s content, by a command in the sandbox with the job's rules. */
+    static void placeInSandbox(Path project, Path made, Path dir) throws IOException {
+        Process p = in(project).fixed().read(made).named("cp (CodeZaiku, a download put in the run's cache)")
+                .command(List.of("sh", "-c", "mkdir -p -- \"$1\" && find \"$1\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && cp -a -- \"$2\"/. \"$1\"/", "sh",
+                        dir.toString(), made.toString())).redirectErrorStream(true).start();
+        String said = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+        try {
+            if (!p.waitFor(300, TimeUnit.SECONDS)) { p.destroyForcibly(); throw new IOException("it was not put in place in time"); }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            p.destroyForcibly();
+            throw new IOException("interrupted");
+        }
+        if (p.exitValue() != 0) throw new IOException("it could not be put in place: " + (said.isEmpty() ? "exit " + p.exitValue() : said));
     }
 
     private static final Map<String, Consumer<String>> SAY = new ConcurrentHashMap<>();
@@ -274,7 +300,7 @@ public final class Sandbox {
      * this process. A job that runs no command fetches nothing.
      */
     public static void firstCommand(Path project) {
-        if (project == null || !found().on() || net(project) == Net.OPEN || !FIRST_DONE.add(key(project))) return;
+        if (project == null || !found().on() || net(project) == Net.OPEN || readOnlyProject(project) || !FIRST_DONE.add(key(project))) return;   // a reading job fetches nothing into the cache
         Consumer<String> sink = SAY.get(key(project));
         for (String line : prepareFirstDownloads(project)) if (sink != null) sink.accept(line);
     }
@@ -353,6 +379,10 @@ public final class Sandbox {
             out.add("sandbox: on (" + (f.kind() == Kind.LANDLOCK ? "Landlock" : "sandbox-exec") + "). A command this job runs reads and writes "
                     + SandboxRules.real(project) + " and " + own + ", reads the system's and the toolchains' folders, and is refused the rest of "
                     + "this machine's files. Keys and tokens in the environment are not passed to it.");
+            String gitFolder = GitFolders.said(project);
+            if (gitFolder != null) out.add("sandbox: " + gitFolder + ".");
+            try { in(project).rules(); } catch (IOException | RuntimeException e) { /* said by the first command */ }   // the rules once: what they refused
+            for (String s : RulePaths.said(project)) out.add("sandbox: " + s + ".");
             boolean socketsOpen = f.kind() == Kind.LANDLOCK && !socketsClosed(f);
             if (socketsOpen) {
                 out.add("sandbox: local socket services stay reachable from a command (the desktop session's bus, the Docker socket, anything that "
@@ -370,13 +400,16 @@ public final class Sandbox {
                         + (keys.isEmpty() ? "." : ", and the environment this program was started from holds " + keys.size() + " that look like one ("
                         + String.join(", ", keys.subList(0, Math.min(4, keys.size()))) + (keys.size() > 4 ? ", …" : "") + ")."));
             }
-            boolean holdsHome = false;
+            boolean holdsHome = Programs.homeProject(project);   // the person's home or CodeZaiku's own, or one that holds it
             if (project != null) for (Path home : homes()) if (home.startsWith(SandboxRules.real(project))) holdsHome = true;
             if (holdsHome) {
-                out.add("sandbox: the project folder is your home folder or holds it, so the sandbox leaves all of it open. Run from the project's own folder.");
+                out.add("sandbox: the project folder is your home folder or holds it, so the sandbox leaves all of it open. Its commands can change "
+                        + "your own programs and settings, and CodeZaiku cannot keep what it starts for you outside the sandbox apart from what they "
+                        + "change. Run from the project's own folder.");
             }
             String net = netLine(project);
             if (net != null) out.add(net);
+            out.addAll(GitDirGuard.unguardedLine(project));   // a guard that cannot run says so
             out.addAll(GitDirGuard.startLines(project));
         } else if (hosted) {
             out.add("sandbox: none (" + f.why() + "). The model is a hosted one, so this job runs no commands: the shell and the other tools that "
@@ -385,6 +418,7 @@ public final class Sandbox {
             out.add("sandbox: to have commands, " + whatToDo() + ", or use a local model.");
         } else {
             out.add("sandbox: none (" + f.why() + "). The commands this job runs are not sandboxed: they can read and write whatever your account can.");
+            out.addAll(GitDirGuard.unguardedLine(project));
         }
         return out;
     }
@@ -421,32 +455,161 @@ public final class Sandbox {
      */
     public record Folders(Path dir, Path home, Path tmp, Path cache) { }
 
-    /** The folders for a project, made if they are not there. */
+    /**
+     * The folders for a project, as settled for the job ({@link RulePaths#of}: real paths, taken once before its first command), made if
+     * they are not there.
+     */
     public static Folders folders(Path project) throws IOException {
         Path root = project == null ? Path.of(".") : project;
-        Path dir = ProjectEnv.dirFor(root);
-        Path home = dir.resolve("home");
-        Files.createDirectories(home);
-        Path named = dir.resolve(ProjectEnv.PROJECT_FILE);
-        if (!Files.exists(named)) Files.writeString(named, root.toAbsolutePath().normalize().toString(), StandardCharsets.UTF_8);
+        Folders f = RulePaths.of(root).folders();
+        // a job that writes nothing (a review, a plan) makes nothing in the project's environment folder: its folders are as they are,
+        // or not there; its temporary folder lies outside it
+        if (readOnlyProject(project)) return f;
+        Programs.record(root);   // a job that may write here: written down where no job writes, as at the settling (once a process)
+        ownFolder(f.home());
+        if (f.tmp().startsWith(f.dir())) ownFolder(f.tmp());   // the temporary folder kept in the environment folder
+        RulePaths.writeOwnFile(f.dir().resolve(ProjectEnv.PROJECT_FILE), root.toAbsolutePath().normalize().toString(), false);
         String chosen = Config.get(CACHE);
-        Path cache = chosen == null || chosen.isBlank() ? dir.resolve("cache") : Path.of(expand(chosen.strip()));
-        Files.createDirectories(cache);
-        if (chosen != null && !chosen.isBlank()) linkMavenInto(home, cache);
-        return new Folders(dir, home, tmpFor(dir), cache);
+        if (f.cache().startsWith(f.dir())) ownFolder(f.cache()); else Files.createDirectories(f.cache());
+        if (chosen != null && !chosen.isBlank()) linkMavenInto(project, f.home(), f.cache());
+        return f;
     }
 
-    /** Maven finds its repository under the home folder alone, so with a cache folder of the person's the home's {@code .m2} is a link into it. */
-    private static void linkMavenInto(Path home, Path cache) {
-        try {
-            Path m2 = home.resolve(".m2");
-            if (Files.exists(m2, LinkOption.NOFOLLOW_LINKS)) return;
-            Path target = cache.resolve("m2");
-            Files.createDirectories(target);
-            Files.createSymbolicLink(m2, target);
-        } catch (IOException | UnsupportedOperationException e) {
-            // Maven then keeps its repository in the run's home
+    /**
+     * One of CodeZaiku's own folders in the project's environment folder, made where it is not there. Where something else stands at its
+     * name (a link, a file, a named pipe: made by a command of this job, since the folders were settled at its start) nothing is opened
+     * through it and the command is not run: {@link NotLaunched} says what stands there. The next job's settling removes it.
+     */
+    private static void ownFolder(Path p) throws IOException {
+        if (!Files.exists(p, LinkOption.NOFOLLOW_LINKS)) { Files.createDirectories(p); return; }
+        if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) return;
+        throw new NotLaunched("This command was not run: " + what(p) + " stands where CodeZaiku's own folder " + p + " belongs, made by a command of "
+                + "this job; nothing was opened through it, and the next job here removes it and makes the folder again");
+    }
+
+    /** A command not started, for the reason its message gives in a sentence (what a tool answers in place of the command's output). */
+    public static final class NotLaunched extends IOException {
+        NotLaunched(String sentence) { super(sentence); }
+    }
+
+    /** What stands at {@code p}, which is not a plain folder, in a few words: a link (to where), a file, a named pipe, a socket, a device file. */
+    static String what(Path p) {
+        if (Files.isSymbolicLink(p)) {
+            try { return "a link to " + Files.readSymbolicLink(p); } catch (IOException e) { return "a link"; }
         }
+        if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) return "a file";
+        try {
+            int type = ((Integer) Files.getAttribute(p, "unix:mode", LinkOption.NOFOLLOW_LINKS)) & 0170000;
+            return switch (type) {
+                case 0010000 -> "a named pipe";
+                case 0140000 -> "a socket";
+                case 0020000, 0060000 -> "a device file";
+                default -> "something that is not a folder";
+            };
+        } catch (IOException | RuntimeException e) {
+            return "something that is not a folder";
+        }
+    }
+
+    /**
+     * The folders for a project as they are settled for a job: the project's environment folder by its real path, CodeZaiku's own
+     * folders in it ({@code home}, {@code cache}, a temporary folder kept there) checked to be folders and not links. A link found where
+     * one of them belongs was left by a command of an earlier job: it is removed, not followed, and {@code said} says so. Nothing else is
+     * made here, but the temporary folder ({@link #tmpFor}), as before.
+     */
+    static Folders settleFolders(Path project, Set<String> said) {
+        Path root = project == null ? Path.of(".") : project;
+        Path dir = SandboxRules.real(ProjectEnv.dirFor(root));
+        Path home = dir.resolve("home");
+        String chosen = Config.get(CACHE);
+        Path cache = chosen == null || chosen.isBlank() ? dir.resolve("cache") : SandboxRules.real(Path.of(expand(chosen.strip())));
+        for (Path own : List.of(home, cache)) if (own.startsWith(dir)) clear(own, said);
+        Path tmp;
+        try {
+            clear(dir.resolve("tmp"), said);
+            tmp = SandboxRules.real(tmpFor(dir));
+        } catch (IOException | RuntimeException e) {
+            tmp = SandboxRules.real(tmpPathFor(dir));
+        }
+        return new Folders(dir, home, tmp, cache);
+    }
+
+    /**
+     * Anything but a plain folder where CodeZaiku's own folder belongs (a link, a file, a named pipe, a socket, a device file): removed
+     * as it is, never opened or emptied through, and said. The folder is made where a job writes ({@link #folders}).
+     */
+    private static void clear(Path own, Set<String> said) {
+        if (!Files.exists(own, LinkOption.NOFOLLOW_LINKS) || Files.isDirectory(own, LinkOption.NOFOLLOW_LINKS)) return;
+        String what = what(own);
+        try {
+            Files.delete(own);   // the entry itself: a link is not followed, a pipe is not opened
+            said.add(what + " stood where CodeZaiku's own folder " + own + " belongs, left by a command of an earlier job: it was removed, and "
+                    + "nothing was opened through it");
+        } catch (IOException e) {
+            said.add(what + " stands where CodeZaiku's own folder " + own + " belongs, and could not be removed: nothing is opened through it");
+        }
+    }
+
+    static boolean isMac() { return MAC; }
+
+    /** The folders the person's {@code sandbox.write} lists. */
+    static List<Path> listedWrite() { return listed(WRITE); }
+
+    /** The folders the person's {@code sandbox.read} lists. */
+    static List<Path> listedRead() { return listed(READ); }
+
+    private static final ThreadLocal<Boolean> LINKING = ThreadLocal.withInitial(() -> false);
+
+    /**
+     * Maven finds its repository under the home folder alone, so with a cache folder of the person's the home's {@code .m2} is a link
+     * into it. The run's home lies in a folder the job's commands write, which a command left running could swap for a link between the
+     * look and the act: the folder and the link are made by a command in the sandbox, with the job's own rules, as a folder the descent
+     * makes is (Descent), so neither can be made in a folder of the person's.
+     */
+    private static void linkMavenInto(Path project, Path home, Path cache) {
+        if (LINKING.get()) return;   // the command below is launched by this very path: it links nothing again
+        Path m2 = home.resolve(".m2");
+        if (Files.exists(m2, LinkOption.NOFOLLOW_LINKS)) return;
+        Path target = cache.resolve("m2");
+        LINKING.set(true);
+        try {
+            Process p = in(project).fixed().named("ln (CodeZaiku, Maven's repository in the cache)")
+                    .command(List.of("sh", "-c", "mkdir -p -- \"$1\" && ln -sn -- \"$1\" \"$2\"", "sh", target.toString(), m2.toString()))
+                    .redirectErrorStream(true).start();
+            p.getInputStream().transferTo(OutputStream.nullOutputStream());
+            if (!p.waitFor(30, TimeUnit.SECONDS)) p.destroyForcibly();
+        } catch (IOException | RuntimeException e) {
+            // Maven then keeps its repository in the run's home
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            LINKING.set(false);
+        }
+    }
+
+    /**
+     * The folders a job's commands in {@code project} may write, by the sandbox's own rules ({@link SandboxRules#readWrite}) for a job that
+     * writes: the project, its repository's own folders, the project's environment folder, the caches, the job's temporary folder, the
+     * shared memory folder, and what the person's write setting adds. Worked out without making any of them, and without asking the login
+     * shell (what a command may write does not depend on its PATH). For a path that must lie where no command of the job can write it.
+     */
+    public static List<Path> writableBy(Path project) {
+        Path root = project == null ? Path.of(".") : project;
+        Path dir = SandboxRules.real(ProjectEnv.dirFor(root));
+        String chosen = Config.get(CACHE);
+        Path cache = chosen == null || chosen.isBlank() ? dir.resolve("cache") : SandboxRules.real(Path.of(expand(chosen.strip())));
+        Folders at = new Folders(dir, dir.resolve("home"), SandboxRules.real(tmpPathFor(dir)), cache);
+        List<Path> w = new ArrayList<>(listed(WRITE));
+        List<Path> out = new ArrayList<>(SandboxRules.of(root, at, Map.of(), List.of(), w, List.of(), MAC, false).readWrite());
+        Path fallback = SandboxRules.real(dir.resolve("tmp"));   // where the temporary folder is when the system's cannot be had (inside dir)
+        if (!out.contains(fallback)) out.add(fallback);
+        return out;
+    }
+
+    /** Where {@link #tmpFor} puts the job's temporary folder, made of nothing. */
+    private static Path tmpPathFor(Path dir) {
+        Path base = Path.of(System.getProperty("java.io.tmpdir", "/tmp"));
+        return base.resolve("cz-" + hash(System.getProperty("user.name", "") + "\n" + dir));
     }
 
     /** A folder of our own under the system's temp folder, private to this account; the run's own folder when that cannot be had. */
@@ -454,15 +617,18 @@ public final class Sandbox {
         Path fallback = dir.resolve("tmp");
         try {
             Path base = Path.of(System.getProperty("java.io.tmpdir", "/tmp"));
-            Path tmp = base.resolve("cz-" + hash(System.getProperty("user.name", "") + "\n" + dir));
+            Path tmp = tmpPathFor(dir);
             if (!Files.exists(tmp, LinkOption.NOFOLLOW_LINKS)) {
                 if (Files.getFileStore(base).supportsFileAttributeView("posix"))
                     Files.createDirectory(tmp, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
                 else Files.createDirectory(tmp);
             }
             // another account could have made a folder or a link of that name first: ours is a real folder that we own
-            if (Files.isDirectory(tmp, LinkOption.NOFOLLOW_LINKS) && Files.isWritable(tmp)
-                    && Files.getOwner(tmp, LinkOption.NOFOLLOW_LINKS).equals(Files.getOwner(dir))) return tmp;
+            // owned as the project's folder is, or (a job that writes nothing makes no project folder) the nearest folder above it
+            Path owned = dir;
+            while (owned != null && !Files.exists(owned)) owned = owned.getParent();
+            if (owned != null && Files.isDirectory(tmp, LinkOption.NOFOLLOW_LINKS) && Files.isWritable(tmp)
+                    && Files.getOwner(tmp, LinkOption.NOFOLLOW_LINKS).equals(Files.getOwner(owned))) return tmp;
         } catch (IOException | RuntimeException e) {
             // the fallback below
         }
@@ -497,7 +663,7 @@ public final class Sandbox {
         }
     }
 
-    private static String expand(String path) {
+    static String expand(String path) {
         String home = System.getProperty("user.home", "");
         return path.equals("~") ? home : path.startsWith("~/") ? home + path.substring(1) : path;
     }
@@ -524,9 +690,13 @@ public final class Sandbox {
 
     private static volatile Map<String, String> login;
     private static volatile Map<String, String> loginForTests;
+    private static volatile String loginShellForTests;
 
     /** For tests: the environment sandboxed commands start from, in place of this machine's login shell's. */
     public static void loginForTests(Map<String, String> env) { loginForTests = env; }
+
+    /** For tests: the login environment read again, by {@code shell} (a stand-in of the test's) in place of the person's; null for theirs. */
+    static void loginShellForTests(String shell) { loginShellForTests = shell; login = null; }
 
     /**
      * The environment of the person's login shell, read once. A sandboxed command cannot read the person's profile,
@@ -547,10 +717,37 @@ public final class Sandbox {
         return env;
     }
 
+    /**
+     * The login environment, read outside the sandbox where nothing a job wrote is run:
+     * <ul>
+     *   <li>the person's login shell is found where no job writes ({@link Programs}) and started by its full path, in a folder of
+     *       CodeZaiku's own ({@code ~/.codezaiku/git/empty}): a profile that reads the folder it starts in (mise, direnv, asdf) reads
+     *       nothing of a project's there; and what prints the environment is named by its full path;</li>
+     *   <li>it is given the person's environment, its PATH with each folder a job's commands can write (an activated virtual
+     *       environment's {@code bin}, a project's own {@code bin}, a folder holding a link into one) in its place a name of a folder
+     *       that is not there ({@link Programs#slotted}): what the profile runs by name is found on that PATH, never in such a folder;</li>
+     *   <li>the PATH read back has each of those names replaced by the person's folder again ({@link Programs.Slotted#restored}), and the
+     *       working folder it names is this program's: so a job's commands get the PATH the person had, in the person's order, with what
+     *       the profile adds, as before. Only what runs outside the sandbox cleans it again ({@link Programs#cleanPath}).</li>
+     * </ul>
+     */
     private static Map<String, String> readLoginEnv() {
-        for (String printer : new String[]{"env -0", "perl -e 'print \"$_=$ENV{$_}\\0\" for keys %ENV'"}) {
+        Path neutral = Config.home().resolve("git").resolve("empty");
+        String shell = loginShellForTests != null ? loginShellForTests : Shell.command();
+        Programs.Found env0 = Programs.find(null, "env"), perl = Programs.find(null, "perl");
+        Map<String, Programs.Found> printers = new LinkedHashMap<>();   // the line that prints the environment, and its program
+        if (env0.found()) printers.put(RulePaths.shellWord(env0.path().toString()) + " -0", env0);
+        if (perl.found()) printers.put(RulePaths.shellWord(perl.path().toString()) + " -e 'print \"$_=$ENV{$_}\\0\" for keys %ENV'", perl);
+        Map<String, String> person = Programs.person();
+        String key = person.containsKey("PATH") ? "PATH" : person.keySet().stream().filter(k -> k.equalsIgnoreCase("PATH")).findFirst().orElse("PATH");
+        Programs.Slotted slots = Programs.slotted(person.getOrDefault(key, ""));
+        for (Map.Entry<String, Programs.Found> printing : printers.entrySet()) {
+            String printer = printing.getKey();
             try {
-                Process p = Shell.pb(printer).redirectError(ProcessBuilder.Redirect.DISCARD).redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null"))).start();
+                Files.createDirectories(neutral);
+                ProcessBuilder pb = Programs.builder(null, List.of(shell, "-lc", printer));
+                pb.environment().put(key, slots.path());
+                Process p = pb.directory(neutral.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null"))).start();
                 byte[] out;
                 try (InputStream in = p.getInputStream()) { out = in.readAllBytes(); }
                 if (!p.waitFor(30, TimeUnit.SECONDS)) { p.destroyForcibly(); continue; }
@@ -561,7 +758,21 @@ public final class Sandbox {
                     int eq = pair.indexOf('=');
                     if (eq > 0 && pair.substring(0, eq).matches("[A-Za-z_][A-Za-z0-9_]*")) env.put(pair.substring(0, eq), pair.substring(eq + 1));
                 }
-                if (env.containsKey("PATH")) return env;
+                if (env.containsKey("PATH")) {
+                    env.put("PATH", slots.restored(env.get("PATH")));
+                    String pwd = env.get("PWD");
+                    if (pwd != null && sameFolder(Path.of(pwd), neutral)) env.put("PWD", workingFolder(person));
+                    // a variable of the person's the login shell was not given (it names a folder a job writes, Programs.environment):
+                    // a job's commands get it as before, inside the sandbox
+                    for (String name : Programs.notPassed(person).keySet()) if (!env.containsKey(name) && person.get(name) != null) env.put(name, person.get(name));
+                    // the printer's path as the shell names it when it finds it by name on that PATH (as before), not its real path
+                    Programs.Found printed = printing.getValue();
+                    if (printed.path().toString().equals(env.get("_"))) {
+                        String named = onPath(env.get("PATH"), printed.name());
+                        if (named != null) env.put("_", named);
+                    }
+                    return env;
+                }
             } catch (IOException e) {
                 // the next way
             } catch (InterruptedException e) {
@@ -569,8 +780,108 @@ public final class Sandbox {
                 break;
             }
         }
-        return new LinkedHashMap<>(System.getenv());
+        return new LinkedHashMap<>(person);
     }
+
+    /** The first {@code dir/name} on {@code path} that is a program, as written: where a shell finds {@code name} by name. */
+    private static String onPath(String path, String name) {
+        for (String dir : path.split(File.pathSeparator)) {
+            if (dir.isEmpty()) continue;
+            try { Path p = Path.of(dir, name); if (Files.isRegularFile(p) && Files.isExecutable(p)) return p.toString(); }
+            catch (RuntimeException e) { /* not a path */ }
+        }
+        return null;
+    }
+
+    /** This program's working folder as a shell started in it names it: the PWD it was given where that is this folder, else its real path. */
+    private static String workingFolder(Map<String, String> person) {
+        Path here = Path.of(System.getProperty("user.dir"));
+        String given = person.get("PWD");
+        if (given != null && !given.isBlank() && sameFolder(Path.of(given), here)) return given;
+        return SandboxRules.real(here).toString();
+    }
+
+    private static boolean sameFolder(Path a, Path b) {
+        try { return Files.isSameFile(a, b); } catch (IOException | RuntimeException e) { return false; }
+    }
+
+    // ── a job that commits nothing ──────────────────────────────────────────────────────────────────────────────────
+
+    private static final Set<String> REFS_CLOSED = ConcurrentHashMap.newKeySet();
+
+    /**
+     * For a job that commits nothing ({@code run --no-commit}) whose project is a linked worktree, where commands are sandboxed: from
+     * now on its commands may write the worktree's own folder in the repository and the objects, and only read the rest of the shared
+     * {@code .git}, so no branch, tag or stash of the repository can move ({@link SandboxRules}). Returns the sentence that says so, or
+     * null where it cannot be done: a project that is no linked worktree (Landlock cannot close a folder inside a writable one), or a
+     * machine with no sandbox.
+     */
+    public static String closeRefs(Path project) {
+        if (project == null || !found().on() || SandboxRules.gitDirs(project).size() != 2) return null;
+        REFS_CLOSED.add(key(project));
+        return "the repository's branches, tags and stash were closed to the job's commands (a linked worktree, "
+                + (found().kind() == Kind.SEATBELT ? "macOS's sandbox" : "the Landlock sandbox") + ")";
+    }
+
+    /** The job's end: its commands, and CodeZaiku's own git on its behalf, may write the repository as before. */
+    public static void openRefs(Path project) { if (project != null) REFS_CLOSED.remove(key(project)); }
+
+    /** Whether {@code project} is a linked worktree's top folder: its {@code .git} a file naming the worktree's own folder in a repository. */
+    public static boolean linkedWorktree(Path project) { return project != null && SandboxRules.gitDirs(project).size() == 2; }
+
+    private static final Set<String> READ_ONLY = ConcurrentHashMap.newKeySet();
+
+    /**
+     * For a job that writes nothing (a review, a plan), where commands are sandboxed: from now on its commands may read the project, its
+     * git folders, the project's environment folder and the caches, and write none of them ({@link SandboxRules}); what they may write
+     * is their temporary folder. Returns the sentence that says what is in force, read from the rules themselves: where the person's
+     * own write setting ({@code sandbox.write}) opens one of those folders, it says so. Null on a machine with no sandbox.
+     */
+    public static String readOnly(Path project) {
+        if (project == null) return null;
+        READ_ONLY.add(key(project));   // a job that writes nothing, sandbox or none: the project's environment is not made for it either
+        if (!found().on()) return null;
+        String by = found().kind() == Kind.SEATBELT ? "macOS's sandbox" : "the Landlock sandbox";
+        List<String> open = new ArrayList<>();
+        try {
+            Folders at = folders(project);
+            SandboxRules rules = in(project).rules();
+            Path real = SandboxRules.real(project);
+            if (rules.writes(real)) open.add("the project (" + openedBy(real) + ")");
+            for (Path g : SandboxRules.gitDirs(project)) if (!g.startsWith(real) && rules.writes(g)) { open.add("its repository (" + openedBy(g) + ")"); break; }
+            if (rules.writes(at.dir())) open.add("the project's environment folder (" + openedBy(SandboxRules.real(at.dir())) + ")");
+            if (rules.writes(at.cache())) open.add("the cache folder (" + openedBy(SandboxRules.real(at.cache())) + ")");
+        } catch (IOException | RuntimeException e) {
+            return "the job's commands were sandboxed (" + by + "), and its rules could not be read back: " + e.getMessage();
+        }
+        if (open.isEmpty()) return "the project, its repository, the project's environment folder and the caches were read-only to the job's "
+                + "commands, which could write their temporary folder alone (" + by + ")";
+        return "the job's commands were sandboxed (" + by + "), and the sandbox's write setting (sandbox.write) left writable "
+                + String.join(", ", open) + "; the rest was read-only to them";
+    }
+
+    /** What a job that writes nothing says where its commands run with no sandbox: why there is none, and what held them to reading. */
+    public static String noneForAReadingJob(String job) {
+        String why = found().why();
+        return "no sandbox for the " + job + "'s commands" + (why == null || why.isBlank() ? "" : " (" + why + ")")
+                + ": they were held to reading by its read-only tools alone";
+    }
+
+    /** The entry of the person's write setting ({@code sandbox.write}) that holds {@code p}, as it is written there. */
+    private static String openedBy(Path p) {
+        for (Path w : listed(WRITE)) if (p.startsWith(SandboxRules.real(w))) return "sandbox.write lists " + w;
+        return "the sandbox's own rules";
+    }
+
+    /** The end of a job that wrote nothing: its project is writable to commands as before. */
+    public static void writable(Path project) { if (project != null) READ_ONLY.remove(key(project)); }
+
+    static boolean readOnlyProject(Path project) { return project != null && READ_ONLY.contains(key(project)); }
+
+    /** Whether a job that writes nothing (a review, a plan) runs in {@code project} now. */
+    public static boolean reading(Path project) { return readOnlyProject(project); }
+
+    static boolean refsClosed(Path project) { return project != null && REFS_CLOSED.contains(key(project)); }
 
     // ── the launcher ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -616,7 +927,13 @@ public final class Sandbox {
             Found f = found();
             if (!f.on()) {
                 refuseIfHosted();
-                ProcessBuilder pb = Shell.pb(script).directory(project.toFile());
+                // the job's own command, with no sandbox: the person's environment as it is (Programs.jobShell), the shell found
+                JobGroup.launched(project, List.of("sh", "-c", script));
+                ProcessBuilder pb = Programs.jobShell(project, script).directory(project.toFile());
+                Timeout.onPath(pb.environment());   // a timeout of CodeZaiku's own first, on a machine that has none
+                String tag = JobGroup.launchTag(project);   // no sandbox, no group: the job's tag finds what it leaves (JobGroup)
+                if (tag != null) pb.environment().put(JobGroup.TAG, tag);
+                if (tag != null && isMac()) pb.command(JobGroup.leading(tag, pb.command(), pb.environment()));   // and on macOS its process group
                 if (edit != null) edit.accept(pb.environment());
                 return pb;
             }
@@ -628,7 +945,11 @@ public final class Sandbox {
             Found f = found();
             if (!f.on()) {
                 refuseIfHosted();
+                JobGroup.launched(project, argv);
                 ProcessBuilder pb = new ProcessBuilder(new ArrayList<>(argv)).directory(project.toFile());
+                String tag = JobGroup.launchTag(project);
+                if (tag != null) pb.environment().put(JobGroup.TAG, tag);
+                if (tag != null && isMac()) pb.command(JobGroup.leading(tag, pb.command(), pb.environment()));
                 if (edit != null) edit.accept(pb.environment());
                 return pb;
             }
@@ -650,6 +971,7 @@ public final class Sandbox {
         private Map<String, String> environment(Folders at) {
             Map<String, String> env = SandboxEnv.build(loginEnv(), at, keptNames(), homes());
             identityInto(env, identity(project));
+            Timeout.onPath(env);   // a timeout of CodeZaiku's own first, on a machine that has none (every stock Mac)
             if (edit != null) edit.accept(env);
             return env;
         }
@@ -657,6 +979,8 @@ public final class Sandbox {
         private SandboxRules rules(Found f, Folders at, Map<String, String> env) {
             List<Path> r = new ArrayList<>(read);
             r.addAll(listed(READ));
+            Path pythons = UvPython.store();   // the Pythons uv installed for jobs, outside the sandbox: read and run, never written
+            if (Files.isDirectory(pythons, LinkOption.NOFOLLOW_LINKS)) r.add(pythons);
             r.add(Path.of(System.getProperty("java.home")));         // the JDK this program runs on: a project's build may use it
             Path install = installDir();
             if (install != null) r.add(install);
@@ -666,23 +990,31 @@ public final class Sandbox {
         }
 
         private ProcessBuilder sandboxed(Found f, List<String> argv, String text) throws IOException {
+            JobGroup.launched(project, argv);   // after the job's end, CodeZaiku's own git alone (a test records anything else)
             Folders at = folders(project);
-            gitIdentity(project, at.home());
+            if (!readOnlyProject(project)) gitIdentity(project, at.home());   // a reading job commits nothing, and writes nothing in its home
+            // the job's group, made at its first command: what a command leaves running ends with the job (JobGroup); none here: its tag
+            JobGroup.Group group = JobGroup.of(project, f);
             Map<String, String> env = environment(at);
+            String tag = group == null ? JobGroup.launchTag(project) : null;
+            if (tag != null) env.put(JobGroup.TAG, tag);
             SandboxRules rules = rules(f, at, env);
             Net n = net(project);
             List<String> cmd = new ArrayList<>();
             if (f.kind() == Kind.LANDLOCK) {
                 cmd.addAll(List.of(f.launcher(), "-I", "-S", helper().toString()));
                 List<String> args = new ArrayList<>(rules.landlockArgs());
-                args.addAll(args.size() - 1, network(f, n, at, env, text));   // before the "--" that ends the options
+                args.addAll(args.size() - 1, network(f, n, at, env, text, group));   // before the "--" that ends the options
+                if (group != null) args.addAll(args.size() - 1, List.of("--in-group", group.spec()));
                 cmd.addAll(args);
             } else {
-                network(f, n, at, env, text);
+                network(f, n, at, env, text, null);
                 SandboxRules.Network profileNet = n != Net.LOOPBACK ? SandboxRules.Network.OPEN : listens() ? SandboxRules.Network.CLOSED : SandboxRules.Network.CLOSED_NO_LISTEN;
                 cmd.addAll(List.of(f.launcher(), "-f", profile(rules, profileNet).toString()));
             }
             cmd.addAll(argv);
+            // macOS: no group, and no environment shown of its own programs: the launch leads a process group of its own, recorded (JobGroup)
+            if (tag != null && f.kind() == Kind.SEATBELT) cmd = JobGroup.leading(tag, cmd, env);
             ProcessBuilder pb = new ProcessBuilder(cmd).directory(project.toFile());
             pb.environment().clear();
             pb.environment().putAll(env);
@@ -694,21 +1026,25 @@ public final class Sandbox {
          * the project's keeper (on macOS: the proxy's listener for the project) cannot be had, the command is not run: an
          * IOException, never a command left on the open network.
          */
-        private List<String> network(Found f, Net n, Folders at, Map<String, String> env, String text) throws IOException {
+        private List<String> network(Found f, Net n, Folders at, Map<String, String> env, String text, JobGroup.Group group) throws IOException {
             if (n == Net.OPEN) return List.of();
+            // a closed network: uv inside finds the Python CodeZaiku installed for the job, in its own store (UvPython); the person's own
+            // setting of where uv keeps them stays theirs
+            UvPython.forAClosedNetwork(env);
             if (n == Net.NONE) return List.of("--no-inet");
             NetProxy proxy;
             NetProxy.Job job;
             try {
                 proxy = NetProxy.get();
-                job = n == Net.LOOPBACK ? proxy.listener(project) : proxy.keeper(project, f.launcher(), helper(), n == Net.PORT);
+                // with a group, the keeper's network is made in the group's user namespace, where the group's commands can join it
+                job = n == Net.LOOPBACK ? proxy.listener(project) : proxy.keeper(project, f.launcher(), helper(), n == Net.PORT, group == null ? null : group.spec());
             } catch (IOException | RuntimeException e) {
                 throw new IOException("the command was not run: its network is closed, and the way through CodeZaiku could not be set up ("
                         + e.getMessage() + ")", e);
             }
             if (n == Net.LOOPBACK) movedSaid(project, job);
             SandboxEnv.proxied(env, job.port(), proxy.register(project, text));
-            SandboxEnv.mavenSettings(at.home(), job.port());
+            if (!readOnlyProject(project)) SandboxEnv.mavenSettings(project, at, job.port());
             if (n == Net.LOOPBACK) SandboxEnv.ipv4ForJava(env);   // macOS refuses Java's IPv4-mapped form of 127.0.0.1
             if (n == Net.NAMESPACE) return List.of("--net-join", job.pid() + ":" + job.inode());
             return n == Net.PORT ? List.of("--net-port", String.valueOf(job.port())) : List.of();
@@ -848,16 +1184,24 @@ public final class Sandbox {
         String done = file + "\n" + (id == null ? "" : id[0] + "\n" + id[1]);
         if (!IDENTITY_WRITTEN.add(done)) return;
         try {
-            Files.createDirectories(file.getParent());
+            // written by commands in the sandbox, with the job's own rules: the commands' home is the job's to change, and a link a
+            // command left on the way (.config to the person's own) leads nowhere it may write
             List<List<String>> writes = new ArrayList<>();
-            writes.add(List.of("--replace-all", "credential.helper", ""));
-            if (id != null) for (String[] kv : new String[][]{{"user.name", id[0]}, {"user.email", id[1]}}) if (!kv[1].isEmpty()) writes.add(List.of(kv[0], kv[1]));
-            for (List<String> w : writes) {
-                List<String> cmd = new ArrayList<>(List.of("git", "config", "--file", file.toString()));
-                cmd.addAll(w);
-                if (run(cmd, 10).exit() != 0) { IDENTITY_WRITTEN.remove(done); return; }
+            writes.add(List.of("mkdir", "-p", "--", file.getParent().toString()));
+            writes.add(List.of("git", "config", "--file", file.toString(), "--replace-all", "credential.helper", ""));
+            if (id != null) for (String[] kv : new String[][]{{"user.name", id[0]}, {"user.email", id[1]}})
+                if (!kv[1].isEmpty()) writes.add(List.of("git", "config", "--file", file.toString(), kv[0], kv[1]));
+            for (List<String> cmd : writes) {
+                Process p = in(project).fixed().named("git config (CodeZaiku, the commands' identity)").command(cmd)
+                        .redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null"))).start();
+                p.getInputStream().transferTo(OutputStream.nullOutputStream());
+                if (!p.waitFor(10, TimeUnit.SECONDS)) { p.destroyForcibly(); IDENTITY_WRITTEN.remove(done); return; }
+                if (p.exitValue() != 0) { IDENTITY_WRITTEN.remove(done); return; }
             }
         } catch (IOException | RuntimeException e) {
+            IDENTITY_WRITTEN.remove(done);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             IDENTITY_WRITTEN.remove(done);
         }
     }
@@ -890,13 +1234,17 @@ public final class Sandbox {
      * own setting alone. Empty when unset or git is not there.
      */
     private static String gitConfig(Path project, Map<String, String> login, String key) {
-        for (List<String> cmd : List.of(List.of("git", "-C", project.toString(), "config", "--get", key), List.of("git", "config", "--global", "--get", key))) {
+        List<String> inProject = new ArrayList<>(List.of("git"));
+        inProject.addAll(GitFolders.SAFE);
+        inProject.addAll(List.of("-C", project.toString(), "config", "--get", key));
+        for (List<String> cmd : List.of(inProject, List.of("git", "config", "--global", "--get", key))) {
             try {
-                ProcessBuilder pb = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.DISCARD).redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null")));
+                ProcessBuilder pb = Programs.builder(project, cmd).redirectError(ProcessBuilder.Redirect.DISCARD).redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null")));
                 Map<String, String> env = pb.environment();
                 env.keySet().removeIf(k -> k.startsWith("GIT_") || k.equals("HOME") || k.equals("XDG_CONFIG_HOME"));
                 env.put("HOME", login.get("HOME"));
                 for (String k : List.of("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")) if (login.get(k) != null) env.put(k, login.get(k));
+                if (cmd == inProject) env.putAll(GitFolders.env(project));   // the git folders read at the start, never found again through the tree
                 Process p = pb.start();
                 String out;
                 try (InputStream in = p.getInputStream()) { out = new String(in.readAllBytes(), StandardCharsets.UTF_8).strip(); }
@@ -974,7 +1322,7 @@ public final class Sandbox {
 
     private static Ran run(List<String> cmd, int seconds) {
         try {
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null"))).start();
+            Process p = Programs.builder(null, cmd).redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null"))).start();
             String out;
             try (InputStream in = p.getInputStream()) { out = new String(in.readAllBytes(), StandardCharsets.UTF_8); }
             if (!p.waitFor(seconds, TimeUnit.SECONDS)) { p.destroyForcibly(); return new Ran(-1, out); }

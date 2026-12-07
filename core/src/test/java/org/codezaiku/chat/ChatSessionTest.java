@@ -84,6 +84,19 @@ class ChatSessionTest {
         assertThat(s.decisions()).containsExactly("cap retries at 3", "use exponential backoff");
     }
 
+    /** Round 6b: the id names a folder of the store; one that is no plain name is not taken, and the store stays in the chat folder. */
+    @Test
+    void aProjectIdThatIsNoPlainNameIsNotTaken(@TempDir Path root) throws Exception {
+        Files.createDirectories(root.resolve(".codezaiku"));
+        Files.writeString(root.resolve(".codezaiku/project-id"), "../../../../elsewhere\n");
+        String id = ChatSession.projectId(root);
+        assertThat(id).startsWith("local-").doesNotContain("/").doesNotContain("..");
+        assertThat(ChatSession.storeDir(root).getParent()).isEqualTo(Path.of(System.getenv("CODEZAIKU_CHAT_DIR")));
+        assertThat(Files.readString(root.resolve(".codezaiku/project-id"))).contains("elsewhere");   // left as it is
+        Files.writeString(root.resolve(".codezaiku/project-id"), "another-id\n");
+        assertThat(ChatSession.projectId(root)).isEqualTo(id);   // taken once per process: a job does not move the store
+    }
+
     @Test
     void projectIdIsAFileInTheProjectSoSessionsSurviveAMove(@TempDir Path root) throws Exception {
         // FamiliarMemory keys its store by a hash of the ABSOLUTE PATH, so moving a checkout

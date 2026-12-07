@@ -1,10 +1,8 @@
 package org.codezaiku.loop;
 
-import java.io.IOException;
-import java.nio.file.FileVisitResult;
-import java.nio.file.Files;
+import org.codezaiku.exec.Descent;
+
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -154,40 +152,23 @@ final class Deliverables {
     private static Set<String> present(Path root, List<String> names) {
         Set<String> found = new HashSet<>();
         Set<String> bare = new HashSet<>();
+        // looked at and walked by descent on open folders, no link followed out of the project (Descent)
         for (String n : names) {
-            if (nonEmptyFile(root.resolve(n))) found.add(n);
+            if (nonEmptyFile(root, root.resolve(n))) found.add(n);
             else if (!n.contains("/")) bare.add(n.toLowerCase(Locale.ROOT));
         }
         if (bare.isEmpty()) return found;
         Set<String> seen = new HashSet<>();
-        int[] visited = {0};
-        try {
-            Files.walkFileTree(root, new SimpleFileVisitor<>() {
-                @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                    Path name = dir.getFileName();
-                    if (!dir.equals(root) && name != null && SKIP_DIRS.contains(name.toString())) return FileVisitResult.SKIP_SUBTREE;
-                    return ++visited[0] > MAX_VISITED ? FileVisitResult.TERMINATE : FileVisitResult.CONTINUE;
-                }
-                @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                    if (++visited[0] > MAX_VISITED) return FileVisitResult.TERMINATE;
-                    String lower = file.getFileName().toString().toLowerCase(Locale.ROOT);
-                    if (attrs.isRegularFile() && attrs.size() > 0 && bare.contains(lower)) seen.add(lower);
-                    return FileVisitResult.CONTINUE;
-                }
-                @Override public FileVisitResult visitFileFailed(Path file, IOException e) { return FileVisitResult.CONTINUE; }
-            });
-        } catch (IOException e) {
-            // an unreadable tree: report what was found
+        for (Descent.Entry e : Descent.walkIn(root, root, d -> SKIP_DIRS.contains(d.getFileName().toString()), MAX_VISITED)) {
+            String lower = e.path().getFileName().toString().toLowerCase(Locale.ROOT);
+            if (e.file() && e.size() > 0 && bare.contains(lower)) seen.add(lower);
         }
         for (String n : names) if (seen.contains(n.toLowerCase(Locale.ROOT))) found.add(n);
         return found;
     }
 
-    private static boolean nonEmptyFile(Path p) {
-        try {
-            return Files.isRegularFile(p) && Files.size(p) > 0;
-        } catch (IOException | RuntimeException e) {
-            return false;
-        }
+    private static boolean nonEmptyFile(Path root, Path p) {
+        BasicFileAttributes a = Descent.lookIn(root, p);
+        return a != null && a.isRegularFile() && a.size() > 0;
     }
 }

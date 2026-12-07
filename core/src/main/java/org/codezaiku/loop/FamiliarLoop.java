@@ -7,7 +7,9 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.AtEnd;
+import org.codezaiku.drive.Ceiling;
 import org.codezaiku.drive.DriveClient;
+import org.codezaiku.drive.JobLine;
 import org.codezaiku.library.Library;
 import org.codezaiku.library.LibraryIndex;
 import org.codezaiku.review.ReportFindingTool;
@@ -15,12 +17,16 @@ import org.codezaiku.shape.ProjectShape;
 import org.codezaiku.tools.TaskBlockedTool;
 import org.codezaiku.tools.TaskDoneTool;
 import org.codezaiku.tools.ToolRegistry;
+import org.codezaiku.tools.WebLedger;
 import org.codezaiku.tools.PathScope;
 import org.codezaiku.verify.Timeout;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.http.HttpTimeoutException;
 import java.net.ConnectException;
 import java.net.NoRouteToHostException;
@@ -30,10 +36,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.FileVisitResult;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.zip.CRC32;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -42,10 +46,12 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
@@ -65,6 +71,7 @@ import org.codezaiku.FamiliarMain;
 import org.codezaiku.research.LibraryBridge;
 import org.codezaiku.verify.ProjectTests;
 import org.codezaiku.Config;
+import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.tools.ProjectEnv;
 
@@ -102,7 +109,10 @@ public final class FamiliarLoop {
     private boolean multiConcern; // whether to ask for a plan anchor (multi-step tasks only)
     private final String proactiveIdioms; // STABLE small idiom block, computed ONCE (order, not stream)
     private final String wiringSketch; // per-spec end-to-end wiring skeleton from the 30B, computed ONCE
-    private final int nctx;
+    private int nctx;
+    /** The window was the drive's fallback when this loop began: no server reported one. Asked again once a call has answered. */
+    private final boolean windowAssumedAtStart;
+    private boolean windowAskedAgain, windowLearned;
     /**
      * Characters per token for every budgeting decision here.
      *
@@ -172,6 +182,341 @@ public final class FamiliarLoop {
     public FamiliarLoop finishEarlyIf(BooleanSupplier check) {
         if (check != null) this.finishEarly = check;
         return this;
+    }
+
+    // ── WHAT WHOEVER GAVE THE TASK SET FOR THE JOB (codezaiku run) ─────────────────────────────────────────────────────────────────
+
+    /**
+     * The check of the job, named by whoever gave the task ({@code run --check}): the done check the work is held to (its command as
+     * written, passing on exit 0), what the model is told the project's tests are run with, and the only test the harness runs in the
+     * job. {@code timeoutSec}: the limit of each run of it.
+     */
+    public FamiliarLoop givenCheck(String command, int timeoutSec) {
+        if (command == null || command.isBlank()) return this;
+        this.doneCheck = DoneCheck.given(command);
+        this.checkGiven = true;
+        this.checkTimeoutSec = Math.max(1, timeoutSec);
+        return this;
+    }
+
+    /** The standing rules of whoever gave the task ({@code run --rules}): in the system prompt on every turn, after the project's own conventions. */
+    public FamiliarLoop rules(String text) {
+        this.callerRules = text == null ? "" : text.strip();
+        return this;
+    }
+
+    /** Programs the job's commands do not have ({@code run --without}): the model is told at the start. */
+    public FamiliarLoop without(List<String> programs) {
+        this.withoutPrograms = programs == null ? List.of() : List.copyOf(programs);
+        return this;
+    }
+
+    /** The job commits nothing ({@code run --no-commit}): the model is told at the start that the work stays in the working tree. */
+    public FamiliarLoop noCommit() {
+        this.noCommit = true;
+        return this;
+    }
+    private boolean noCommit = false;
+
+    /** Go on from an earlier round of the same job: its conversation, plan and ledger, then {@code message} from whoever gave the task. */
+    public FamiliarLoop carryOn(Carried earlier, String message) {
+        this.carried = earlier;
+        this.followUp = message;
+        if (earlier != null) {
+            this.planSteps = List.copyOf(earlier.planSteps());
+            this.planFiles = List.copyOf(earlier.planFiles());
+            this.reviewFocus = List.copyOf(earlier.reviewFocus());
+            this.completedSteps.addAll(earlier.completedSteps());
+            this.checkpoint = earlier.checkpoint();
+            this.filesModified.addAll(earlier.filesModified());
+            this.filesRead.addAll(earlier.filesRead());
+            if (!checkGiven && earlier.doneCheck() != null) this.doneCheck = DoneCheck.parse(earlier.doneCheck());
+        }
+        return this;
+    }
+
+    /** What the model is told at the start of a job that commits nothing, or of one on a detached HEAD in a worktree; empty for any other job. */
+    private String noCommitNote() {
+        if (noCommit) return "\n\nThis job leaves its work in the working tree, uncommitted: whoever gave the task commits it.";
+        return worktreeNote == null ? "" : "\n\n" + worktreeNote;
+    }
+
+    /**
+     * The job works on a detached HEAD in a linked worktree, the repository's refs closed to its commands (run.WorktreeBranch): the model
+     * is told at the start, and again on a follow-up, where it is and what happens to its commits.
+     */
+    public FamiliarLoop worktree(String note) {
+        this.worktreeNote = note == null || note.isBlank() ? null : note;
+        return this;
+    }
+    private String worktreeNote;
+
+    /** The heading of the caller's rules in the system prompt. */
+    static final String RULES_HEADING = "RULES OF WHOEVER GAVE THE TASK (they hold for the whole job):";
+
+    /**
+     * The goal as the system prompt shows it: the caller's rules after the project's conventions, just before the task. The goal the
+     * harness reads for the files it names, its size and its words stays the goal as it came: a rule that names a file is not a file
+     * to write.
+     */
+    private String goalShown() {
+        if (callerRules.isEmpty()) return goal;
+        String block = RULES_HEADING + "\n" + callerRules + "\n\n";
+        int at = goal.indexOf("TASK:\n");
+        return at < 0 ? block + goal : goal.substring(0, at) + block + goal.substring(at);
+    }
+
+    /** What the first message says of the programs the job is without, and of a job that commits nothing; empty when neither. */
+    private String withoutNote() {
+        String keep = noCommitNote();
+        if (withoutPrograms.isEmpty()) return keep;
+        return "\n\nThis job is without these programs: " + String.join(", ", withoutPrograms) + ". Each answers \"<name>: not available in "
+                + "this job\". Do the work with the other programs." + keep;
+    }
+
+    /**
+     * Every tool call of the model answered: a run that ended in the middle of a batch (a task_done before the batch's other calls) left
+     * calls with no result, and a server refuses a conversation that holds one.
+     */
+    static ArrayNode closeOpenCalls(ArrayNode history) {
+        ArrayNode out = history.arrayNode();
+        for (int i = 0; i < history.size(); i++) {
+            JsonNode m = history.get(i);
+            out.add(m);
+            if (!"assistant".equals(m.path("role").asText()) || !m.path("tool_calls").isArray()) continue;
+            Set<String> answered = new HashSet<>();
+            int k = i + 1;
+            for (; k < history.size() && "tool".equals(history.get(k).path("role").asText()); k++) answered.add(history.get(k).path("tool_call_id").asText());
+            for (int t = i + 1; t < k; t++) out.add(history.get(t));
+            for (JsonNode c : m.path("tool_calls")) {
+                String id = c.path("id").asText();
+                if (answered.contains(id)) continue;
+                ObjectNode none = out.addObject();
+                none.put("role", "tool").put("tool_call_id", id).put("name", c.path("function").path("name").asText()).put("content", "(not run: the job ended)");
+            }
+            i = k - 1;
+        }
+        return out;
+    }
+
+    /**
+     * What a later round of the same job needs to go on as the same worker: the conversation as the loop holds it (after its
+     * compactions, whose checkpoint opens it), the checkpoint text a next compaction carries forward, the plan, the check the model
+     * declared (as its block), and the files it wrote and read.
+     */
+    public record Carried(ArrayNode history, String checkpoint, List<String> planSteps, List<String> planFiles, List<String> reviewFocus,
+                          Set<Integer> completedSteps, String doneCheck, List<String> filesModified, List<String> filesRead) { }
+
+    /** This run's state for a later round; null before the run began. */
+    public Carried carried() {
+        if (lastHistory == null) return null;
+        String declared = doneCheck == null || checkGiven ? null
+                : "DONE CHECK:\nrun: " + doneCheck.command + "\n" + String.join("\n", doneCheck.conditions.stream().map(c -> "pass: " + c).toList())
+                  + (doneCheck.prepare == null ? "" : "\nprepare: " + doneCheck.prepare);
+        return new Carried(closeOpenCalls(lastHistory), checkpoint, planSteps, planFiles, reviewFocus, Set.copyOf(completedSteps), declared,
+                List.copyOf(filesModified), List.copyOf(filesRead));
+    }
+
+    // ── THE HAND-BACK (run --report) ───────────────────────────────────────────────────────────────────────────────────────────────
+
+    public static final String HAND_BACK = "hand_back";
+
+    /** The model's three lists; {@code unavailable} says why there are none, when the call failed or its answer could not be read. */
+    public record HandBack(List<String> assumed, List<String> notDone, List<String> questions, String unavailable) {
+        static HandBack unavailable(String why) { return new HandBack(List.of(), List.of(), List.of(), why); }
+    }
+
+    static final String HAND_BACK_ASK = "The work on this task has ended. Hand it back to whoever gave the task: call hand_back with three lists of "
+            + "short plain sentences, one thing each. assumed: what you assumed that the task did not say. not_done: what the task asked that "
+            + "is not done. questions: what you would ask whoever gave the task. A list with nothing to say is empty.";
+
+    private ObjectNode handBackTool() {
+        ObjectNode t = j.createObjectNode().put("type", "function");
+        ObjectNode f = t.putObject("function").put("name", HAND_BACK)
+                .put("description", "Hand the work back to whoever gave the task, with three lists of short plain sentences.");
+        ObjectNode params = f.putObject("parameters").put("type", "object");
+        ObjectNode props = params.putObject("properties");
+        for (String[] p : new String[][]{{"assumed", "What you assumed that the task did not say."}, {"not_done", "What the task asked that is not done."},
+                {"questions", "Questions for whoever gave the task."}}) {
+            ObjectNode a = props.putObject(p[0]).put("type", "array").put("description", p[1]);
+            a.putObject("items").put("type", "string");
+        }
+        ArrayNode req = params.putArray("required");
+        req.add("assumed").add("not_done").add("questions");
+        return t;
+    }
+
+    /**
+     * ONE call after the run has ended, however it ended, that offers the model the hand-back tool and nothing else, on the conversation as
+     * the run left it. The run's own prompts, tools and turns are not touched by it. The answer's three lists, or why there are none.
+     */
+    public HandBack handBack() {
+        if (lastHistory == null) return HandBack.unavailable("the job ended before its conversation began");
+        Object answer = oneCallAfter(handBackTool(), HAND_BACK_ASK, HAND_BACK, "hand-back");
+        if (answer instanceof String why) return HandBack.unavailable(why);
+        JsonNode args = (JsonNode) answer;
+        return new HandBack(sentences(args.path("assumed")), sentences(args.path("not_done")), sentences(args.path("questions")), null);
+    }
+
+    /**
+     * ONE call after the run has ended that offers the model {@code tool} alone, on the conversation as the run left it, asked {@code ask}:
+     * the arguments of its call to {@code name}, or the sentence that says why there are none. As the run's last call it is held to what is
+     * left of a ceiling, and made if it fits. The hand-back and the plan's hand-over are taken this way.
+     */
+    private Object oneCallAfter(ObjectNode tool, String ask, String name, String what) {
+        ArrayNode tools = j.createArrayNode();
+        tools.add(tool);
+        ArrayNode messages = j.createArrayNode();
+        ArrayNode history = closeOpenCalls(lastHistory);
+        if (drive.cachesPrompts()) {
+            messages.addObject().put("role", "system").put("content", systemRules());
+            messages.addAll(history);
+            messages.addObject().put("role", "system").put("content", systemNow().strip());
+        } else {
+            messages.addObject().put("role", "system").put("content", systemPrompt());
+            messages.addAll(history);
+        }
+        messages.addObject().put("role", "user").put("content", ask);
+        schemaTokens = (int) (tools.toString().length() / charsPerToken);
+        fitToWindow(messages);
+        int out = Math.max(256, Math.min(outputBudget(messages), 2048));
+        ObjectNode a;
+        try {
+            drive.lastCallUnderCeiling();
+            a = chatThroughRestarts(messages, tools, out, "required");
+        } catch (Ceiling.Reached e) {
+            return "not made: " + e.getMessage();
+        } catch (RuntimeException e) {
+            return "the " + what + " call failed: " + e.getMessage();
+        } finally {
+            drive.lastCallOver();
+        }
+        JsonNode call = null;
+        for (JsonNode c : a.path("tool_calls")) if (name.equals(c.path("function").path("name").asText())) { call = c; break; }
+        if (call == null) return "the model's answer held no " + name + " call";
+        JsonNode args = parseArgs(call.path("function").path("arguments").asText(""));
+        if (!args.isObject()) return "the " + name + " call's arguments could not be read";
+        return args;
+    }
+
+    // ── THE PLAN (run --plan) ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    public static final String PLAN_TOOL = "hand_over_plan";
+
+    /** One step of a handed-over plan: what it does, in a short sentence, and the files it touches. */
+    public record PlanStep(String step, List<String> files) { }
+
+    /**
+     * The plan as the model handed it over: the steps in order, the one command it would run as the check, and what it does not know
+     * and would assume. {@code unavailable} says why there is none; {@code fromLoop} is set when the hand-over failed and the steps are
+     * the loop's own planning call's ({@link PlanReply}), with no files, check or unknowns.
+     */
+    public record Plan(List<PlanStep> steps, String check, List<String> unknowns, String unavailable, boolean fromLoop, String loopCheck) {
+        static Plan unavailable(String why) { return new Plan(List.of(), null, List.of(), why, false, null); }
+    }
+
+    /** What the model of a plan-only job is told, after its task: it reads, then finishes; the plan is asked for after. */
+    public static final String PLAN_ONLY = "THIS JOB PLANS ONLY. Nothing is written: your tools read the project and nothing else. Read what you "
+            + "need to plan the work (the files it touches, how the project is tested), then call task_done. You will be asked for the plan after. "
+            + FamiliarLoop.READS;
+
+    /**
+     * What a job that writes nothing (a review, a plan) is told at its start, the whole of it: it reads; nothing that writes can be
+     * built, installed or run there (the project, its environment, the commands' home and the caches are read-only to its commands);
+     * a suspicion is checked by reading.
+     */
+    public static final String READS = "This job reads: nothing can be built, installed or run that writes, so check each suspicion by "
+            + "reading the code and the tests that cover it.";
+
+    /**
+     * What a review job is told where it is told how to report: a finding quotes code of the change, and a command that failed for want
+     * of a folder it may write is the job's rule at work, not a defect.
+     */
+    public static final String FINDS_CODE = "A finding quotes code of the change: a command that fails because it may not write is this job's "
+            + "rule at work, never a finding.";
+
+    /** What a plan job is told about 20 turns before its last, in place of a coding run's push to finish its files. */
+    public static final String PLAN_END_GAME = "About 20 turns remain. Read what the plan still needs, then call task_done: the plan is asked for after.";
+
+    /** What a plan job is told on its last turn, in place of a coding run's ask for a report of the work. */
+    public static final String PLAN_DEADLINE = "This is the last turn, and task_done is the one tool left. Call it now: the plan is asked for after.";
+
+    static final String PLAN_ASK = "Hand over your plan for the task: call hand_over_plan with the steps in the order you would do them (each a "
+            + "short plain sentence and the files it touches), the one command you would run to check the work is done, and what you do not "
+            + "know and would assume (short plain sentences; empty when nothing).";
+
+    private ObjectNode planTool() {
+        ObjectNode t = j.createObjectNode().put("type", "function");
+        ObjectNode f = t.putObject("function").put("name", PLAN_TOOL)
+                .put("description", "Hand over the plan for the task: its steps in order, the check, and what you would assume.");
+        ObjectNode params = f.putObject("parameters").put("type", "object");
+        ObjectNode props = params.putObject("properties");
+        ObjectNode steps = props.putObject("steps").put("type", "array").put("description", "The steps in the order you would do them.");
+        ObjectNode step = steps.putObject("items").put("type", "object");
+        ObjectNode sp = step.putObject("properties");
+        sp.putObject("step").put("type", "string").put("description", "What the step does, in a short plain sentence.");
+        sp.putObject("files").put("type", "array").put("description", "The files the step touches.").putObject("items").put("type", "string");
+        step.putArray("required").add("step").add("files");
+        props.putObject("check").put("type", "string").put("description", "The one command you would run to check the work is done.");
+        props.putObject("unknowns").put("type", "array").put("description", "What you do not know and would assume.").putObject("items").put("type", "string");
+        params.putArray("required").add("steps").add("check").add("unknowns");
+        return t;
+    }
+
+    /**
+     * ONE call after a plan-only job's run, as the hand-back is taken ({@link #oneCallAfter}): the plan as the model hands it over. When
+     * that call fails and the loop's own planning call made a plan, its steps stand, said as such.
+     */
+    public Plan planHandOver() {
+        if (lastHistory == null) return Plan.unavailable("the job ended before its conversation began");
+        Object answer = oneCallAfter(planTool(), PLAN_ASK, PLAN_TOOL, "plan");
+        if (answer instanceof String why) {
+            if (planSteps != null && !planSteps.isEmpty()) {
+                List<PlanStep> own = new ArrayList<>();
+                for (String st : planSteps) own.add(new PlanStep(st, List.of()));
+                return new Plan(own, null, List.of(), why, true, loopCheck());
+            }
+            return Plan.unavailable(why);
+        }
+        JsonNode args = (JsonNode) answer;
+        List<PlanStep> steps = new ArrayList<>();
+        for (JsonNode st : args.path("steps")) {
+            String text = st.isTextual() ? st.asText().strip() : st.path("step").asText("").strip();
+            if (text.isEmpty()) continue;
+            steps.add(new PlanStep(text, sentences(st.path("files"))));
+        }
+        if (steps.isEmpty()) return Plan.unavailable("the hand_over_plan call held no step");
+        String check = args.path("check").asText("").strip();
+        return new Plan(steps, check.isEmpty() ? null : check, sentences(args.path("unknowns")), null, false, loopCheck());
+    }
+
+    /** The check the loop's own planning call declared (not one the caller gave), said beside the plan's own; null when none. */
+    private String loopCheck() { return doneCheck != null && !checkGiven ? doneCheck.command : null; }
+
+    /**
+     * This run's state for a later round, with the plan it handed over in place of the loop's own: its steps and files are the ones a
+     * later round works, and its check, where it named one and the caller gave none, the one a later round declares.
+     */
+    public Carried carriedWith(Plan plan) {
+        Carried c = carried();
+        if (c == null || plan == null || plan.steps().isEmpty()) return c;
+        List<String> steps = new ArrayList<>(), files = new ArrayList<>();
+        for (PlanStep st : plan.steps()) {
+            steps.add(st.files().isEmpty() ? st.step() : st.step() + " (" + String.join(", ", st.files()) + ")");
+            for (String f : st.files()) if (!files.contains(f)) files.add(f);
+        }
+        // the check a caller saw in the plan is the one the next round is held to (a --check that round is given replaces it); the check
+        // the loop's own planning call declared is never used in its place
+        String check = checkGiven || plan.check() == null ? null : "DONE CHECK:\nrun: " + plan.check() + "\npass: exit 0";
+        return new Carried(c.history(), c.checkpoint(), steps, files, c.reviewFocus(), Set.of(), check, c.filesModified(), c.filesRead());
+    }
+
+    /** A list of sentences as the model gave it: its strings, trimmed, the empty ones left out; a lone string counts as a list of one. */
+    private static List<String> sentences(JsonNode n) {
+        List<String> out = new ArrayList<>();
+        if (n.isTextual() && !n.asText().isBlank()) out.add(n.asText().strip());
+        for (JsonNode e : n) if (e.isTextual() && !e.asText().isBlank()) out.add(e.asText().strip());
+        return out;
     }
 
     // ── PLAN ANCHOR (smallcode plan-then-execute) ──────────────────────────────────────────────────
@@ -317,6 +662,24 @@ public final class FamiliarLoop {
      */
     private boolean reportMode = false;
     private boolean reportingNoted = false;
+    /** The tool a reporting run records its deliverable through, and what it is told in its closing turns and when it finishes without it. */
+    private String reportTool = ReportFindingTool.NAME;
+    private String reportClosingAsk = "The reading is done. Report now: call `" + ReportFindingTool.NAME
+            + "` once for each defect you found, with the offending line copied exactly as `existing_code`, then call task_done. "
+            + "If the change is sound, call task_done and say so.";
+    private String reportNoneAsk = "You finished without reporting a single finding. A description of what the "
+            + "change does is not a review. If you found defects, call `report_finding` "
+            + "now — once per defect, passing the offending line of code copied exactly "
+            + "as `existing_code` — and then call task_done. If the code really is sound, "
+            + "call task_done again and say so plainly.";
+
+    /** A reporting run (report()) whose deliverable goes through {@code tool}, not a review's report_finding (an ask's answer). */
+    public FamiliarLoop reportsThrough(String tool, String closingAsk, String noneAsk) {
+        this.reportTool = tool;
+        this.reportClosingAsk = closingAsk;
+        this.reportNoneAsk = noneAsk;
+        return this;
+    }
     /** How many turns before a review's last one offer the reporting tool and the finishing tool alone. */
     static final int REPORT_CLOSING_TURNS = 5;
 
@@ -358,6 +721,13 @@ public final class FamiliarLoop {
     // dev gate on a labelled slice); a task given as a brief got no judge, and its runs measured one example at a time to the turn
     // limit — the 40-clip check ran in 2 of 15 runs, and those two were the runs that reached the bar (2026-09-30/10-01).
     private DoneCheck doneCheck;                       // null when the goal states no check
+    private boolean checkGiven = false;                // the check is the caller's (run --check): the one test the harness runs in this job
+    private long checkTimeoutSec = CHECK_TIMEOUT_SEC;  // the time limit of each run of the check
+    private String callerRules = "";                   // the standing rules of whoever gave the task (run --rules)
+    private List<String> withoutPrograms = List.of();  // programs the job's commands do not have (run --without)
+    private ArrayNode lastHistory;                     // the conversation as the loop holds it, for the hand-back and a later round
+    private Carried carried;                           // an earlier round of the same job, to go on from (run --continue)
+    private String followUp;                           // the next message of whoever gave the task, in that round
     private DoneCheck.Outcome lastCheck;               // the harness's latest run of it
     private volatile DoneCheck.Outcome freshCheck;     // a background run that has finished and is not yet in the record
     private volatile Thread checkThread;
@@ -650,9 +1020,11 @@ public final class FamiliarLoop {
         for (String n : names) {
             if (Deliverables.kind(n) != Deliverables.Kind.PROGRAM) continue;
             Path p = projectRoot.resolve(n);
-            try {
-                if (Files.isRegularFile(p)) { CRC32 sum = new CRC32(); byte[] text = Files.readAllBytes(p); sum.update(text); sb.append(n).append('=').append(text.length).append('#').append(Long.toHexString(sum.getValue())).append(';'); }
-            } catch (IOException e) { sb.append(n).append("=?;"); }
+            // by descent, no link followed out of the project, never more than the size seen (Descent): a pipe put at the name is no hold
+            if (!Descent.isFileIn(projectRoot, p)) continue;
+            byte[] text = Descent.readIn(projectRoot, p, Long.MAX_VALUE);
+            if (text == null) { sb.append(n).append("=?;"); continue; }
+            CRC32 sum = new CRC32(); sum.update(text); sb.append(n).append('=').append(text.length).append('#').append(Long.toHexString(sum.getValue())).append(';');
         }
         return sb.toString();
     }
@@ -680,13 +1052,12 @@ public final class FamiliarLoop {
         String script = prepareScript();
         if (script == null) return "-";   // a command that names no program of the project: run once
         Path p = projectRoot.resolve(script);
-        try {
-            if (!Files.isRegularFile(p)) return "";
-            CRC32 sum = new CRC32();
-            byte[] text = Files.readAllBytes(p);
-            sum.update(text);
-            return script + "=" + text.length + "#" + Long.toHexString(sum.getValue());
-        } catch (IOException e) { return ""; }
+        if (!Descent.isFileIn(projectRoot, p)) return "";
+        byte[] text = Descent.readIn(projectRoot, p, Long.MAX_VALUE);   // by descent, as programStamp
+        if (text == null) return "";
+        CRC32 sum = new CRC32();
+        sum.update(text);
+        return script + "=" + text.length + "#" + Long.toHexString(sum.getValue());
     }
 
     /** The prepare program is written and is not the one the harness last ran. */
@@ -708,7 +1079,7 @@ public final class FamiliarLoop {
         if (doneCheck == null || doneCheck.prepare == null) return null;
         if (prepareThread != null) return "running now";
         String script = prepareScript();
-        if (lastPrepare == null) return script != null && !Files.isRegularFile(projectRoot.resolve(script)) ? "`" + script + "` is not written yet" : "not run yet";
+        if (lastPrepare == null) return script != null && !Descent.isFileIn(projectRoot, projectRoot.resolve(script)) ? "`" + script + "` is not written yet" : "not run yet";
         return "last run by the harness, turn " + lastPrepare.turn() + " (" + lastPrepare.seconds() + " s): "
                 + (lastPrepare.exit() == 0 ? "exit 0" : lastPrepare.exit() == 124 ? "TIMED OUT" : "FAILED, exit " + lastPrepare.exit());
     }
@@ -716,6 +1087,7 @@ public final class FamiliarLoop {
     /** The command the harness runs: the declared one, with the interpreter the model itself last used for that script. */
     private String checkCommand() {
         String cmd = doneCheck.command;
+        if (checkGiven) return cmd;   // the caller's command, as written
         String script = checkScript();
         if (checkInterpreter != null && script != null) {
             cmd = cmd.replaceFirst("^(?:timeout\\s+\\S+\\s+)?" + INTERPRETER + "\\s+(?=" + Pattern.quote(script) + ")",
@@ -740,9 +1112,17 @@ public final class FamiliarLoop {
 
     /** Run the check now, in this thread, and judge it. */
     private DoneCheck.Outcome runDoneCheck(int turn) {
+        DoneCheck.Outcome o = judgedCheck(turn);
+        if (progress != null) progress.check(o.report());
+        return o;
+    }
+
+    private DoneCheck.Outcome judgedCheck(int turn) {
         Ran r = runForCheck(checkCommand());
         String text = r.text();
-        if (r.exit() == 124) text = "TIMED OUT after " + CHECK_TIMEOUT_SEC + " seconds (the harness's limit for this check, CODEZAIKU_CHECK_TIMEOUT_SEC); "
+        if (r.exit() == 124) text = checkGiven
+                ? "TIMED OUT after " + checkTimeoutSec + " seconds (the time limit given with the task for this check); nothing it printed counts.\n" + text
+                : "TIMED OUT after " + checkTimeoutSec + " seconds (the harness's limit for this check, CODEZAIKU_CHECK_TIMEOUT_SEC); "
                 + "nothing it printed counts. Make the check finish within that: cache what is expensive to compute, or use every core.\n" + text;
         return doneCheck.judge(r.exit(), text, r.seconds(), turn);
     }
@@ -757,8 +1137,8 @@ public final class FamiliarLoop {
         try {
             // the time limit through Timeout: macOS has no `timeout` (a bare `timeout N` there fails with 127, and every check read as failed
             // on the macOS run of the export suite, 2026-10-04); Timeout falls back to gtimeout, then perl's alarm
-            ProcessBuilder pb = Sandbox.in(projectRoot).shell(ProjectEnv.prelude(projectRoot) + "cd " + ProjectEnv.quote(projectRoot.toString())
-                    + " && " + Timeout.wrap((int) CHECK_TIMEOUT_SEC, cmd)).redirectErrorStream(true);
+            ProcessBuilder pb = Sandbox.in(projectRoot).shell(ProjectEnv.jobLine(projectRoot, "", true) + "cd " + ProjectEnv.quote(projectRoot.toString())
+                    + " && " + Timeout.wrap((int) checkTimeoutSec, cmd)).redirectErrorStream(true);
             pb.directory(projectRoot.toFile());
             Process p = pb.start();
             checkProcess = p;
@@ -767,7 +1147,7 @@ public final class FamiliarLoop {
                 int n;
                 while ((n = in.read(buf)) > 0) out.append(new String(buf, 0, n, StandardCharsets.UTF_8));
             }
-            exit = p.waitFor(CHECK_TIMEOUT_SEC + 30, TimeUnit.SECONDS) ? p.exitValue() : 124;
+            exit = p.waitFor(checkTimeoutSec + 30, TimeUnit.SECONDS) ? p.exitValue() : 124;
             if (exit == 124) p.destroyForcibly();
         } catch (IOException e) {
             out.append("the harness could not run it: ").append(e.getMessage());
@@ -783,6 +1163,7 @@ public final class FamiliarLoop {
 
     /** Start the prepare command in the background when its program is written, or has changed since it last ran. */
     private void maybeStartPrepare(int turn) {
+        if (planOnly) return;   // a plan only: the harness starts no command
         if (doneCheck == null || doneCheck.prepare == null || prepareThread != null || freshPrepare != null || checkThread != null || handOverMode) return;
         if (!prepareDue()) return;
         preparedStamp = prepareStamp();
@@ -806,7 +1187,7 @@ public final class FamiliarLoop {
         String script = prepareScript();
         String what = script == null ? "the command" : "`" + script + "`";
         history.addObject().put("role", "user").put("content", "PREPARE, run by the harness (started at turn " + p.turn() + ", took " + p.seconds() + " s): `"
-                + doneCheck.prepare + "` → " + (p.exit() == 124 ? "timed out after " + CHECK_TIMEOUT_SEC + " seconds" : "exit " + p.exit())
+                + doneCheck.prepare + "` → " + (p.exit() == 124 ? "timed out after " + checkTimeoutSec + " seconds" : "exit " + p.exit())
                 + "\nOutput (end):\n" + outputTail(p.output())
                 + (p.exit() == 0
                         ? "\n\nWhat it stored is on disk now. The check and your programs read it from there, and try a change against it in "
@@ -816,11 +1197,12 @@ public final class FamiliarLoop {
 
     /** Start the check in the background when a named program changed since it last ran; the outcome lands on a later turn. */
     private void maybeStartDoneCheck(int turn) {
+        if (planOnly) return;   // a plan only: the harness starts no command
         if (doneCheck == null || checkThread != null || freshCheck != null || handOverMode) return;
         if (prepareThread != null || freshPrepare != null || prepareDue()) return;   // the check reads what prepare stores
         if (turn - checkStartedTurn < CHECK_EVERY_TURNS) return;
         String script = checkScript();
-        if (script != null && !Files.isRegularFile(projectRoot.resolve(script))) return;
+        if (script != null && !Descent.isFileIn(projectRoot, projectRoot.resolve(script))) return;
         String stamp = programStamp();
         if (stamp.isEmpty() || stamp.equals(checkedStamp)) return;
         checkedStamp = stamp;
@@ -853,7 +1235,7 @@ public final class FamiliarLoop {
         if (script == null) return;
         int slash = script.lastIndexOf('/'), dot = script.lastIndexOf('.');
         String offered = script.substring(0, slash + 1) + "prepare" + script.substring(dot);
-        if (Files.exists(projectRoot.resolve(offered))) return;
+        if (Descent.lookIn(projectRoot, projectRoot.resolve(offered)) != null) return;
         String command = doneCheck.command.replaceFirst("^timeout\\s+\\S+\\s+", "");
         int at = command.indexOf(script);
         command = command.substring(0, at) + offered;   // the interpreter the check is run with, then the program; the check's own arguments are not carried over
@@ -868,7 +1250,7 @@ public final class FamiliarLoop {
         log.info("  ↳ done check (started turn {}, {} s): {}", o.turn(), o.seconds(), o.report());
         String note = "DONE CHECK, run by the harness (started at turn " + o.turn() + ", took " + o.seconds() + " s): " + o.report()
                 + "\nOutput (end):\n" + outputTail(o.output());
-        if (o.seconds() > checkSlowSec) {
+        if (o.seconds() > checkSlowSec && !checkGiven) {
             if (!o.passes() && doneCheck.prepare == null && !prepareOffered) offerPrepare(o);
             String script = prepareScript();
             note += "\n\nThis check took " + (o.seconds() / 60) + " minutes. A change is only measured when it runs, so make it fast: "
@@ -921,10 +1303,11 @@ public final class FamiliarLoop {
      * @return the message to send the model back with, or null to let the finish stand
      */
     private String settleDoneCheck(int turn) {
+        if (planOnly) return null;   // a plan only: the harness runs no check
         Thread pt = prepareThread;
         if (pt != null) {
             log.info("  ↳ task_done while prepare runs: waiting for it");
-            try { pt.join(TimeUnit.SECONDS.toMillis(CHECK_TIMEOUT_SEC + 60)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            try { pt.join(TimeUnit.SECONDS.toMillis(checkTimeoutSec + 60)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
         if (freshPrepare != null) {
             lastPrepare = freshPrepare;
@@ -934,7 +1317,7 @@ public final class FamiliarLoop {
         Thread t = checkThread;
         if (t != null) {
             log.info("  ↳ task_done while the done check runs: waiting for it");
-            try { t.join(TimeUnit.SECONDS.toMillis(CHECK_TIMEOUT_SEC + 60)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            try { t.join(TimeUnit.SECONDS.toMillis(checkTimeoutSec + 60)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
         if (freshCheck != null) {
             DoneCheck.Outcome o = freshCheck;
@@ -947,7 +1330,7 @@ public final class FamiliarLoop {
         String stamp = programStamp();
         if (lastCheck == null || !stamp.equals(lastCheckStamp)) {
             String script = checkScript();
-            if (script == null || Files.isRegularFile(projectRoot.resolve(script))) {
+            if (script == null || Descent.isFileIn(projectRoot, projectRoot.resolve(script))) {
                 if (prepareDue()) {
                     preparedStamp = prepareStamp();
                     log.info("  ↳ prepare run at task_done (turn {}): {}", turn, prepareCommand());
@@ -980,7 +1363,7 @@ public final class FamiliarLoop {
         if (!doneCheckBounced && turn < maxTurns) {
             doneCheckBounced = true;
             log.info("  ↳ task_done, but the done check does not pass → one bounce");
-            return "Before finishing: the harness ran the done check you declared, and it does not pass: " + lastCheck.report()
+            return "Before finishing: the harness ran the done check " + (checkGiven ? "given with the task" : "you declared") + ", and it does not pass: " + lastCheck.report()
                     + "\nOutput (end):\n" + outputTail(lastCheck.output())
                     + "\nContinue the work toward it, or call task_done again to hand over as it stands.";
         }
@@ -1039,7 +1422,7 @@ public final class FamiliarLoop {
         String script = checkScript();
         if (script != null) names.add(script);
         List<String> out = new ArrayList<>();
-        for (String n : names) if (Deliverables.kind(n) == Deliverables.Kind.PROGRAM && Files.isRegularFile(projectRoot.resolve(n))) out.add(n);
+        for (String n : names) if (Deliverables.kind(n) == Deliverables.Kind.PROGRAM && Descent.isFileIn(projectRoot, projectRoot.resolve(n))) out.add(n);
         return out;
     }
 
@@ -1094,6 +1477,7 @@ public final class FamiliarLoop {
     /** The project's own tests ran now and passed, with at least one counted when the runner counts: a suite that did not run
      *  verifies nothing, which is what keeps a last-turn claim on a project without tests from reading as done. */
     private boolean suiteRanAndPassed() {
+        if (planOnly) return false;   // a plan only: the harness runs no test, and nothing is verified
         ProjectTests.Verdict v = ProjectTests.verdict(projectRoot);
         return v.ran() && v.passed() && (!v.counted() || (v.passedCount() != null && v.passedCount() > 0));
     }
@@ -1149,7 +1533,7 @@ public final class FamiliarLoop {
         boolean reporter = false;
         for (JsonNode t : all) {
             String n = t.path("function").path("name").asText();
-            if (ReportFindingTool.NAME.equals(n)) { two.add(t); reporter = true; }
+            if (reportTool.equals(n)) { two.add(t); reporter = true; }
             else if (TaskDoneTool.NAME.equals(n)) two.add(t);
         }
         return reporter ? two : all;
@@ -1213,6 +1597,41 @@ public final class FamiliarLoop {
     }
 
     /**
+     * Texts of the project's files masked for a model as a tool's answer is masked before the model sees it ({@link Redactor}), and how
+     * many values were, for the one note a block of them ends with.
+     */
+    /** The tools whose {@code path} names the one file their answer quotes: their answer is masked by that file's kind ({@link Redactor#kindOf}). */
+    static final Set<String> FILE_TOOLS = Set.of("read_file", "write_file", "edit_file", "find_symbol", "replace_symbol");
+
+    static final class Masked {
+        private int count;
+        private final Set<String> rules = new LinkedHashSet<>();
+
+        String text(String raw) { return text(raw, Redactor.Kind.OTHER); }
+
+        /** {@code raw}, the text of a file of {@code kind} ({@link Redactor#kindOf}), masked. */
+        String text(String raw, Redactor.Kind kind) {
+            Redactor.Result r = Redactor.redact(raw, kind);
+            count += r.count();
+            rules.addAll(r.rules());
+            return r.text();
+        }
+
+        String note() { return new Redactor.Result("", count, List.copyOf(rules)).note(); }
+    }
+
+    /**
+     * The text of a file of the project for what a model is told of it: read by descent from the project's real path, no link followed
+     * out of it, never more than enough bytes for {@code chars} characters (all of it when negative) nor than its size when it was
+     * looked at ({@link Descent#textIn}), then masked ({@code m}). Null where it is not read (not there, not a plain file of the
+     * project's, not UTF-8, it did not open in time).
+     */
+    private String projectText(Path p, int chars, Masked m) {
+        String t = Descent.textIn(projectRoot, p, chars < 0 ? Long.MAX_VALUE : 3L * (chars + 1) + 4);
+        return t == null ? null : m.text(t, Redactor.kindOf(p.getFileName().toString()));
+    }
+
+    /**
      * The overseer's review at the verify step: the task, the plan, the files the run changed as they are now, and the check's
      * verdict; back comes the one thing that is wrong or missing, or DONE. The worker answers it as it answers the harness's own
      * findings; the harness's findings come first, since they are computed, and the overseer's is a judgement.
@@ -1220,16 +1639,18 @@ public final class FamiliarLoop {
     private String overseerReview() {
         if (overseer == null) return null;
         StringBuilder files = new StringBuilder(); int n = 0;
+        Masked masked = new Masked();
         for (String rel : filesChanged()) {
             String low = rel.toLowerCase(Locale.ROOT);
             if (!low.matches(".*\\.(py|js|ts|jsx|tsx|rs|go|java|kt|rb|md|txt|json|yaml|yml|toml|html|css|sh)$")) continue;
             if (++n > 8) { files.append("\n(and more files)\n"); break; }
-            try {
-                String text = Files.readString(projectRoot.resolve(rel));
-                if (text.length() > 2_500) text = text.substring(0, 2_500) + "\n…(cut)";
-                files.append("\n--- ").append(rel).append(" ---\n").append(text);
-            } catch (IOException e) { files.append("\n--- ").append(rel).append(" --- (unreadable)\n"); }
+            // by descent, no link followed out of the project, only as much as is shown (Descent); masked as a tool's answer is
+            String text = projectText(projectRoot.resolve(rel), 2_500, masked);
+            if (text == null) { files.append("\n--- ").append(rel).append(" --- (unreadable)\n"); continue; }
+            if (text.length() > 2_500) text = text.substring(0, 2_500) + "\n…(cut)";
+            files.append("\n--- ").append(rel).append(" ---\n").append(text);
         }
+        files.append(masked.note());
         String verdict = lastCheck == null ? "no declared check ran" : (lastCheck.passes() ? "the declared check passes" : "the declared check FAILS: " + (lastCheck.report() == null ? "" : lastCheck.report()));
         String g = goal == null ? "" : goal.length() > 3_000 ? goal.substring(0, 3_000) + "…" : goal;
         ArrayNode msgs = j.createArrayNode();
@@ -1242,6 +1663,7 @@ public final class FamiliarLoop {
                 + "\n\nTHE FILES THE RUN CHANGED, AS THEY ARE NOW:" + (files.length() == 0 ? " (none)" : files) + "\n\nThe one thing wrong or missing, or DONE:");
         String said;
         try { said = overseeing(() -> overseer.classify(msgs, 400)).strip(); }
+        catch (Ceiling.Reached e) { throw e; }
         catch (RuntimeException e) { log.info("  ↳ overseer review failed ({}); the verify step goes on without it", e.getMessage()); return null; }
         overseerReviews++;
         if (said.isEmpty() || said.toUpperCase(Locale.ROOT).startsWith("DONE")) { log.info("  ↳ overseer review {}: done", overseerReviews); overseerLastReview = ""; return null; }
@@ -1263,24 +1685,11 @@ public final class FamiliarLoop {
      */
     Set<String> filesChanged() {
         Set<String> out = new LinkedHashSet<>(filesTouched);
-        int[] seen = {0};
-        try {
-            Files.walkFileTree(projectRoot, new SimpleFileVisitor<>() {
-                @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes a) {
-                    String n = dir.getFileName() == null ? "" : dir.getFileName().toString();
-                    if (dir.equals(projectRoot)) return FileVisitResult.CONTINUE;
-                    if (n.equals(".git") || n.equals("node_modules") || n.equals(".venv") || n.equals("venv") || n.equals("__pycache__")
-                            || n.equals("build") || n.equals("target") || n.equals(".gradle") || n.equals(".pytest_cache") || n.endsWith(".cp-checkpoints")) return FileVisitResult.SKIP_SUBTREE;
-                    return ++seen[0] > TOUCH_SCAN_CAP ? FileVisitResult.TERMINATE : FileVisitResult.CONTINUE;
-                }
-                @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) {
-                    if (++seen[0] > TOUCH_SCAN_CAP) return FileVisitResult.TERMINATE;
-                    if (a.isRegularFile() && a.lastModifiedTime().toMillis() >= runStartedAt - 1_000) out.add(projectRoot.relativize(f).toString().replace('\\', '/'));
-                    return FileVisitResult.CONTINUE;
-                }
-                @Override public FileVisitResult visitFileFailed(Path f, IOException e) { return FileVisitResult.CONTINUE; }
-            });
-        } catch (IOException e) { /* the ledger alone, then */ }
+        Set<String> skip = Set.of(".git", "node_modules", ".venv", "venv", "__pycache__", "build", "target", ".gradle", ".pytest_cache");
+        // walked by descent on open folders, no link followed (Descent): the times are those of the project's own files
+        for (Descent.Entry e : Descent.walkIn(projectRoot, projectRoot, d -> { String n = d.getFileName().toString(); return skip.contains(n) || n.endsWith(".cp-checkpoints"); }, TOUCH_SCAN_CAP)) {
+            if (e.file() && e.modified() >= runStartedAt - 1_000) out.add(projectRoot.relativize(e.path()).toString().replace('\\', '/'));
+        }
         return out;
     }
     private static final int MAX_SELFVERIFY = 3;
@@ -1458,7 +1867,11 @@ public final class FamiliarLoop {
                 + "owns each writes a test for it."
                 + (reqs ? " Before the plan, list REQUIREMENTS: every distinct thing the task demands (features, qualities, tests, "
                         + "delivery artifacts), in the task's own words." : "")
-                + " After the plan, write the DONE CHECK: the one command that judges the work against what the task asks, and what "
+                + (checkGiven ? " The work is judged by the check whoever gave the task named: `" + doneCheck.command + "`, which must exit 0;"
+                        + " the harness runs it when you call task_done. Your whole reply is " + (reqs ? "the lists" : "the plan") + ", in this format:\n\n"
+                        + (reqs ? "REQUIREMENTS:\n1. <requirement>\n2. <requirement>\n\n" : "")
+                        + "PLAN:\n1. <step>\n2. <step>\n3. <step>\n\nFILES:\n- <path> — <what it holds>\n\nREVIEW FOCUS:\n- <a case the task implies>" : "")
+                + (checkGiven ? "" : " After the plan, write the DONE CHECK: the one command that judges the work against what the task asks, and what "
                 + "its output must show for the task to be done — one pass line for EVERY bound the task states (an error or score, "
                 + "a count or share that must be measured, a time or size limit; each as a name the command prints, then <, <=, >, >= "
                 + "or ==, then a number), or `pass: exit 0` for a task judged by its tests. The harness "
@@ -1470,7 +1883,7 @@ public final class FamiliarLoop {
                 + "program changes. Write `prepare: none` when the check has no such step."
                 + " Your whole reply is " + (reqs ? "the lists" : "the plan and the check") + ", in this format:\n\n"
                 + (reqs ? "REQUIREMENTS:\n1. <requirement>\n2. <requirement>\n\n" : "")
-                + "PLAN:\n1. <step>\n2. <step>\n3. <step>\n\nFILES:\n- <path> — <what it holds>\n\nREVIEW FOCUS:\n- <a case the task implies>\n\nDONE CHECK:\nrun: <command>\npass: <name> <op> <number>\nprepare: <command, or none>";
+                + "PLAN:\n1. <step>\n2. <step>\n3. <step>\n\nFILES:\n- <path> — <what it holds>\n\nREVIEW FOCUS:\n- <a case the task implies>\n\nDONE CHECK:\nrun: <command>\npass: <name> <op> <number>\nprepare: <command, or none>");
     }
 
     /**
@@ -1486,7 +1899,7 @@ public final class FamiliarLoop {
     private void planAhead() {
         ArrayNode pm = j.createArrayNode();
         pm.addObject().put("role", "system").put("content", planPrompt());
-        pm.addObject().put("role", "user").put("content", "THE TASK:\n" + goal + "\n\nThe project folder now:\n"
+        pm.addObject().put("role", "user").put("content", "THE TASK:\n" + goalShown() + "\n\nThe project folder now:\n"
                 + ProjectShape.render(projectRoot, PLAN_SHAPE_CHARS) + researchBlock()
                 + (researchNotes.isBlank() ? "" : "\n\nWhere the notes describe how a step is done — a library, a definition, a rule — the step "
                         + "says so in the notes' own terms, so that the work follows them.")
@@ -1495,6 +1908,7 @@ public final class FamiliarLoop {
         // own, and on a long task the worker churned to the turn cap trying to meet it (dedup 1 of 3 against 5 of 5, 2026-10-18).
         DriveClient planner = drive;
         String reply = planner.classify(pm, PLAN_MAX_TOKENS);
+        if (!reply.isBlank()) windowAfterAnswer();
         log.info("planning call without thinking: {} chars back ({} tokens); it began: {}", reply.length(), planner.lastCompletionTokens(), preview(reply));
         // Nothing came back (the server ran out of time): the same call once more, which now waits twice as long. A plan without
         // thinking is the one that reads: of three runs started together at a high thinking effort, the one whose no-thinking call
@@ -1515,6 +1929,8 @@ public final class FamiliarLoop {
                     reply = m.path("content").asText("");
                     thinking = m.path("reasoning_content").asText("");
                     break;
+                } catch (Ceiling.Reached e) {
+                    throw e;
                 } catch (RuntimeException e) {
                     if (attempt == 1) { log.info("the planning call failed ({}); asking once more", e.getMessage()); continue; }
                     log.info("the planning call failed again ({}); the run starts without a plan", e.getMessage());
@@ -1540,7 +1956,7 @@ public final class FamiliarLoop {
         StringBuilder steps = new StringBuilder();
         for (int i = 0; i < p.size(); i++) steps.append("\n  ").append(i + 1).append(". ").append(p.get(i));
         log.info("plan: {} steps{}{}", p.size(), fromThinking ? " (read from the model's thinking; the reply held none)" : "", steps);
-        if (coding) {
+        if (coding && !checkGiven) {
             doneCheck = DoneCheck.parse(reply);
             if (doneCheck == null) doneCheck = DoneCheck.parse(thinking);
             if (doneCheck != null) log.info("done check: `{}`, passes when {}{}", doneCheck.command,
@@ -1598,13 +2014,18 @@ public final class FamiliarLoop {
         }
     }
 
-    /** Type/scope-check a just-edited file via the language server; "" if unavailable/clean. */
+    /**
+     * Type/scope-check a just-edited file via the language server; "" if unavailable/clean. The file is read by descent, no link
+     * followed out of the project ({@link Descent#textIn}); what comes back quotes the file, so it is masked as a tool's answer is.
+     */
     private String lspCheck(String rel) {
         if (lsp == null || rel == null || rel.isBlank()) return "";
         try {
             Path f = projectRoot.resolve(rel);
-            if (!Files.isRegularFile(f)) return "";
-            return lsp.check(f, Files.readString(f));
+            String text = Descent.textIn(projectRoot, f, Long.MAX_VALUE);
+            if (text == null) return "";
+            Redactor.Result red = Redactor.redact(lsp.check(f, text), f.getFileName().toString());
+            return red.text() + red.note();
         } catch (Exception e) {
             return "";
         }
@@ -1633,12 +2054,12 @@ public final class FamiliarLoop {
         if (cdBase != null && !cdBase.isEmpty()) cands.add(cdBase + "/" + token);
         cands.add(token);
         for (String c : cands) {
-            try { if (Files.isRegularFile(projectRoot.resolve(c))) return c; } catch (Exception ignored) { }
+            try { if (Descent.isFileIn(projectRoot, projectRoot.resolve(c))) return c; } catch (Exception ignored) { }
         }
         String tail = token.contains("/") ? token.substring(token.lastIndexOf('/') + 1) : token;
         for (String fm : filesModified) {
             if (fm.equals(token) || fm.endsWith("/" + token) || token.endsWith(fm) || fm.endsWith("/" + tail)) {
-                try { if (Files.isRegularFile(projectRoot.resolve(fm))) return fm; } catch (Exception ignored) { }
+                try { if (Descent.isFileIn(projectRoot, projectRoot.resolve(fm))) return fm; } catch (Exception ignored) { }
             }
         }
         return null;
@@ -1694,14 +2115,13 @@ public final class FamiliarLoop {
         for (String rel : mods) {
             if (out.size() >= max) break;
             if (!rel.matches(".*\\.(py|js|ts|jsx|tsx|java|go|rs|gd)$")) continue;
-            try {
-                Path p = projectRoot.resolve(rel);
-                if (Files.isRegularFile(p) && Files.size(p) < 60_000) {
-                    out.add(new Localizer.FileCtx(rel, Files.readString(p)));
-                }
-            } catch (Exception ignored) {
-                // unreadable / vanished → skip
-            }
+            // by descent, no link followed out of the project (Descent); masked as a tool's answer is; unreadable / vanished → skip
+            Path p = projectRoot.resolve(rel);
+            BasicFileAttributes a = Descent.lookIn(projectRoot, p);
+            if (a == null || !a.isRegularFile() || a.size() >= 60_000) continue;
+            Masked m = new Masked();
+            String text = projectText(p, -1, m);
+            if (text != null) out.add(new Localizer.FileCtx(rel, text + m.note()));
         }
         return out;
     }
@@ -1713,8 +2133,9 @@ public final class FamiliarLoop {
      *  The data is the ground truth for the format. General for any data/format-sensitive task. */
     private List<Localizer.FileCtx> dataSamples(int maxFiles, int linesPerFile) {
         List<Localizer.FileCtx> out = new ArrayList<>();
-        try (Stream<Path> w = Files.walk(projectRoot, 6)) {
-            List<Path> files = w.filter(Files::isRegularFile)
+        // listed and read by descent, no link followed (Descent): a data file is one of the project's own; masked as a tool's answer is
+        try (Stream<Path> w = Descent.filesIn(projectRoot, projectRoot, d -> false, 6, Integer.MAX_VALUE).stream()) {
+            List<Path> files = w
                     .filter(p -> {
                         String n = p.getFileName().toString().toLowerCase();
                         return (n.endsWith(".jsonl") || n.endsWith(".csv"))
@@ -1727,16 +2148,17 @@ public final class FamiliarLoop {
                             !a.getFileName().toString().toLowerCase().startsWith("train")))
                     .limit(maxFiles).collect(Collectors.toList());
             for (Path p : files) {
-                try (Stream<String> s = Files.lines(p)) {
-                    String sample = s.filter(l -> !l.isBlank()).limit(linesPerFile)
-                            .map(l -> l.length() > 700 ? l.substring(0, 700) + "…" : l)
-                            .collect(Collectors.joining("\n"));
-                    if (!sample.isBlank())
-                        out.add(new Localizer.FileCtx(projectRoot.relativize(p)
-                                + "  (TRAINING/INPUT DATA SAMPLE — your inference must replay THIS exact format and "
-                                + "system prompt; an off-format prompt makes a tuned model emit unparseable output)",
-                                sample));
-                } catch (Exception ignore) { /* skip */ }
+                Masked m = new Masked();
+                List<String> lines = projectLines(p, linesPerFile);
+                if (lines == null) continue;
+                String sample = lines.stream()
+                        .map(l -> l.length() > 700 ? l.substring(0, 700) + "…" : l)
+                        .collect(Collectors.joining("\n"));
+                if (!sample.isBlank())
+                    out.add(new Localizer.FileCtx(projectRoot.relativize(p)
+                            + "  (TRAINING/INPUT DATA SAMPLE — your inference must replay THIS exact format and "
+                            + "system prompt; an off-format prompt makes a tuned model emit unparseable output)",
+                            m.text(sample) + m.note()));
             }
         } catch (Exception ignore) { /* unreadable */ }
         return out;
@@ -1797,8 +2219,13 @@ public final class FamiliarLoop {
             if (Files.exists(cp)) return cp.toAbsolutePath().toString();
             Files.createDirectories(cp);
             pruneOldRuns(runRoot.getParent(), runRoot, KEEP_RUNS);
-            try (Stream<Path> w = Files.walk(projectRoot)) {
-                w.filter(Files::isRegularFile).forEach(p -> {
+            // the project's files are listed and read by descent on open folders, no link followed (Descent): the snapshot holds the
+            // project's own plain files, whatever a command swaps in on the way. A link is left out: it is copied by content otherwise,
+            // by this program, which no sandbox confines, so a link to a file outside the project put that file's content in the
+            // snapshot, and a restore wrote it into the project
+            List<String> notCopied = new ArrayList<>();
+            try (Stream<Path> w = Descent.filesIn(projectRoot, projectRoot, d -> false, Integer.MAX_VALUE, Integer.MAX_VALUE).stream()) {
+                w.forEach(p -> {
                     String rel = projectRoot.relativize(p).toString();
                     if (rel.contains("build/") || rel.contains("node_modules/") || rel.contains(".venv/")
                             || rel.contains("__pycache__/") || rel.contains(".git/") || rel.contains(".cp-checkpoints"))
@@ -1812,10 +2239,17 @@ public final class FamiliarLoop {
                     try {
                         Path d = cp.resolve(rel);
                         Files.createDirectories(d.getParent());
-                        Files.copy(p, d, StandardCopyOption.REPLACE_EXISTING);
-                    } catch (Exception ignore) { /* skip one file */ }
+                        if (!noLinkOnTheWay(cp, d)) return;   // the snapshot's own folders hold no link: nothing is written through one
+                        // a stream from the project's file, by descent, no link on the way nor at the name, to the snapshot's own (Descent)
+                        Descent.copyOut(projectRoot, p, d, true);
+                    } catch (Exception e) {
+                        notCopied.add(rel + " (" + e.getMessage() + ")");   // said, never an empty copy in silence
+                    }
                 });
             }
+            if (!notCopied.isEmpty())
+                said("the checkpoint of round " + round + " does not hold " + notCopied.size() + " file(s) that could not be read: "
+                        + String.join("; ", notCopied.size() > 5 ? notCopied.subList(0, 5) : notCopied) + (notCopied.size() > 5 ? "; …" : ""));
             return cp.toAbsolutePath().toString();
         } catch (Exception e) {
             return null;
@@ -1932,8 +2366,9 @@ public final class FamiliarLoop {
             Path probe = Path.of(devAnswersPath).getParent().resolve("artifact_probe.py");
             if (!Files.exists(probe)) return null;
             // the fixture's own script, read from beside the answers: that folder is open to this one command, not to the model's
-            ProcessBuilder pb = Sandbox.in(projectRoot).read(probe.toAbsolutePath().getParent())
-                    .shell("timeout 240 python3 " + probe.toAbsolutePath() + " " + projectRoot.toAbsolutePath());
+            // in the job's name as every other command of it: the project's environment and the programs the job is without come first
+            ProcessBuilder pb = Sandbox.in(projectRoot).read(probe.toAbsolutePath().getParent()).shell(ProjectEnv.jobLine(projectRoot,
+                    Timeout.wrap(240, "python3 " + ProjectEnv.quote(probe.toAbsolutePath().toString()) + " " + ProjectEnv.quote(projectRoot.toAbsolutePath().toString())), true));
             if (cpuOnly) pb.environment().put("CUDA_VISIBLE_DEVICES", ""); // mid-run: never contend with training
             pb.directory(projectRoot.toFile());
             pb.redirectErrorStream(true);
@@ -1957,7 +2392,8 @@ public final class FamiliarLoop {
         if (dir == null) return null;
         try {
             Path st = dir.resolve("adapter_model.safetensors");
-            return st + "|" + Files.getLastModifiedTime(st).toMillis() + "|" + Files.size(st);
+            BasicFileAttributes a = Descent.lookIn(projectRoot, st);   // by descent, no link followed out of the project
+            return a == null ? null : st + "|" + a.lastModifiedTime().toMillis() + "|" + a.size();
         } catch (Exception e) {
             return null;
         }
@@ -1966,10 +2402,11 @@ public final class FamiliarLoop {
     /** The directory holding the agent's saved LoRA adapter (adapter_config.json + adapter_model.safetensors),
      *  excluding training-checkpoint subdirs and our own best-snapshot sidecar. Null if none saved yet. */
     private Path artifactDir() {
-        try (Stream<Path> s = Files.walk(projectRoot.resolve("output"), 6)) {
+        // walked by descent, no link followed (Descent)
+        try (Stream<Path> s = Descent.walkIn(projectRoot, projectRoot.resolve("output"), d -> false, 6, Integer.MAX_VALUE).stream().map(Descent.Entry::path)) {
             return s.filter(p -> p.getFileName().toString().equals("adapter_config.json"))
                     .map(Path::getParent)
-                    .filter(p -> Files.exists(p.resolve("adapter_model.safetensors")))
+                    .filter(p -> Descent.lookIn(projectRoot, p.resolve("adapter_model.safetensors")) != null)
                     .filter(p -> !p.toString().contains("checkpoint-") && !p.toString().contains(".cp-best-artifact"))
                     .findFirst().orElse(null);
         } catch (Exception e) {
@@ -1995,29 +2432,50 @@ public final class FamiliarLoop {
         Path dir = artifactDir();
         if (dir == null) return;
         try {
-            copyDirReplacing(dir, projectRoot.resolve(".cp-best-artifact"));
+            String notWhole = ArtifactCopies.snapshot(projectRoot, dir, projectRoot.resolve(".cp-best-artifact"));
+            if (notWhole != null) {   // not whole: not the best, and the best snapshot before it is as it was
+                said("the artifact's snapshot at artifact-score " + String.format("%.3f", score) + " was not kept: " + notWhole + "; "
+                        + (bestArtifactRel == null ? "no best is kept" : "the best stays the one at " + String.format("%.3f", bestScore)));
+                return;
+            }
             bestScore = score;
             bestArtifactRel = projectRoot.relativize(dir).toString();
             log.info("  ↳ artifact keep-best: snapshot at artifact-score {} ({})", String.format("%.3f", score), bestArtifactRel);
-        } catch (Exception ignore) { /* best-effort; never break the run */ }
+        } catch (Exception e) {
+            said("the artifact's snapshot at artifact-score " + String.format("%.3f", score) + " was not kept: " + e.getMessage());
+        }
     }
 
     /** At run end: if the CURRENT on-disk adapter scores worse than the best we snapshotted, restore the best — so the
      *  external grader sees the run's BEST adapter, not whatever the agent last overwrote. Both scores are harness-
      *  computed on the actual artifacts (artifact_score.py), so no dev_predictions staleness. */
     private void restoreBestArtifact() {
-        if (bestArtifactRel == null || bestScore < 0) return;
+        if (bestArtifactRel == null || bestScore < 0 || planOnly) return;
         try {
             double cur = scoreArtifact();     // score the artifact currently on disk (may be a thrashed-worse one)
             if (cur >= bestScore - 1e-9) return;  // current is as-good-or-better; keep it
             Path snap = projectRoot.resolve(".cp-best-artifact");
             Path dest = projectRoot.resolve(bestArtifactRel);
-            if (!Files.isDirectory(snap)) return;
-            copyDirReplacing(snap, dest);
+            if (!Descent.isFolderIn(projectRoot, snap)) return;
+            String notWhole = ArtifactCopies.restore(projectRoot, snap, dest);
+            if (notWhole != null) { said("the best artifact (score " + String.format("%.3f", bestScore) + ") was not put back in " + bestArtifactRel + ": " + notWhole); return; }
             log.info("  ↳ artifact keep-best: RESTORED best adapter (score {} > current {})",
                     String.format("%.3f", bestScore), String.format("%.3f", cur));
-        } catch (Exception ignore) { }
+        } catch (Exception e) {
+            said("the best artifact (score " + String.format("%.3f", bestScore) + ") was not put back in " + bestArtifactRel + ": " + e.getMessage());
+        }
     }
+
+    /** What the loop's own copies could not do (a checkpoint, the keep-best artifact): said in the job's log, and kept for the run's document. */
+    private final List<String> copyNotes = new CopyOnWriteArrayList<>();
+
+    private void said(String sentence) {
+        log.warn(sentence);
+        copyNotes.add(sentence);
+    }
+
+    /** The sentences of {@link #said}: what a copy of the loop's own could not do. For the run's document ("copies"); empty when nothing. */
+    public List<String> copyNotes() { return List.copyOf(copyNotes); }
 
     /** Run the fixture's grader/artifact_score.py (next to dev_answers) on the on-disk artifact: it loads the adapter
      *  exactly as the verifier will, runs the HIDDEN dev set, and prints a single float 0..1 (the last float on stdout
@@ -2026,8 +2484,9 @@ public final class FamiliarLoop {
         try {
             Path scorer = Path.of(devAnswersPath).getParent().resolve("artifact_score.py");
             if (!Files.exists(scorer)) return -1;
-            ProcessBuilder pb = Sandbox.in(projectRoot).read(scorer.toAbsolutePath().getParent())
-                    .shell("timeout 300 python3 " + scorer.toAbsolutePath() + " " + projectRoot.toAbsolutePath());
+            // in the job's name as every other command of it: the project's environment and the programs the job is without come first
+            ProcessBuilder pb = Sandbox.in(projectRoot).read(scorer.toAbsolutePath().getParent()).shell(ProjectEnv.jobLine(projectRoot,
+                    Timeout.wrap(300, "python3 " + ProjectEnv.quote(scorer.toAbsolutePath().toString()) + " " + ProjectEnv.quote(projectRoot.toAbsolutePath().toString())), true));
             pb.environment().put("CUDA_VISIBLE_DEVICES", "");   // CPU: a 0.5B on ~20 dev rows is seconds, no GPU contention
             pb.directory(projectRoot.toFile());
             pb.redirectErrorStream(true);
@@ -2042,23 +2501,6 @@ public final class FamiliarLoop {
             return last;
         } catch (Exception e) {
             return -1;
-        }
-    }
-
-    private void copyDirReplacing(Path src, Path dst) throws IOException {
-        if (Files.exists(dst)) {
-            try (Stream<Path> w = Files.walk(dst)) {
-                w.sorted(Comparator.reverseOrder()).forEach(p -> { try { Files.delete(p); } catch (Exception ignore) {} });
-            }
-        }
-        Files.createDirectories(dst);
-        try (Stream<Path> w = Files.walk(src)) {
-            for (Path p : (Iterable<Path>) w::iterator) {
-                Path rel = src.relativize(p);
-                Path target = dst.resolve(rel.toString());
-                if (Files.isDirectory(p)) Files.createDirectories(target);
-                else { Files.createDirectories(target.getParent()); Files.copy(p, target, StandardCopyOption.REPLACE_EXISTING); }
-            }
         }
     }
 
@@ -2120,14 +2562,26 @@ public final class FamiliarLoop {
                 }
             }
             if (p == null) return "(no output file found)";
-            try (Stream<String> s = Files.lines(p)) {
-                return s.filter(l -> !l.isBlank()).limit(3)
-                        .map(l -> l.length() > 400 ? l.substring(0, 400) + "…" : l)
-                        .collect(Collectors.joining("\n"));
-            }
+            List<String> lines = projectLines(p, 3);   // by descent; masked as a tool's answer is
+            if (lines == null) return "";
+            Masked m = new Masked();
+            return m.text(lines.stream().map(l -> l.length() > 400 ? l.substring(0, 400) + "…" : l).collect(Collectors.joining("\n"))) + m.note();
         } catch (Exception e) {
             return "";
         }
+    }
+
+    /**
+     * The first {@code most} lines of a file of the project that are not blank, read as a stream by descent, no link followed out of
+     * the project, never past the size it had when it was looked at ({@link Descent#streamIn}); text that is not UTF-8 refused as
+     * {@code Files.lines} refuses it. Null where it is not read.
+     */
+    private List<String> projectLines(Path p, long most) {
+        return Descent.streamIn(projectRoot, p, in -> {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()))) {
+                return r.lines().filter(l -> !l.isBlank()).limit(most).collect(Collectors.toList());
+            }
+        });
     }
 
     /** "Broken ratio" of the deliverable (0..1, higher = worse), or -1 if no deliverable yet. PREFERS the real
@@ -2151,10 +2605,8 @@ public final class FamiliarLoop {
                 }
             }
             if (f == null) return -1;
-            List<String> lines;
-            try (Stream<String> s = Files.lines(f)) {
-                lines = s.filter(l -> !l.isBlank()).limit(500).collect(Collectors.toList());
-            }
+            List<String> lines = projectLines(f, 500);   // by descent
+            if (lines == null) return -1;
             if (lines.isEmpty()) return 1.0;
             int broken = 0;
             for (String l : lines) {
@@ -2178,28 +2630,51 @@ public final class FamiliarLoop {
      *  on-disk state does NOT pass, restore the green snapshot -- so a post-task_done self-verify thrash cannot ship a
      *  broken end-state over a solved one. Ground-truth = the test suite, not model self-judgment. */
     private void restoreBestGreen() {
-        if (bestGreenCheckpoint == null) return;
+        if (bestGreenCheckpoint == null || checkGiven || planOnly) return;   // a plan only: no test runs, nothing is put back
         if (ProjectTests.testsGreen(projectRoot)) return; // current state already green
         if (restoreCheckpoint(bestGreenCheckpoint))
             log.info("  keep-best-green RESTORE at exit: current state regressed (red) -> restored green snapshot from turn {}", bestGreenTurn);
     }
 
+    /** A plain file (not a link) beneath {@code base}, with no link on the way from {@code base} to it. */
+    static boolean plainFileWithin(Path base, Path p) {
+        return Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) && noLinkOnTheWay(base, p);
+    }
+
+    /** No folder or file from {@code base} (not included) down to {@code p} is a symbolic link; {@code p} lies beneath {@code base}. */
+    static boolean noLinkOnTheWay(Path base, Path p) {
+        Path b = base.toAbsolutePath().normalize(), q = p.toAbsolutePath().normalize();
+        if (!q.startsWith(b) || q.equals(b)) return false;
+        for (Path at = q; at != null && !at.equals(b); at = at.getParent()) if (Files.isSymbolicLink(at)) return false;
+        return true;
+    }
+
     private boolean restoreCheckpoint(String cpPath) {
+        if (planOnly) return false;   // a plan only: the harness writes nothing into the project
         if (cpPath == null) return false;
         try {
             Path cp = Path.of(cpPath);
-            if (!Files.isDirectory(cp)) return false;
+            if (!Files.isDirectory(cp, LinkOption.NOFOLLOW_LINKS)) return false;   // a snapshot folder that is a link is not ours
             boolean[] any = {false};
+            List<String> notPut = new ArrayList<>();
             try (Stream<Path> w = Files.walk(cp)) {
-                w.filter(Files::isRegularFile).forEach(p -> {
+                // only plain files of the snapshot, written into the project only where no link stands on the way: a restore never
+                // writes through a link, never follows one planted in the snapshot, and leaves a link in the project as it is
+                w.filter(p -> plainFileWithin(cp, p)).forEach(p -> {
+                    Path d = projectRoot.resolve(cp.relativize(p).toString()).normalize();
+                    if (!d.startsWith(projectRoot)) return;
                     try {
-                        Path d = projectRoot.resolve(cp.relativize(p).toString());
-                        Files.createDirectories(d.getParent());
-                        Files.copy(p, d, StandardCopyOption.REPLACE_EXISTING);
+                        // a stream from the snapshot's own file, by descent, written only where no link stands on the way nor at the name
+                        Descent.copyBack(p, projectRoot, d, true);
                         any[0] = true;
-                    } catch (Exception ignore) { /* skip one file */ }
+                    } catch (Exception e) {
+                        notPut.add(projectRoot.relativize(d) + " (" + e.getMessage() + ")");
+                    }
                 });
             }
+            if (!notPut.isEmpty())
+                said("the checkpoint could not put back " + notPut.size() + " file(s), left as they are: "
+                        + String.join("; ", notPut.size() > 5 ? notPut.subList(0, 5) : notPut) + (notPut.size() > 5 ? "; …" : ""));
             return any[0];
         } catch (Exception e) {
             return false;
@@ -2244,38 +2719,35 @@ public final class FamiliarLoop {
         }
     }
 
-    /** First regular file with this name anywhere under the project (model often nests output/X/output/X/…). */
+    /**
+     * First regular file with this name anywhere under the project (model often nests output/X/output/X/…): walked by descent on open
+     * folders, no link followed, in name order (Descent).
+     */
     private Path findFileByName(String name) {
-        try (Stream<Path> w = Files.walk(projectRoot)) {
-            return w.filter(Files::isRegularFile)
-                    .filter(p -> p.getFileName().toString().equalsIgnoreCase(name))
-                    .filter(p -> { String s = projectRoot.relativize(p).toString();
-                        return !s.contains(".cp-checkpoints") && !s.contains("/data/") && !s.startsWith("data/"); })
-                    .findFirst().orElse(null);
-        } catch (Exception e) {
-            return null;
-        }
+        return Descent.filesIn(projectRoot, projectRoot, d -> false, Integer.MAX_VALUE, Integer.MAX_VALUE).stream()
+                .filter(p -> p.getFileName().toString().equalsIgnoreCase(name))
+                .filter(p -> { String s = projectRoot.relativize(p).toString();
+                    return !s.contains(".cp-checkpoints") && !s.contains("/data/") && !s.startsWith("data/"); })
+                .findFirst().orElse(null);
     }
 
+    /** The lines of a file of the project that are not blank, counted as a stream by descent (Descent); -1 where it is not read. */
     private long countLines(Path p) {
-        try (Stream<String> s = Files.lines(p)) {
-            return s.filter(l -> !l.isBlank()).count();
-        } catch (Exception e) {
-            return -1;
-        }
+        Long n = Descent.streamIn(projectRoot, p, in -> {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()))) {
+                return r.lines().filter(l -> !l.isBlank()).count();
+            }
+        });
+        return n == null ? -1 : n;
     }
 
     /** Best-effort count of held-out inputs: a data file named like test_inputs/inputs/queries/holdout. */
     private long expectedInputCount() {
-        try (Stream<Path> w = Files.walk(projectRoot)) {
-            Path in = w.filter(Files::isRegularFile)
-                    .filter(p -> p.getFileName().toString().toLowerCase()
-                            .matches("(test_inputs|test_input|inputs|queries|holdout)\\.(jsonl|csv|tsv)"))
-                    .findFirst().orElse(null);
-            return in == null ? -1 : countLines(in);
-        } catch (Exception e) {
-            return -1;
-        }
+        Path in = Descent.filesIn(projectRoot, projectRoot, d -> false, Integer.MAX_VALUE, Integer.MAX_VALUE).stream()
+                .filter(p -> p.getFileName().toString().toLowerCase()
+                        .matches("(test_inputs|test_input|inputs|queries|holdout)\\.(jsonl|csv|tsv)"))
+                .findFirst().orElse(null);
+        return in == null ? -1 : countLines(in);
     }
 
     /** OBJECTIVE val-metric detector (AIDE: the agent must PRINT a metric on held-out data). Did this run output
@@ -2387,14 +2859,16 @@ public final class FamiliarLoop {
             for (String touched : filesTouched) {
                 Path p;
                 try { p = projectRoot.resolve(touched).normalize(); } catch (Exception e) { continue; }
-                if (!p.startsWith(projectRoot) || !Files.isRegularFile(p)) continue;
+                if (!p.startsWith(projectRoot) || !Descent.isFileIn(projectRoot, p)) continue;
                 String rel = projectRoot.relativize(p).toString().toLowerCase();
                 if (rel.contains("test")) continue;
                 if (p.getFileName().toString().matches(".*\\.(py|js|ts|jsx|tsx|rs|go|java|kt|rb)$")) srcs.add(p);
             }
             for (Path p : srcs) {
                 String code;
-                try { code = Files.readString(p).toLowerCase(); } catch (Exception e) { continue; }
+                code = Descent.textIn(projectRoot, p, Long.MAX_VALUE);   // by descent; only a finding that names the file comes of it
+                if (code == null) continue;
+                code = code.toLowerCase();
                 String rel = projectRoot.relativize(p).toString();
                 if (strong.matcher(code).find())
                     return "Your code in `" + rel + "` appears to FAKE the real work — it says it simulates / is a "
@@ -2455,13 +2929,24 @@ public final class FamiliarLoop {
     }
 
     /** Index {id,...} JSONL rows by their "id" (as text). */
+    /**
+     * The fixture's answers are read by their path (the person names them, outside the project); the model's predictions, a file of the
+     * project, as a stream by descent, no link followed out of it, never past the size it had when it was looked at (Descent).
+     */
     private Map<String, JsonNode> indexById(Path p) {
         Map<String, JsonNode> m = new HashMap<>();
-        try (Stream<String> s = Files.lines(p)) {
-            s.filter(l -> !l.isBlank()).forEach(l -> {
-                try { JsonNode n = j.readTree(l); if (n.has("id")) m.put(n.get("id").asText(), n); }
-                catch (Exception ignore) { /* skip bad line */ }
-            });
+        Descent.Reading<Boolean> rows = in -> {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()))) {
+                r.lines().filter(l -> !l.isBlank()).forEach(l -> {
+                    try { JsonNode n = j.readTree(l); if (n.has("id")) m.put(n.get("id").asText(), n); }
+                    catch (Exception ignore) { /* skip bad line */ }
+                });
+            }
+            return true;
+        };
+        try {
+            if (p.toAbsolutePath().normalize().startsWith(projectRoot)) Descent.streamIn(projectRoot, p, rows);
+            else try (InputStream in = Files.newInputStream(p)) { rows.from(in); }
         } catch (Exception ignore) { /* unreadable */ }
         return m;
     }
@@ -2744,7 +3229,8 @@ public final class FamiliarLoop {
         this.specReqs = extractStructuredReqs(goal); // layer 1: mechanical, when the goal has structure
         this.proactiveIdioms = computeProactiveIdioms();
         this.wiringSketch = computeWiringSketch();
-        this.nctx = drive.contextWindow();
+        this.nctx = drive.contextWindowForJob();
+        this.windowAssumedAtStart = drive.contextWindowAssumed();
         this.j = drive.json();
         this.memory = new FamiliarMemory(this.projectRoot);
         this.maintenanceProject = computePreexistingCodebase();
@@ -2771,14 +3257,15 @@ public final class FamiliarLoop {
         int files = 0; long bytes = 0;
         // Runs in the constructor, so on every chat turn: bounded, and never into hidden directories (see TreeWalk).
         try {
-            for (Path p : TreeWalk.files(projectRoot, Set.of(".venv", "venv", "node_modules", "target", "build", ".git", "__pycache__", "dist"), 20_000)) {
+            for (Descent.Entry e : TreeWalk.walk(projectRoot, projectRoot, Set.of(".venv", "venv", "node_modules", "target", "build", ".git", "__pycache__", "dist"), 20_000)) {
+                if (!e.file()) continue;   // by descent, no link followed: sizes of the project's own files (TreeWalk)
+                Path p = e.path();
                 String rel = projectRoot.relativize(p).toString().replace('\\','/');
                 if (rel.contains("test") || rel.endsWith("__init__.py")) continue;   // exclude tests + trivial pkg markers
                 String name = p.getFileName().toString();
                 int dot = name.lastIndexOf('.'); if (dot < 0) continue;
                 if (!SOURCE_EXTS.contains(name.substring(dot + 1).toLowerCase())) continue;
-                long sz;
-                try { sz = Files.size(p); } catch (Exception e) { continue; }
+                long sz = e.size();
                 if (sz < 60) continue;                          // skip empty/skeleton stubs
                 files++; bytes += sz;
             }
@@ -2827,6 +3314,29 @@ public final class FamiliarLoop {
                 + "every served value must be DERIVED by running these stages on the real input, NEVER a "
                 + "hardcoded sample):\n" + sketch.strip() + "\n";
     }
+
+    /**
+     * An assumed window is not final: a server that loads its model on demand (llama-swap, which `codezaiku model serve install` sets
+     * up) may report nothing when the loop begins and its true window once a call has loaded the model. After the first call of the
+     * drive that answered, the window is asked again, once; a reported one is taken for the rest of the job. A window a server reported
+     * or the setting gave is never asked again.
+     */
+    private void windowAfterAnswer() {
+        if (!windowAssumedAtStart || windowAskedAgain) return;
+        windowAskedAgain = true;
+        int was = nctx, n;
+        try { n = drive.contextWindowForJob(); } catch (RuntimeException e) { return; }
+        if (!drive.contextWindowAssumed() && n > 0) {
+            nctx = n;
+            windowLearned = true;
+            log.info("context window {} (asked again once the model server had answered; {} had been assumed at the start)", n, was);
+        } else {
+            log.info("context window: still not reported once the model server had answered; {} stays assumed for this job", was);
+        }
+    }
+
+    /** The window this job ran its whole length on without any server reporting it; 0 when one was reported or set. */
+    public int assumedWindow() { return windowAssumedAtStart && !windowLearned ? nctx : 0; }
 
     /** A task with many concerns benefits from a plan anchor. Detect it from the goal. */
     private static boolean isMultiConcern(String goal) {
@@ -2897,12 +3407,22 @@ public final class FamiliarLoop {
     }
 
     private Result runInJob() {
+        try {
+            return turns();
+        } catch (Ceiling.Reached e) {
+            // the next call could have taken the run past the ceiling its caller set (run --max-usd): it was not made, and the run ends here
+            log.info("  ↳ stopped at the run's ceiling, turn {}: {}", turnNow, e.getMessage());
+            return new Result(false, ResultDocument.CEILING_REACHED + " " + e.getMessage(), turnNow);
+        }
+    }
+
+    private Result turns() {
         ArrayNode toolSchemas = tools.toolsArray(j);
         if (coding) {
             deliverables = Deliverables.of(goal, projectRoot);
             if (!deliverables.isEmpty()) log.info("files the goal names, to write: {}", String.join(", ", deliverables.names()));
         }
-        if (multiConcern) {
+        if (multiConcern && carried == null) {   // a later round keeps the plan it has
             if (coding && !chatMode) researchFirst();
             planAhead();
         }
@@ -2910,6 +3430,12 @@ public final class FamiliarLoop {
         // The growing conversation: the action/observation transcript. The pinned ground truth
         // (instructions + current shape + goal) is regenerated into a fresh system message each turn.
         ArrayNode history = j.createArrayNode();
+        lastHistory = history;
+        if (carried != null) {
+            // A later round of the same job: the conversation as the earlier round left it, then the follow-up of whoever gave the task.
+            history.addAll(closeOpenCalls(carried.history().deepCopy()));
+            history.addObject().put("role", "user").put("content", followUp + noCommitNote());
+        } else
         // The kickoff names what finishing MEANS, and that differs by deliverable. The coding form
         // says "met and verified (build + tests pass)" — for a conversational turn that goal can
         // never be met by talking, so a model told to work toward it concludes it must implement.
@@ -2930,14 +3456,15 @@ public final class FamiliarLoop {
                           + "reply as a question — asking and finishing the turn IS completing it."
                         : "Begin. Work toward the goal using the tools. When it is met, call task_done with "
                           + "the real results of your last run."
-                          + (multiConcern ? planKickoff() : ""));
+                          + (multiConcern ? planKickoff() : "")
+                          + withoutNote());
 
         try {
         for (int turn = 1; turn <= maxTurns + epilogueTurns; turn++) {
             turnNow = turn;
             // THE OVERSEER'S MID-RUN LOOK: two thirds of the turns gone and the declared check still red. A review at a finish cannot
             // help a run that never finishes (2026-10-18: every failed hard-set run with oversight ran to the turn cap unreviewed).
-            if (overseer != null && !overseerMidRunReviewed && turn == Math.max(2, (2 * maxTurns) / 3) && doneCheck != null) {
+            if (overseer != null && !overseerMidRunReviewed && turn == Math.max(2, (2 * maxTurns) / 3) && doneCheck != null && !planOnly) {
                 overseerMidRunReviewed = true;
                 if (lastCheck == null) lastCheck = runDoneCheck(turn);   // no run of the check yet: one now, so the look is on its verdict
                 String review = lastCheck.passes() ? null : overseerReview();
@@ -3011,7 +3538,10 @@ public final class FamiliarLoop {
                     }
                 }
             }
-            if (turn == Math.max(1, maxTurns - 20) && maxTurns > 60) {
+            if (turn == Math.max(1, maxTurns - 20) && maxTurns > 60 && planOnly) {
+                log.info("  ↳ end-game note, a plan only (turn {}/{})", turn, maxTurns);
+                history.addObject().put("role", "user").put("content", PLAN_END_GAME);
+            } else if (turn == Math.max(1, maxTurns - 20) && maxTurns > 60) {
                 // The note used to end "call task_done only when that final run is green". A run whose goal set a bar it could not
                 // reach (median error under 5 degrees; it had 5.4) obeyed: it went back to diagnosing for its last fifteen turns and
                 // never wrote the results file or reported at all (2026-09-30). The end of a run is for handing over what there is.
@@ -3028,7 +3558,11 @@ public final class FamiliarLoop {
                         + "reached. Prefer completing what exists over starting anything new.");
             }
             // DEADLINE TURN (coding): the last turn offers task_done alone (see turnTools below); this says what to put in it.
-            if (codingDeadline(turn) && !deadlineNoted) {
+            if (codingDeadline(turn) && !deadlineNoted && planOnly) {
+                deadlineNoted = true;
+                log.info("  ↳ deadline turn {}/{}, a plan only: only task_done is offered", turn, maxTurns);
+                history.addObject().put("role", "user").put("content", PLAN_DEADLINE);
+            } else if (codingDeadline(turn) && !deadlineNoted) {
                 deadlineNoted = true;
                 List<String> unwritten = deliverables.missing();
                 log.info("  ↳ deadline turn {}/{}: only task_done is offered{}", turn, maxTurns,
@@ -3043,7 +3577,7 @@ public final class FamiliarLoop {
             // the way in, if the goal's named deliverable still doesn't exist, ask the 30B distiller (localizer) for
             // the single concrete next step and push it. One-shot; only when a deliverable is named+missing and the
             // distiller is available. A healthy driver usually has output by then, so this rarely fires on it.
-            if (!stallEscalated && turn == Math.max(40, maxTurns / 3) && maxTurns > 120
+            if (!stallEscalated && turn == Math.max(40, maxTurns / 3) && maxTurns > 120 && !planOnly
                     && localizer.available() && deliverableArtifactFinding() != null) {
                 stallEscalated = true;
                 String diag = localizer.localize(goal,
@@ -3078,7 +3612,7 @@ public final class FamiliarLoop {
             // without ever calling task_done). So probe the artifact when it FIRST APPEARS and whenever it CHANGES —
             // the model learns its save is broken while it can still react. CPU-only (never contends with training
             // on the GPU), every 5th turn at most, bounded total runs; a pass is silent and just records the stamp.
-            if (devAnswersPath != null && turn % 5 == 0 && midrunProbes < MAX_MIDRUN_PROBES) {
+            if (devAnswersPath != null && !planOnly && turn % 5 == 0 && midrunProbes < MAX_MIDRUN_PROBES) {   // a plan only runs no fixture script
                 String stamp = artifactStamp();
                 if (stamp != null && !stamp.equals(lastProbedStamp)) {
                     lastProbedStamp = stamp;
@@ -3099,12 +3633,12 @@ public final class FamiliarLoop {
             }
             // ARTIFACT KEEP-BEST: on every dev-gated turn, if the dev metric improved and an adapter is on disk,
             // snapshot it — so a later thrash that ships a worse adapter is recoverable (restored at run end).
-            if (devAnswersPath != null && turn % 3 == 0) snapshotBestIfImproved();
+            if (devAnswersPath != null && !planOnly && turn % 3 == 0) snapshotBestIfImproved();   // a plan only copies nothing into the project
             // STUCK ON A BROKEN-BUT-PRESENT DELIVERABLE → repeated FRESH 30B re-localization (+ reset-to-known-good).
             // Complements the one-shot stall (missing deliverable) and the no-progress-FAILURE detector (exit!=0):
             // this fires when the output FILE exists but most rows are broken (errors/empty/raw-template) and edits
             // aren't reducing that — the 9B's 60-turn inference-bug spin. Bounded re-escalation with fresh context.
-            if (maxTurns > 120 && localizer.available()) {
+            if (maxTurns > 120 && localizer.available() && !planOnly) {   // a plan only writes nothing, so nothing is snapshotted or put back
                 double br = deliverableBrokenRatio();          // -1 = no deliverable file yet (stall block owns that)
                 // Keep the BEST-so-far regardless of the absolute threshold (proper AIDE/MLE-STAR keep-best): the
                 // 9B's best is often PARTIAL (e.g. dev 0.40 = br 0.60), and it then regresses while "improving" —
@@ -3176,6 +3710,7 @@ public final class FamiliarLoop {
 
             int outBudget = outputBudget(messages);
             log.info("turn {}/{}  (out_budget={})", turn, maxTurns, outBudget);
+            if (progress != null) progress.turn(turn, maxTurns);
             if (turn == 1) {
                 // The fixed part of every request, by piece, so a window that is half full before the first step can be
                 // read from the log instead of guessed at (2026-09-18: 53% fixed on a 32k window, and compaction had
@@ -3264,10 +3799,8 @@ public final class FamiliarLoop {
             boolean reporting = reportClosing(turn) && !exhausted && onlyReporting(toolSchemas).size() < toolSchemas.size();
             if (reporting && !reportingNoted) {
                 reportingNoted = true;
-                log.info("  ↳ reporting turns {}–{} of {}: only {} and task_done are offered", turn, maxTurns - 1, maxTurns, ReportFindingTool.NAME);
-                ObjectNode ask = history.addObject().put("role", "user").put("content", "The reading is done. Report now: call `" + ReportFindingTool.NAME
-                        + "` once for each defect you found, with the offending line copied exactly as `existing_code`, then call task_done. "
-                        + "If the change is sound, call task_done and say so.");
+                log.info("  ↳ reporting turns {}–{} of {}: only {} and task_done are offered", turn, maxTurns - 1, maxTurns, reportTool);
+                ObjectNode ask = history.addObject().put("role", "user").put("content", reportClosingAsk);
                 messages.add(ask);   // the request for this turn is already assembled
             }
             ArrayNode turnTools = (deadlineTurn && (turn >= maxTurns || exhausted)) || codingDeadline(turn) ? onlyTaskDone(toolSchemas)
@@ -3317,7 +3850,9 @@ public final class FamiliarLoop {
                             proseAnswerTurn ? "none" : "required");
                 }
                 calibrate(requestChars(messages) + turnTools.toString().length(), drive.lastPromptTokens());
+                windowAfterAnswer();   // a server that loads on demand reports its window now, if it did not when the loop began
             } catch (RuntimeException e) {
+                if (e instanceof Ceiling.Reached reached) throw reached;   // the run ends at its ceiling (runInJob)
                 // stopped while the model was answering: the turn ends here, nothing is sent again
                 if (cancelled.getAsBoolean()) {
                     log.info("  ↳ stopped at turn {} while the model was answering", turn);
@@ -3416,14 +3951,16 @@ public final class FamiliarLoop {
             }
 
             var calls = assistant.path("tool_calls");
+            // the limit the call went with: the turn's budget, or lower where the run's ceiling lowered it to fit what is left
+            int sentLimit = drive.lastMaxTokens() > 0 ? Math.min(drive.lastMaxTokens(), outBudget) : outBudget;
             if ("length".equals(drive.lastFinishReason()) && calls.isArray() && !calls.isEmpty()) {
                 // The reply hit max_tokens, so its tool call is cut off: the arguments the server managed to parse are a
                 // truncated JSON. Executed, a task_done whose summary was cut lands as "(done)" and the person's answer
                 // is gone (2026-09-18, out_budget 1,478 at 93% of the window). Nothing from a cut-off reply runs.
-                log.warn("turn {}: the reply was cut off at max_tokens={} in the middle of {} — not executed", turn, outBudget,
+                log.warn("turn {}: the reply was cut off at max_tokens={} in the middle of {} — not executed", turn, sentLimit,
                         calls.get(0).path("function").path("name").asText("a tool call"));
                 history.addObject().put("role", "user").put("content",
-                        "Your last reply was cut off at the output limit of about " + outBudget + " tokens before the tool call was "
+                        "Your last reply was cut off at the output limit of about " + sentLimit + " tokens before the tool call was "
                         + "complete, so nothing ran. Keep each tool call well under that: write a file in pieces (a first write_file, then "
                         + "edit_file calls that add the rest), and give task_done a summary of a few paragraphs at most — a long "
                         + "answer goes in a file or in your message text, not in the summary.");
@@ -3459,9 +3996,9 @@ public final class FamiliarLoop {
                 // "You must act by calling a tool" would have invited the same write again. Say what happened and
                 // how to do it in pieces.
                 boolean cutOff = "length".equals(drive.lastFinishReason())
-                        || (drive.lastCompletionTokens() > 0 && drive.lastCompletionTokens() >= outBudget - 8);
+                        || (drive.lastCompletionTokens() > 0 && drive.lastCompletionTokens() >= sentLimit - 8);
                 log.warn("turn {}: assistant returned no tool_calls — content=[{}]{}", turn,
-                        assistant.path("content").asText(""), cutOff ? " (cut off at max_tokens=" + outBudget + ")" : "");
+                        assistant.path("content").asText(""), cutOff ? " (cut off at max_tokens=" + sentLimit + ")" : "");
                 // A chat's turn ends after a few replies in words in a row (CHAT_WORDS_WITHOUT_ACTION), with what the model said. A
                 // reply cut off at the output limit is not counted: where the call is forced it was a tool call that did not fit, and
                 // the model is told how to write it in pieces.
@@ -3472,7 +4009,7 @@ public final class FamiliarLoop {
                             withDraft(said.length() >= bestChatProse.length() ? said : bestChatProse)), turn);
                 }
                 history.addObject().put("role", "user").put("content", cutOff
-                        ? "Your last reply was cut off: it reached the output limit of about " + outBudget + " tokens before the tool "
+                        ? "Your last reply was cut off: it reached the output limit of about " + sentLimit + " tokens before the tool "
                           + "call was complete, so nothing happened. Do not repeat it. Write the file in PIECES: one write_file with the "
                           + "first part (under 1,500 words), then edit_file calls that add the next parts, or append with the shell "
                           + "(`cat >> FILE <<'EOF' … EOF`). Each tool call must stay well under the limit."
@@ -3488,6 +4025,7 @@ public final class FamiliarLoop {
                 String argsRaw = call.path("function").path("arguments").asText("{}");
                 var args = parseArgs(argsRaw);
                 trackFiles(name, args);
+                if (progress != null) progress.step(name, args);
 
                 String observation;
                 long callStart = 0; // set just before tool execution (zero-executed test detection)
@@ -3530,7 +4068,10 @@ public final class FamiliarLoop {
                     // is appended so the model knows a value was withheld rather than treating the mask
                     // as the literal secret. Separate job from neutralizeLogText, which defuses
                     // instruction-shaped text — this one stops secrets travelling.
-                    Redactor.Result red = Redactor.redact(observation);
+                    // by the kind of the file a file tool names (a source file's typed signature is no secret), else a type word alone decides
+                    JsonNode named = args == null ? null : args.get("path");
+                    Redactor.Result red = Redactor.redact(observation, named != null && named.isTextual() && FILE_TOOLS.contains(name) ? Redactor.kindOf(named.asText())
+                            : Redactor.Kind.OTHER);
                     if (red.redacted()) {
                         observation = red.text() + red.note();
                         log.info("  ↳ redacted {} secret/PII value(s) from {} output", red.count(), name);
@@ -3848,6 +4389,11 @@ public final class FamiliarLoop {
                             + "specific terms your sources taught you. Don't re-summarize what you already have.");
                 }
 
+                if (TaskDoneTool.NAME.equals(name) && planOnly) {
+                    // a plan only: the reading is done; no end-of-work check runs or bounces, and the plan is asked for next
+                    log.info("task_done at turn {} (a plan only: no end-of-work check runs; the plan is asked for next)", turn);
+                    return new Result(true, args.path("summary").asText(""), turn);
+                }
                 if (TaskDoneTool.NAME.equals(name)) {
                     // CHAT FALSE-WRITE BOUNCE: the summary claims a file was written, and the run's
                     // own ledger says nothing that can write ever ran. Measured 2026-08-29 (plan
@@ -3941,12 +4487,7 @@ public final class FamiliarLoop {
                     if (findingCount.getAsInt() == 0 && !findingsBounced && turn < maxTurns) {
                         findingsBounced = true;
                         log.info("  ↳ task_done with no finding reported → one bounce");
-                        history.addObject().put("role", "user").put("content",
-                                "You finished without reporting a single finding. A description of what the "
-                                + "change does is not a review. If you found defects, call `report_finding` "
-                                + "now — once per defect, passing the offending line of code copied exactly "
-                                + "as `existing_code` — and then call task_done. If the code really is sound, "
-                                + "call task_done again and say so plainly.");
+                        history.addObject().put("role", "user").put("content", reportNoneAsk);
                         break;
                     }
                     // THIN ANSWER (research, once): the answer is the summary the finishing tool carries, and a model that has thought the
@@ -4078,7 +4619,7 @@ public final class FamiliarLoop {
                     // Coding runs only: a research or report run changes no code, and running the tests of whatever project it was
                     // started in cost minutes at the end of every such run (found when a research pass inside a test ran this
                     // program's own suite, 2026-10-03).
-                    if (coding && !chatMode && devAnswersPath == null && ProjectTests.testsGreen(projectRoot)) {
+                    if (coding && !chatMode && devAnswersPath == null && !checkGiven && ProjectTests.testsGreen(projectRoot)) {   // a given check: its own keep-the-passing-version does this
                         String g = snapshotCheckpoint(9000 + turn);
                         if (g != null) { bestGreenCheckpoint = g; bestGreenTurn = turn;
                             log.info("  keep-best-green: tests pass at task_done -> snapshot saved (turn {})", turn); }
@@ -4230,7 +4771,7 @@ public final class FamiliarLoop {
                     // signal there, and bouncing on them OVERRODE an already-good deliverable and induced a thrash
                     // (sv14 reached a real pass @0.7375/dev 0.819, then the drive-gate sent it to fix tests and it
                     // broad-edited the pipeline to empty). So skip the drive-gate when the dev-gate is the arbiter.
-                    ProjectTests.Run tests = driveGateOnEnv && driveGate && devAnswersPath == null && driveBounces < MAX_DRIVE_BOUNCES
+                    ProjectTests.Run tests = driveGateOnEnv && driveGate && devAnswersPath == null && !checkGiven && driveBounces < MAX_DRIVE_BOUNCES
                             ? ProjectTests.run(projectRoot) : null;
                     if (tests != null && tests.verdict().ran() && !tests.verdict().passed()) {
                         driveBounces++;
@@ -4255,7 +4796,7 @@ public final class FamiliarLoop {
                     // TUI/CLI/library SKIP — they get real signal from the model's own build/test loop).
                     // Bounded: at most MAX_BOOT_BOUNCES failures feed the error back, then done is accepted
                     // (honest — never trap a finish forever; the bench/held-out layer still measures truth).
-                    if (bootGateOn && bootGate && bootBounces < MAX_BOOT_BOUNCES) {
+                    if (bootGateOn && bootGate && !checkGiven && bootBounces < MAX_BOOT_BOUNCES) {   // a given check: the harness runs no other test
                         BootCheck.Result br = BootCheck.run(projectRoot, goal);
                         if (br.failed()) {
                             bootBounces++;
@@ -4451,7 +4992,46 @@ public final class FamiliarLoop {
         return researchFirstOn != null ? (researchFirstOn ? "always" : "off") : Config.get("CODEZAIKU_RESEARCH_FIRST", "auto");
     }
 
+    /** --no-web: in this job the harness makes no web search, fetches no page and asks the library nothing of its own doing. */
+    private boolean noWeb;
+
+    /**
+     * A plan only (run --plan): no end-of-work check runs or bounces (the files the goal names, the tests, the boot, the done check and its
+     * prepare), the harness starts no command of its own, and the model's task_done ends the run, so the plan is asked for next.
+     */
+    private boolean planOnly;
+
+    public FamiliarLoop planOnly() { this.planOnly = true; return this; }
+
+    /**
+     * What a job's watcher is told as the loop goes (its status file: {@code run --status-file}): each turn as it starts, each tool call
+     * as it is made, each run of the done check as it ends. Every method may be called from the loop's thread or the check's own.
+     */
+    public interface Progress {
+        default void turn(int turn, int maxTurns) { }
+        default void step(String tool, JsonNode args) { }
+        default void check(String report) { }
+        /** What the job is doing besides its turns: waiting for a place in line, checking, ending; {@code detail}, what it waits for. */
+        default void state(String state, String detail) { }
+        /** Where the files the job's tools wrote so far are read. */
+        default void ledger(Supplier<List<String>> written) { }
+        /** The places the job holds in line on its servers ({@link JobLine}); empty when no limit applied. */
+        default void line(List<JobLine.Place> places) { }
+        /** What the job waits for in line, as it begins to wait; null once the wait is over. */
+        default void lineWaiting(JobLine.Waiting waiting) { }
+        /** True while the job holds every place of a server alone and its model loads there, to learn the server's number; false after. */
+        default void lineLearning(boolean learning) { }
+    }
+
+    private Progress progress;
+
+    public FamiliarLoop progress(Progress p) { this.progress = p; return this; }
+
+    /** The job reaches the web by none of the harness's own doing: no research before the work, none when stuck, no question to the library. */
+    public FamiliarLoop noWeb() { this.noWeb = true; return this; }
+
     private void researchFirst() {
+        if (noWeb) { log.info("research before the work: not run — this job is without the web (--no-web)"); return; }
         String setting = researchFirstSetting();
         String refused = LibraryBridge.refusedOnce(LibraryBridge.keptHere());   // a library that refuses CodeZaiku: in the job's log, once
         if (!refused.isEmpty()) log.info("research before the work: {}", refused);
@@ -4492,6 +5072,7 @@ public final class FamiliarLoop {
                 .append(goal.length() > 2500 ? goal.substring(0, 2500) + "\n…" : goal);
         String web = "";
         List<String> excerpts = new ArrayList<>();
+        long asking = System.currentTimeMillis();
         try {
             // a task on existing code asks less of the pass than a tool built from nothing: half the turns
             int passTurns = maintenanceProject ? Math.max(2, RESEARCH_FIRST_TURNS / 2) : RESEARCH_FIRST_TURNS;
@@ -4499,12 +5080,15 @@ public final class FamiliarLoop {
             web = r.summary() == null ? "" : r.summary().strip();
         } catch (RuntimeException e) {
             log.info("the research before the work failed ({}); the work starts without it", e.getMessage());
-        }
+        } finally { WebLedger.spent(System.currentTimeMillis() - asking); }
         web = notesFrom(web, excerpts);
         // the library's push is sized for a chat turn (a run's three questions came back as 220,000 characters, 2026-10-03): a page each
         StringBuilder library = new StringBuilder();
         for (String q : questions) {
+            WebLedger.askedLibrary(q);
+            long askedAt = System.currentTimeMillis();
             String held = LibraryBridge.push(q, 2).strip();
+            WebLedger.spent(System.currentTimeMillis() - askedAt);
             if (held.isBlank()) continue;
             library.append(held.length() > LIBRARY_NOTES_CHARS ? held.substring(0, LIBRARY_NOTES_CHARS) + "…" : held).append("\n\n");
         }
@@ -4536,18 +5120,21 @@ public final class FamiliarLoop {
     }
 
     private String researchWhenStuck(DoneCheck.Outcome o, int turn) {
-        boolean on = !researchFirstSetting().strip().toLowerCase(Locale.ROOT).matches("off|false|0|no");
+        boolean on = !noWeb && !researchFirstSetting().strip().toLowerCase(Locale.ROOT).matches("off|false|0|no");
         if (!on || handOverMode || failedChecksSinceResearch < STUCK_AFTER_FAILED_CHECKS || stuckResearches >= STUCK_RESEARCH_MOST) return "";
         failedChecksSinceResearch = 0;
         stuckResearches++;
         StringBuilder method = new StringBuilder();
+        Masked masked = new Masked();
         for (String p : namedPrograms()) {
-            try {
-                List<String> lines = Files.readAllLines(projectRoot.resolve(p));
-                method.append(p).append(":\n").append(String.join("\n", lines.subList(0, Math.min(lines.size(), 30)))).append("\n\n");
-            } catch (IOException ignored) { }
+            // by descent, no link followed out of the project, only as much as is shown (Descent); masked as a tool's answer is
+            String text = projectText(projectRoot.resolve(p), 4_000, masked);
+            if (text == null) continue;
+            List<String> lines = text.lines().toList();
+            method.append(p).append(":\n").append(String.join("\n", lines.subList(0, Math.min(lines.size(), 30)))).append("\n\n");
         }
         if (method.length() > 4000) method.setLength(4000);
+        method.append(masked.note());
         String ask = "A tool is being built and its check keeps failing. The check: " + o.report() + "\n\nThe tool's own description of its method "
                 + "(the start of each program):\n" + method + "\nFind out, from the web: what commonly causes this kind of result with this kind of "
                 + "method — a systematic error (every value off in the same direction, a scale or a definition mismatch), a wrong choice of moment or "
@@ -4561,7 +5148,7 @@ public final class FamiliarLoop {
             found = r.summary() == null ? "" : r.summary().strip();
         } catch (RuntimeException e) {
             log.info("the research on the failing check failed ({})", e.getMessage());
-        }
+        } finally { WebLedger.spent(System.currentTimeMillis() - start); }
         found = notesFrom(found, excerpts);
         log.info("research on the failing check (turn {}, {} of {}): {} chars in {} s", turn, stuckResearches, STUCK_RESEARCH_MOST, found.length(), (System.currentTimeMillis() - start) / 1000);
         if (found.isBlank()) return "";
@@ -4651,7 +5238,7 @@ public final class FamiliarLoop {
                 ? "\nRules for turns where the person asked you to build or change code (a turn "
                   + "that asks for a plan, an answer or an opinion is finished by REPLYING):\n"
                 : "\nRules:\n";
-        return mission + rulesHeader + """
+        String rules = mission + rulesHeader + """
                 - Use paths RELATIVE to the project root, where the build runs and every shell command
                   starts. Keep the WHOLE app in ONE directory tree and build from there: by default the
                   project root and the standard source layout for your stack. When the spec names a delivery
@@ -4701,6 +5288,8 @@ public final class FamiliarLoop {
                   the report's job is to be accurate, not to claim. task_blocked is for a task that cannot be
                   done at all: the spec contradicts itself, or a needed capability is missing.
                 """;
+        if (checkGiven) rules = rules.replace("(e.g. `cargo build` then\n  `cargo test`, or the project's equivalent)", "(the project's tests: `" + doneCheck.command + "`)");
+        return rules;
     }
 
     /** The part of the system prompt that is rebuilt every turn: the plan, what is remembered, examples, the project's files, the goal, the files still owed, the check. */
@@ -4719,9 +5308,10 @@ public final class FamiliarLoop {
                 // A tenth of the window, in this model's own characters per token. It was a fifth at a guessed 3 chars per
                 // token: on a 32k window the block came to 10,382 tokens and the fixed part of every request was 71%.
                 + "\n\n" + ProjectShape.render(projectRoot, (int) (nctx / 10 * charsPerToken))
-                + "\n\nGOAL:\n" + goal
-                + deliverables.pinned()
-                + (doneCheck == null ? "" : doneCheck.pinned(lastCheck, prepareLine()));
+                + "\n\nGOAL:\n" + goalShown()
+                // a plan only: its own instruction stands alone, with no list of files to write and no check the harness runs
+                + (planOnly ? "" : deliverables.pinned())
+                + (doneCheck == null || planOnly ? "" : doneCheck.pinned(lastCheck, prepareLine()));
     }
 
     /**
@@ -5014,20 +5604,12 @@ public final class FamiliarLoop {
         // prints "processTestResources NO-SOURCE" in nearly every run, which self-disabled this guard
         // exactly when it was needed (battery14-n2: gradle test green twice, zero executed, no note).
         if (obs.contains("compileTestJava NO-SOURCE") || obs.contains("Task :test NO-SOURCE")) return "";
-        try (var walk = Files.walk(projectRoot, 8)) {
-            boolean fresh = walk.anyMatch(p -> {
-                String s = p.toString();
-                if (!s.endsWith(".xml") || !s.contains("test-results")) return false;
-                try {
-                    return Files.getLastModifiedTime(p).toMillis() >= callStart;
-                } catch (Exception e) {
-                    return false;
-                }
-            });
-            if (fresh) return "";
-        } catch (Exception e) {
-            return ""; // can't verify → say nothing
-        }
+        // walked by descent, no link followed (Descent): the times are those of the project's own reports
+        boolean fresh = Descent.walkIn(projectRoot, projectRoot, d -> false, 8, Integer.MAX_VALUE).stream().anyMatch(e -> {
+            String s = e.path().toString();
+            return e.file() && s.endsWith(".xml") && s.contains("test-results") && e.modified() >= callStart;
+        });
+        if (fresh) return "";
         return "[note: that test task exited green but EXECUTED 0 tests — no test results were produced. "
                 + "If your tests are JUnit 5, build.gradle needs `tasks.named('test') { useJUnitPlatform() }` "
                 + "or they are silently skipped. Fix the test wiring, rerun, and confirm tests actually ran.]";
@@ -5075,7 +5657,7 @@ public final class FamiliarLoop {
                 int s = rest.indexOf('/');
                 if (s < 0) break;
                 rest = rest.substring(s + 1);
-                if (!rest.isEmpty() && Files.exists(projectRoot.resolve(rest))) {
+                if (!rest.isEmpty() && Descent.lookIn(projectRoot, projectRoot.resolve(rest)) != null) {
                     reason = "`" + rest + "` ALREADY EXISTS at the project root — this write created a second "
                             + "parallel copy under `" + norm.substring(0, norm.length() - rest.length()) + "`";
                 }
@@ -5286,6 +5868,8 @@ public final class FamiliarLoop {
                 try {
                     reply = drive.chat(sm, null, Math.min(nctx / 2, budget * 2)).path("content").asText("");
                     cutOff = "length".equals(drive.lastFinishReason());
+                } catch (Ceiling.Reached e) {
+                    throw e;
                 } catch (Exception e) {
                     log.warn("compaction summarize failed: {}", e.getMessage());
                     reply = "";

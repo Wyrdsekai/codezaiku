@@ -6,8 +6,8 @@ import org.codezaiku.tools.GivenAddresses;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URI;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -193,15 +193,18 @@ public final class NetRules {
     static List<HostPort> remotesOf(Path project) {
         LinkedHashSet<HostPort> out = new LinkedHashSet<>();
         List<Path> files = new ArrayList<>();
-        Path dotGit = project.resolve(".git");
-        if (Files.isDirectory(dotGit)) files.add(dotGit.resolve("config"));
-        for (Path dir : SandboxRules.gitDirs(project)) files.add(dir.resolve("config"));
+        GitFolders.Reading git = GitFolders.of(project);   // as read once for the job: never through a .git a command made a link
+        if (git.kind() == GitFolders.Kind.INSIDE) files.add(git.own().resolve("config"));
+        for (Path dir : git.outside()) files.add(dir.resolve("config"));
         files.add(project.resolve(".gitmodules"));
         for (Path f : files) {
             try {
-                if (!Files.isRegularFile(f) || Files.size(f) > 1_000_000) continue;
+                // read by descent, no link followed out of the folder that holds it (Descent): the project and its git folders are
+                // folders the job's commands write
+                byte[] b = Descent.readUnder(project, f, 1_000_001);
+                if (b == null || b.length > 1_000_000) continue;
                 boolean inSection = false;
-                for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+                for (String line : (Iterable<String>) StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(b)).toString().lines()::iterator) {
                     if (line.strip().startsWith("[")) { inSection = SECTION.matcher(line).matches(); continue; }
                     if (!inSection) continue;
                     Matcher m = URL.matcher(line);

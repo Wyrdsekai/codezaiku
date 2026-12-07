@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
+import org.codezaiku.testsupport.RecordingGate;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -11,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.net.ConnectException;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -141,5 +143,60 @@ class ClaudeTest {
         assertTrue(Claude.is("https://gateway.example.org/claude/v1/messages"), "a Messages endpoint somewhere else is the Claude API through a gateway");
         assertFalse(Claude.is("https://api.openai.com") || Claude.is("bedrock") || Claude.is(null) || Claude.is("http://localhost:8210") || Claude.is("https://api.anthropic.com.example.org"));
         assertFalse(Claude.is("https://api.openai.com/v1/chat/completions") || Claude.is("https://gateway.example.org/v1"));
+    }
+
+    /**
+     * Every request of a reply passes the drive's gate with its body as it goes (the Messages form, the model's own most), a resend
+     * too; what goes out is what the gate gave. An error status, and an error event before the reply's first block, generated nothing;
+     * a reply that began and then broke did generate, and is not said otherwise.
+     */
+    @Test
+    void everyRequestPassesTheGateAsItGoesOut() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        List<String> sent = new ArrayList<>();
+        RecordingGate g = new RecordingGate(1000);
+        Claude c = new Claude("https://api.anthropic.com", () -> "k", (method, uri, headers, body, idle, onLine) -> {
+            if (method.equals("GET")) return new Claude.Answer(200, LISTING);
+            sent.add(body);
+            return switch (calls.incrementAndGet()) {
+                case 1 -> new Claude.Answer(529, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
+                case 2 -> stream(onLine, "data: {\"type\":\"message_start\",\"message\":{}}", "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
+                default -> stream(onLine, HELLO);
+            };
+        }, ms -> { }).gate(g);
+        c.chat("claude-gate-g", ask("claude-gate-g"), Duration.ofSeconds(5), null, null);
+        assertEquals(3, g.asked().size(), "each send, the two resends too");
+        for (JsonNode asked : g.asked()) assertEquals(128000, asked.path("max_tokens").asInt(), "asked about the Messages body as shaped: " + asked);
+        for (String s : sent) assertEquals(1000, J.readTree(s).path("max_tokens").asInt(), "sent as the gate gave it");
+        assertEquals(2, g.generatedNothingCount(), "the 529 and the error before the first block");
+
+        RecordingGate began = new RecordingGate(1000);
+        Claude broke = new Claude("https://api.anthropic.com", () -> "k", (method, uri, headers, body, idle, onLine) -> {
+            if (method.equals("GET")) return new Claude.Answer(200, LISTING);
+            onLine.accept("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+            throw new IOException("connection reset");
+        }, ms -> { }).gate(began);
+        assertThrows(Claude.Refused.class, () -> broke.chat("claude-gate-b", ask("claude-gate-b"), Duration.ofSeconds(5), null, null));
+        assertEquals(1, began.asked().size());
+        assertEquals(0, began.generatedNothingCount(), "a reply that began is never said to have generated nothing");
+    }
+
+    /** 1d, 1: a request whose connection was refused reached no server and costs nothing; one whose connection broke can have, and is counted. */
+    @Test
+    void aRequestThatReachedNoServerIsSaidToHaveGeneratedNothing() {
+        RecordingGate refused = new RecordingGate(1000);
+        Claude c = new Claude("https://api.anthropic.com", () -> "k", (m, u, h, b, t, l) -> {
+            if (m.equals("GET")) return new Claude.Answer(200, LISTING);
+            throw new ConnectException("Connection refused");
+        }, ms -> { }).gate(refused);
+        assertThrows(Claude.Refused.class, () -> c.chat("claude-gate-r", ask("claude-gate-r"), Duration.ofSeconds(5), null, null));
+        assertEquals(1, refused.generatedNothingCount());
+        RecordingGate broke = new RecordingGate(1000);
+        Claude d = new Claude("https://api.anthropic.com", () -> "k", (m, u, h, b, t, l) -> {
+            if (m.equals("GET")) return new Claude.Answer(200, LISTING);
+            throw new IOException("Connection reset");
+        }, ms -> { }).gate(broke);
+        assertThrows(Claude.Refused.class, () -> d.chat("claude-gate-x", ask("claude-gate-x"), Duration.ofSeconds(5), null, null));
+        assertEquals(0, broke.generatedNothingCount(), "a connection that broke: nothing says it reached no server");
     }
 }

@@ -3,6 +3,7 @@ package org.codezaiku.drive.aws;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
+import org.codezaiku.testsupport.RecordingGate;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -14,6 +15,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.charset.StandardCharsets;
+import java.io.IOException;
+import java.net.ConnectException;
 /** Bedrock with somebody's own AWS account: where the request goes, what happens when AWS is busy or refuses, and what the person is told. */
 class BedrockTest {
 
@@ -99,5 +102,34 @@ class BedrockTest {
         b.chat("small.writer-v1", ask, Duration.ofSeconds(5));
         assertEquals(3, bodies.size(), "the limit is remembered: the next request is not refused first");
         assertTrue(bodies.get(2).contains("\"maxTokens\":32768"));
+    }
+
+    /** Every request of a reply passes the drive's gate as it goes, before it is signed, a resend too; what is signed and sent is what the gate gave, and an error answer is said to have generated nothing. */
+    @Test
+    void everyRequestPassesTheGateAsItGoesOutBeforeItIsSigned() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        List<String> bodies = new ArrayList<>();
+        RecordingGate g = new RecordingGate(20);
+        Bedrock b = new Bedrock(new Bedrock.Settings("us-east-1", ""), (method, uri, headers, body, timeout) -> {
+            bodies.add(new String(body, StandardCharsets.UTF_8));
+            return calls.incrementAndGet() == 1 ? new Bedrock.Answer(429, "{\"message\":\"Too many requests, please wait before trying again.\"}") : new Bedrock.Answer(200, REPLY);
+        }, p -> KEYS, ms -> { }).gate(g);
+        b.chat("gate.writer-v1", ask(), Duration.ofSeconds(5));
+        assertEquals(2, g.asked().size(), "the first send and the resend after the 429");
+        for (var asked : g.asked()) assertEquals(50, asked.path("inferenceConfig").path("maxTokens").asInt(), "asked about the Converse body: " + asked);
+        for (String s : bodies) assertEquals(20, J.readTree(s).path("inferenceConfig").path("maxTokens").asInt(), "signed and sent as the gate gave it");
+        assertEquals(1, g.generatedNothingCount(), "the 429");
+    }
+
+    /** 1d, 1: a request whose connection was refused reached no server and costs nothing; one whose connection broke can have, and is counted. */
+    @Test
+    void aRequestThatReachedNoServerIsSaidToHaveGeneratedNothing() throws Exception {
+        RecordingGate refused = new RecordingGate(20), broke = new RecordingGate(20);
+        Bedrock r = new Bedrock(new Bedrock.Settings("us-east-1", ""), (m, u, h, body, t) -> { throw new ConnectException("Connection refused"); }, p -> KEYS, ms -> { }).gate(refused);
+        assertThrows(Bedrock.Refused.class, () -> r.chat("gate.writer-v1", ask(), Duration.ofSeconds(5)));
+        assertEquals(1, refused.generatedNothingCount());
+        Bedrock b = new Bedrock(new Bedrock.Settings("us-east-1", ""), (m, u, h, body, t) -> { throw new IOException("Connection reset"); }, p -> KEYS, ms -> { }).gate(broke);
+        assertThrows(Bedrock.Refused.class, () -> b.chat("gate.writer-v1", ask(), Duration.ofSeconds(5)));
+        assertEquals(0, broke.generatedNothingCount());
     }
 }

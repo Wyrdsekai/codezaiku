@@ -1,11 +1,16 @@
 package org.codezaiku.exec;
 
+import org.codezaiku.Config;
+
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.function.Predicate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -25,13 +30,19 @@ import java.util.stream.Stream;
  * lower bound of {@code requires-python} in {@code pyproject.toml}, else in {@code uv.lock}) and only a plain version reaches uv's
  * command line, digits and dots with an optional implementation that uv documents ({@code cpython@}, {@code pypy@}); uv runs in an
  * empty folder of CodeZaiku's with {@code --no-config}, so no file of the project is read, and {@code --no-bin}, so nothing is put in
- * the person's bin folder; its home and caches are the run's own, as inside the sandbox. Where the project names no version, uv is not
+ * the person's bin folder; with the environment every program started outside the sandbox gets (Programs.environment), its home
+ * and its cache folders of CodeZaiku's own ({@code ~/.codezaiku/uv-home}, {@code ~/.codezaiku/uv-cache}). Where the project names no version, uv is not
  * on the machine, or the run's folder already holds a matching Python, nothing is done. A Python of the person's own on PATH does not
  * count: the sandbox may see it and not run it. uv inside prefers the Pythons it manages (its default), so it takes this one.
  *
- * <p>Where uv inside the sandbox looks (uv's storage reference: {@code $XDG_DATA_HOME/uv/python}, {@code UV_PYTHON_INSTALL_DIR}
- * overrides it): the sandbox gives a command an {@code XDG_DATA_HOME} of the run's own, so {@code <run home>/.local/share/uv/python}
- * (shown by {@code uv python dir} inside, 2026-11-24).
+ * <p>Where: CodeZaiku's own store for them, {@link #store} ({@code ~/.codezaiku/uv-python}), one for every project (an interpreter is
+ * the same for each), which no job's commands write and every job's commands may read and run from (the sandbox's rules give it for
+ * reading). uv writes its install tree there for minutes, outside the sandbox: never in a folder a job's commands write, where a
+ * command left running could change what it writes. A job whose network is closed is told the store by {@code UV_PYTHON_INSTALL_DIR}
+ * (uv's storage reference: that variable names where uv keeps the Pythons it manages), so uv inside finds the Python there, and a
+ * project's virtual environment, which its commands write, is made by them in the project as before, its interpreter the store's.
+ * Where the person set {@code UV_PYTHON_INSTALL_DIR} themselves, that is kept, as before. A job whose network is open installs what it
+ * needs itself, inside the sandbox, into its run's own folder ({@code <run home>/.local/share/uv/python}), as before.
  */
 public final class UvPython {
 
@@ -47,7 +58,7 @@ public final class UvPython {
     record Result(int exit, String out) { }
 
     static final Runner REAL = (argv, env, cwd, seconds) -> {
-        ProcessBuilder pb = new ProcessBuilder(argv).directory(cwd.toFile()).redirectErrorStream(true)
+        ProcessBuilder pb = Programs.builder(null, argv).directory(cwd.toFile()).redirectErrorStream(true)
                 .redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null")));
         pb.environment().clear();
         pb.environment().putAll(env);
@@ -68,10 +79,10 @@ public final class UvPython {
     record Wanted(String version, String from) { }
 
     static Wanted wanted(Path project) {
-        String pin = firstLine(project.resolve(".python-version"));
+        String pin = firstLine(project, project.resolve(".python-version"));
         if (pin != null) return PLAIN.matcher(pin).matches() ? new Wanted(pin, ".python-version") : null;   // uv's own pin: nothing else is read
         for (String file : List.of("pyproject.toml", "uv.lock")) {
-            String text = small(project.resolve(file));
+            String text = small(project, project.resolve(file));
             if (text == null) continue;
             Matcher m = REQUIRES.matcher(text);
             if (!m.find()) continue;
@@ -90,8 +101,8 @@ public final class UvPython {
         return null;
     }
 
-    private static String firstLine(Path f) {
-        String text = small(f);
+    private static String firstLine(Path project, Path f) {
+        String text = small(project, f);
         if (text == null) return null;
         for (String line : text.split("\n")) {
             String t = line.strip();
@@ -100,9 +111,12 @@ public final class UvPython {
         return null;
     }
 
-    private static String small(Path f) {
-        try { return Files.isRegularFile(f) && Files.size(f) <= 1_000_000 ? Files.readString(f, StandardCharsets.UTF_8) : null; }
-        catch (IOException | RuntimeException e) { return null; }
+    /** A small file of the project's (a folder jobs write): by descent, no link followed out of it, never past 1 MB (Descent). */
+    private static String small(Path project, Path f) {
+        byte[] b = Descent.readIn(project, f, 1_000_001);
+        if (b == null || b.length > 1_000_000) return null;
+        try { return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(b)).toString(); }
+        catch (CharacterCodingException e) { return null; }
     }
 
     /** The person's uv: the first {@code uv} on the PATH of their login environment, or null. */
@@ -124,18 +138,62 @@ public final class UvPython {
      * command gets (its home, caches and PATH); {@code mayWrite}: the folders the run owns. Returns one line, or null when nothing was
      * needed. Never throws.
      */
-    static String prepare(Wanted w, Map<String, String> env, List<Path> mayWrite, Runner runner) {
+    static String prepare(Wanted w, Map<String, String> env, List<Path> mayWrite, Runner runner) { return prepare(w, env, mayWrite, p -> true, runner); }
+
+    /** As above, installing only where {@code noLink} lets it (no link a command left on the way: {@link RulePaths#noLinkOnTheWay}). */
+    static String prepare(Wanted w, Map<String, String> env, List<Path> mayWrite, Predicate<Path> noLink, Runner runner) {
         if (w == null) return null;
         Path uv = uv(env);
         if (uv == null) return null;
-        String data = env.get("XDG_DATA_HOME");
-        Path dir = env.get("UV_PYTHON_INSTALL_DIR") != null && !env.get("UV_PYTHON_INSTALL_DIR").isBlank() ? Path.of(env.get("UV_PYTHON_INSTALL_DIR"))
-                : data == null ? null : Path.of(data, "uv", "python");
-        if (dir == null || mayWrite.stream().noneMatch(dir.toAbsolutePath().normalize()::startsWith))
-            return "uv: the sandbox's uv keeps its Pythons outside the run's own folders here, so Python " + w.version() + " was not installed for it.";
+        return prepare(w, env, mayWrite, noLink, runner, uv);
+    }
+
+    /**
+     * As above, with the person's uv found where no job writes ({@link Programs#find}, for the job): the one a job could put in a folder
+     * of the PATH is never run. Not found there: the sentence of why, and nothing is installed.
+     */
+    static String prepare(Wanted w, Map<String, String> env, List<Path> mayWrite, Predicate<Path> noLink, Runner runner, Programs.Found found) {
+        if (w == null) return null;
+        if (!found.found()) return found.sentence().endsWith("is not on your PATH") ? null : "uv: " + found.sentence() + ".";
+        return prepare(w, env, mayWrite, noLink, runner, found.path());
+    }
+
+    /** CodeZaiku's own store of the Pythons uv installs for jobs: no job's commands write it, every job's may read and run from it. */
+    public static Path store() { return Config.home().resolve("uv-python"); }
+
+    /** A command whose network is closed: told where the Pythons CodeZaiku installed for it are, unless the person named a place. */
+    static void forAClosedNetwork(Map<String, String> env) { if (!persons(env)) env.put("UV_PYTHON_INSTALL_DIR", store().toString()); }
+
+    /** Whether the person set where uv keeps its Pythons themselves: then that is where, as before. */
+    static boolean persons(Map<String, String> env) { return env.get("UV_PYTHON_INSTALL_DIR") != null && !env.get("UV_PYTHON_INSTALL_DIR").isBlank(); }
+
+    private static String prepare(Wanted w, Map<String, String> env, List<Path> mayWrite, Predicate<Path> noLink, Runner runner, Path uv) {
+        Path dir;
+        if (persons(env)) {
+            dir = Path.of(env.get("UV_PYTHON_INSTALL_DIR"));
+            if (mayWrite.stream().noneMatch(dir.toAbsolutePath().normalize()::startsWith))
+                return "uv: the sandbox's uv keeps its Pythons outside the run's own folders here, so Python " + w.version() + " was not installed for it.";
+            if (!noLink.test(dir))
+                return "uv: the folder for its Pythons is reached through a link a command left in the run's own folders, so Python " + w.version()
+                        + " was not installed for it.";
+        } else {
+            dir = store();
+            Path real = SandboxRules.real(dir);
+            if (mayWrite.stream().anyMatch(m -> real.startsWith(SandboxRules.real(m))))
+                return "uv: CodeZaiku's folder for the Pythons it installs, " + dir + ", is one this job's commands may write (your sandbox.write setting, "
+                        + "or a project that holds it), so Python " + w.version() + " was not installed there.";
+        }
         Map<String, String> run = new LinkedHashMap<>(env);
         run.put("UV_PYTHON_INSTALL_DIR", dir.toString());
         run.remove("UV_PYTHON_BIN_DIR");
+        if (!persons(env)) {
+            // a home and a cache of CodeZaiku's own: neither the person's uv state nor a job's folders (round 7)
+            run.put("HOME", Config.home().resolve("uv-home").toString());
+            run.put("UV_CACHE_DIR", Config.home().resolve("uv-cache").toString());
+            run.remove("XDG_CACHE_HOME");
+            run.remove("XDG_DATA_HOME");
+            run.remove("XDG_CONFIG_HOME");
+        }
         Path cwd = null;
         try {
             Files.createDirectories(dir);
@@ -147,8 +205,9 @@ public final class UvPython {
             Result done = runner.run(List.of(uv.toString(), "python", "install", "--no-config", "--no-bin", w.version()), run, cwd, 900);
             if (done.exit() != 0)
                 return "uv: Python " + w.version() + " could not be installed (" + lastLine(done.out()) + "); on a closed network uv's own download will be refused.";
-            return "uv: installed Python " + w.version() + " (" + w.from() + ") with your uv, outside the sandbox, into the run's own folder: "
-                    + "the sandbox's closed network does not reach GitHub, where uv downloads Pythons from.";
+            return "uv: installed Python " + w.version() + " (" + w.from() + ") with your uv, outside the sandbox, into "
+                    + (persons(env) ? "the run's own folder" : "CodeZaiku's own folder for Pythons, " + dir + ", which the job's commands read")
+                    + ": the sandbox's closed network does not reach GitHub, where uv downloads Pythons from.";
         } catch (IOException | RuntimeException e) {
             return "uv: Python " + w.version() + " could not be installed (" + e.getMessage() + "); on a closed network uv's own download will be refused.";
         } finally {

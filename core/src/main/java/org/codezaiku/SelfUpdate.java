@@ -1,5 +1,6 @@
 package org.codezaiku;
 
+import org.codezaiku.exec.Programs;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
@@ -412,7 +413,7 @@ public final class SelfUpdate {
             out.println("codezaiku: checksum verified");
             Path unpack = work.resolve("x");
             Files.createDirectories(unpack);
-            Process p = new ProcessBuilder("tar", "xzf", tarPath.toString(), "-C", unpack.toString()).redirectErrorStream(true).start();
+            Process p = Programs.builder(null, "tar", "xzf", tarPath.toString(), "-C", unpack.toString()).redirectErrorStream(true).start();
             String o = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             if (p.waitFor() != 0) throw new IOException("could not unpack " + tar + ": " + o.strip());
             Path fresh = unpack.resolve("codezaiku");

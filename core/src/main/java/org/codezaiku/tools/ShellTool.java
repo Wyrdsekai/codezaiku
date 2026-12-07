@@ -1,5 +1,6 @@
 package org.codezaiku.tools;
 
+import org.codezaiku.exec.Programs;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -12,7 +13,9 @@ import java.util.regex.Pattern;
 import org.codezaiku.Config;
 import org.codezaiku.exec.GitDirGuard;
 import org.codezaiku.exec.GitOutside;
+import org.codezaiku.exec.RulePaths;
 import org.codezaiku.exec.Sandbox;
+import org.codezaiku.exec.Without;
 
 import java.util.List;
 import java.util.Map;
@@ -251,15 +254,19 @@ public final class ShellTool implements Tool {
         // the host shell. Off by default — see ContainerExec. The drain/timeout logic below is unchanged.
         ProcessBuilder pb;
         if (ContainerExec.active()) {
-            pb = new ProcessBuilder("docker", "exec", "-w", ContainerExec.workdir(),
+            pb = Programs.builder(scope.root(), "docker", "exec", "-w", ContainerExec.workdir(),
                     ContainerExec.cid(), "bash", "-lc", cmd).redirectErrorStream(true);
             commandEnv(pb.environment());
         } else {
             // Through the sandbox: the command reads and writes the project and the run's own folders, and the rest of the file
             // system is closed to it. The environment is set before the rules are made, so what it puts on PATH can be read.
-            pb = Sandbox.in(scope.root()).env(ShellTool::commandEnv).named(cmd)
-                    .shell(ProjectEnv.prelude(scope.root()) + cmd)   // installs go to the project's own environment, not the user's
-                    .redirectErrorStream(true);
+            try {
+                pb = Sandbox.in(scope.root()).env(env -> { commandEnv(env); Without.onPath(scope.root(), env); }).named(cmd)
+                        .shell(commandLine(scope.root(), cmd))   // installs go to the project's own environment, not the user's
+                        .redirectErrorStream(true);
+            } catch (Sandbox.NotLaunched e) {
+                return e.getMessage();   // the sandbox's own folder stands replaced: the command is refused in a sentence, not run
+            }
         }
         // The shell is unscoped, so a `sed -i` or `mv` here writes files the ledger never sees. Rather
         // than flag EVERY shell call (most only read, which would make the incompleteness signal noise),
@@ -277,6 +284,15 @@ public final class ShellTool implements Tool {
         } finally {
             RUNNING.remove(proc);
         }
+    }
+
+    /**
+     * The line a command of the model runs as: the project environment's prelude, then the stand-ins of the programs the job is without
+     * ({@link Without#prefix}) first on PATH, then the command. The stand-ins come after the prelude, which puts the project's own bins
+     * first, and inside the line, so that a login shell's profile, which runs before the line, cannot put the programs back in front.
+     */
+    static String commandLine(Path root, String cmd) {
+        return ProjectEnv.jobLine(root, cmd, true);
     }
 
     /** The commands running now, which {@link #stopRunning} ends when a person stops the turn or the program is ended. */
@@ -360,6 +376,7 @@ public final class ShellTool implements Tool {
                     + out + wrapperFallbackHint(cmd, proc.exitValue(), out)
                     + sandboxNote(!ContainerExec.active() && Sandbox.found().on(), proc.exitValue(), out)
                     + (ContainerExec.active() ? "" : Sandbox.refusedNote(scope.root(), startedAt))
+                    + (ContainerExec.active() ? "" : RulePaths.noteFor(scope.root(), out))   // a path refused under a link: once, with what opens it
                     + (ContainerExec.active() ? "" : GitOutside.shellNote(scope.root(), cmd))
                     + (ContainerExec.active() ? "" : GitDirGuard.afterCommand(scope.root()));
         }

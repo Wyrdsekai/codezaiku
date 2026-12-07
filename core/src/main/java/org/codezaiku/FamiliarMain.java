@@ -1,12 +1,17 @@
 package org.codezaiku;
 
+import org.codezaiku.exec.JobGroup;
+import org.codezaiku.exec.Programs;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.codezaiku.ask.AnswerTool;
 import org.codezaiku.drive.HttpSettings;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.acp.AcpServer;
+import org.codezaiku.drive.Ceiling;
 import org.codezaiku.drive.DriveClient;
 import org.codezaiku.drive.Auto;
+import org.codezaiku.drive.JobLine;
 import org.codezaiku.drive.SavedModels;
 import org.codezaiku.drive.Fallback;
 import org.codezaiku.drive.Spend;
@@ -16,6 +21,10 @@ import org.codezaiku.gate.GateLoader;
 import org.codezaiku.library.Library;
 import org.codezaiku.loop.FamiliarLoop;
 import org.codezaiku.report.Sarif;
+import org.codezaiku.run.AskVerb;
+import org.codezaiku.run.ResultDocument;
+import org.codezaiku.run.ReviewVerb;
+import org.codezaiku.run.WorktreeBranch;
 import org.codezaiku.run.RunVerb;
 import org.codezaiku.tools.ToolRegistry;
 import org.codezaiku.tools.VerifyTool;
@@ -33,6 +42,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.ByteBuffer;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -45,11 +55,14 @@ import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.Map;
 import java.util.Set;
@@ -62,6 +75,7 @@ import org.codezaiku.library.ProjectConventions;
 import org.codezaiku.loop.CodeMode;
 import org.codezaiku.loop.FamiliarMemory;
 import org.codezaiku.lsp.LspClient;
+import org.codezaiku.mcp.McpJobs;
 import org.codezaiku.mcp.McpServer;
 import org.codezaiku.ops.ConcludeTool;
 import org.codezaiku.ops.Exec;
@@ -96,6 +110,7 @@ import org.codezaiku.shape.ProjectFacts;
 import org.codezaiku.shape.ProjectShape;
 import org.codezaiku.redact.Redactor;
 import org.codezaiku.review.DiffBundler;
+import org.codezaiku.review.WorkingTreeChange;
 import org.codezaiku.review.ReportFindingTool;
 import org.codezaiku.review.ReviewReport;
 import org.codezaiku.tools.AnswerDraftTool;
@@ -104,9 +119,12 @@ import org.codezaiku.tools.GivenAddresses;
 import org.codezaiku.tools.PathScope;
 import org.codezaiku.tools.ReadDepSourceTool;
 import org.codezaiku.tools.ReplaceSymbolTool;
+import org.codezaiku.tools.WebLedger;
 import org.codezaiku.tools.WebSearchTool;
+import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.GitDirGuard;
 import org.codezaiku.exec.GitOutside;
+import org.codezaiku.exec.GitFolders;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.exec.Shell;
 
@@ -147,7 +165,7 @@ public final class FamiliarMain {
     private static final String MODEL = Config.get("CODEZAIKU_MODEL", "local-model");
 
     /** Reported by `codezaiku --version` and by the MCP server handshake. */
-    public static final String VERSION = "0.3.21";
+    public static final String VERSION = "0.3.22";
 
     /**
      * Lucene announces on every start that the vector incubator module is not enabled. It is
@@ -191,8 +209,16 @@ public final class FamiliarMain {
     public static void endWhatThisProgramStarted(boolean tell) {
         AtEnd.programEnds();   // first: a job whose command is stopped below does not claim its own end, nor start another model call
         ShellTool.stopRunning();
+        try { JobGroup.endAll(); } catch (RuntimeException ignored) { }   // every job's group, and what runs in it, before the put-back below
         try {
-            List<ProcessHandle> kids = ProcessHandle.current().descendants().toList();
+            // a job the MCP server started is not this program's to end here: a task's or async's goes on, and one a call waits for is
+            // ended by the server itself (McpServer.endWaitedFor), as a cancel ends it, so that it writes its document
+            List<ProcessHandle> kids = new ArrayList<>();
+            for (ProcessHandle c : ProcessHandle.current().children().toList()) {
+                if (McpJobs.startedHere(c)) continue;
+                kids.add(c);
+                c.descendants().forEach(kids::add);
+            }
             kids.forEach(ProcessHandle::destroy);
             Thread.sleep(200);   // a moment to go down politely
             for (ProcessHandle h : kids) if (h.isAlive()) h.destroyForcibly();
@@ -209,7 +235,8 @@ public final class FamiliarMain {
     public static void main(String[] args) {
         HttpSettings.apply();
         quietenThirdPartyStartupNoise();
-        if (args.length >= 1 && ENDS_ITS_CHILDREN.contains(args[0])) endChildrenAtExit(args[0]);
+        // a review that is a job (ReviewVerb) has the kill path of a job, as a run has: not this one beside it
+        if (args.length >= 1 && ENDS_ITS_CHILDREN.contains(args[0]) && !(args[0].equals("review") && ReviewVerb.isJob(args))) endChildrenAtExit(args[0]);
         // --model <saved name|model id>: the model for this job, for the verbs that take one (code, loop, review, research, chat).
         // `run` reads its own flags, and `model set` has a --model of its own.
         String modelFlag = null;
@@ -220,6 +247,11 @@ public final class FamiliarMain {
                 if (wait != null) { waitFlag = Double.parseDouble(wait); args = withoutFlag(args, "--wait"); }
                 String over = flag(args, "--overseer", null);   // --overseer <saved name>: the model that plans and reviews while --model does the work
                 if (over != null) { overseerFlag = over; args = withoutFlag(args, "--overseer"); }
+                if (args[0].equals("code") || args[0].equals("loop") || args[0].equals("decompose")) {
+                    // --open-refs: in a linked worktree, the repository's refs open to the job's commands as before (WorktreeBranch)
+                    List<String> rest = new ArrayList<>(List.of(args));
+                    if (rest.remove(WorktreeBranch.OPTION)) { openRefsFlag = true; args = rest.toArray(new String[0]); }
+                }
             } catch (IllegalArgumentException e) { System.err.println("codezaiku: " + e.getMessage()); System.exit(2); }
             if (modelFlag != null) args = withoutFlag(args, "--model");
         }
@@ -344,7 +376,8 @@ public final class FamiliarMain {
             Path r = Path.of(args[1]);
             try {
                 var mem = new FamiliarMemory(r);
-                Process p = Shell.pb("cargo build 2>&1").directory(r.toFile())
+                // cargo found where no job writes and started by its full path, no login shell between (Programs)
+                Process p = Programs.builder(null, List.of("cargo", "build")).directory(r.toFile())
                         .redirectErrorStream(true).start();
                 String out; try (var in = p.getInputStream()) { out = new String(in.readAllBytes()); }
                 p.waitFor();
@@ -384,7 +417,9 @@ public final class FamiliarMain {
             try (var lsp = LspClient.forProject(r, lang)) {
                 if (lsp == null) { System.out.println("no language server for " + lang); return; }
                 long t0 = System.currentTimeMillis();
-                String diag = lsp.check(f, Files.readString(f));
+                String text = Descent.textIn(r, f, Long.MAX_VALUE);   // a file of the project's: by descent (Descent)
+                if (text == null) { System.out.println("lsp-check: " + f + " is no plain UTF-8 file of the project's"); return; }
+                String diag = lsp.check(f, text);
                 System.out.println("(" + (System.currentTimeMillis() - t0) + "ms)\n"
                         + (diag.isBlank() ? "(clean — no LSP errors)" : diag));
             } catch (Exception e) { System.out.println("lsp-check EXC: " + e); }
@@ -656,14 +691,31 @@ public final class FamiliarMain {
             triage(target, baseUrl, maxIter, ceiling);
             return;
         }
+        if (args.length >= 2 && args[0].equals("ask")) {
+            // a question about the code, answered by reading: a job with one document, as a review job is
+            AskVerb.main(Arrays.copyOfRange(args, 1, args.length), modelFlag);
+            return;
+        }
+        if (args.length >= 2 && args[0].equals("review") && ReviewVerb.isJob(args)) {
+            // a review with the options of a job (one document with --output-format json, --uncommitted, --brief, a run's options)
+            ReviewVerb.main(Arrays.copyOfRange(args, 1, args.length), modelFlag);
+            return;
+        }
         if (args.length >= 2 && args[0].equals("review")) {
             // review <projectRoot> [scopeSpec/diffRef] [drive] [maxTurns] — read-only review → findings.
             Path root = Path.of(args[1]);
             String scopeSpec = (args.length >= 3 && !args[2].isBlank()) ? args[2] : null;
+            if (scopeSpec != null && scopeSpec.startsWith("-")) {   // it would reach git as an option
+                System.err.println("codezaiku review: " + scopeSpec + " is not a scope: a scope is a git ref or range (main..HEAD), or @ and the "
+                        + "path of a patch file");
+                System.exit(2);
+            }
             String baseUrl = driveArg(args, 3);
             int maxTurns = args.length >= 5 ? Integer.parseInt(args[4]) : 30;
             refusedAtCapOrExit(baseUrl, modelFlag, Auto.Job.of("review", "B", true, root));
-            String summary = review(root, scopeSpec, baseUrl, maxTurns, modelFlag).summary();
+            String summary;
+            try { summary = review(root, scopeSpec, baseUrl, maxTurns, modelFlag).summary(); }
+            catch (DiffUnreadable e) { System.err.println("codezaiku review: " + e.getMessage()); System.exit(1); return; }
             System.out.println("\n=== REVIEW ===\n" + anchorReview(root, scopeSpec, summary));
             writeSarif(lastReviewFindings);
             System.exit(0);
@@ -823,7 +875,7 @@ public final class FamiliarMain {
                     if (!Files.exists(cfg)) writeStarterConfig(false);
                     String editor = Config.get("EDITOR", System.getenv("EDITOR"));
                     if (editor == null || editor.isBlank()) editor = "vi";
-                    return new ProcessBuilder(editor, cfg.toString()).inheritIO().start().waitFor();
+                    return Programs.builder(null, editor, cfg.toString()).inheritIO().start().waitFor();   // the editor where no job writes
                 }
                 case "list" -> {
                     Path src = Config.source();
@@ -997,12 +1049,13 @@ public final class FamiliarMain {
         }
         for (String rd : new String[]{"README.md", "README", "readme.md"}) {
             Path f = root.resolve(rd);
-            if (Files.isRegularFile(f)) {
-                try {
-                    String txt = Files.readString(f);
-                    ctx.append("README (head):\n")
-                       .append(txt, 0, Math.min(txt.length(), 4000)).append('\n');
-                } catch (IOException ignored) { }
+            // by descent, no link followed out of the project, only its head (Descent); masked as a tool's answer is
+            if (Descent.isFileIn(root, f)) {
+                String txt = Descent.textIn(root, f, 3L * 4001 + 4);
+                if (txt != null) {
+                    Redactor.Result red = Redactor.redact(txt.substring(0, Math.min(txt.length(), 4000)), rd);
+                    ctx.append("README (head):\n").append(red.text()).append(red.note()).append('\n');
+                }
                 break;
             }
         }
@@ -1054,8 +1107,11 @@ public final class FamiliarMain {
         return def;
     }
 
-    private static void usage() {
-        System.err.println("""
+    private static void usage() { System.err.println(usageText()); }
+
+    /** The usage text the program prints when it is given no verb it knows. */
+    public static String usageText() {
+        return """
             codezaiku — a coding and development harness that runs on local models or hosted APIs
 
             USAGE
@@ -1091,11 +1147,27 @@ public final class FamiliarMain {
                                                 import is restore (never overwrites unless --force).
 
             CODING — edit and maintain a project
-              code|loop <project> <goal|@file> [drive] [maxTurns]
+              code|loop <project> <goal|@file> [drive] [maxTurns] [--open-refs]
                                                 work on a project until the goal is met
-              decompose <project> <goal|@file> [drive] [maxTurns]
+              decompose <project> <goal|@file> [drive] [maxTurns] [--open-refs]
                                                 same, with an explicit TODO the loop tracks
-              review <project> [gitRef] [drive] read-only code review -> findings, no edits
+              review <project> [gitRef] [drive] read-only code review -> findings, no edits; gitRef may be a
+                                                range (A..B, A...B, as git diff takes it)
+                --output-format json            one document: findings, those it could not place, what was
+                                                reviewed and how it was shown; exit 0 reviewed · 2 incomplete · 1 failed
+                --uncommitted                   the working tree against HEAD, new files included
+                --brief <text|@FILE>            what to look for, in your words, put before the model
+                also as run takes them: --rules, --without, --max-usd, --model, --task-id, --max-turns, --drive,
+                                                --no-web, --status-file, -q, --quiet, --no-session, --provider, --wait, --no-commit
+                                                (in force always: a review never moves a ref)
+              ask <project> --text <question|@FILE>
+                                                a question about the code, answered by reading: the answer,
+                                                and each claim's code quoted by the model, placed by the harness
+                --output-format json            one document: the answer, its citations (file, lines, the code),
+                                                those it could not place; exit 0 answered · 2 incomplete · 1 failed
+                also as run takes them: --rules, --without, --max-usd, --model, --task-id, --max-turns, --drive,
+                                                --status-file, -C/--workspace, -t, -q, --quiet, --no-session, --provider,
+                                                --wait, --no-web (an ask uses no web in any case)
               reverse [project] [--drive URL]   the repo, backwards: the one prompt that would
                                                 have vibe-coded it from scratch
 
@@ -1141,10 +1213,42 @@ public final class FamiliarMain {
                 --overseer <saved name>         a stronger model that writes the plan and reviews the work,
                                                 while --model does it; auto picks one when a stronger model is saved
                 -q                              silence narration entirely
+                --check '<command>'             the check of the job: the done check the work is held to,
+                                                the project's tests as the model is told them, and the
+                                                verdict; the harness runs no other test in the job
+                --check-timeout <seconds>       its limit each run (180); one that runs out is said so
+                --report                        one call after the run for the model's hand-back: what it
+                                                assumed, what is not done, its questions (the "report" field)
+                --rules <text|@FILE>            your standing rules for the job, in the system prompt on
+                                                every turn, after the project's conventions
+                --without <name>[,<name>…]      programs the job's commands do not have: each is a stand-in
+                                                that says so and exits 127 (setting run.without)
+                --no-commit                     at the end git is as it was when the job began (HEAD, the branch,
+                                                the index); the work is left in the working tree, uncommitted
+                --open-refs                     in a linked worktree under the sandbox, the repository's branches,
+                                                tags, stash and fetch open to the job as before (setting
+                                                run.open_refs); without it the job commits on a detached HEAD
+                                                and its commits are put on the worktree's branch at its end
+                --max-usd <amount>              the most the run may spend: a call that could pass it is not
+                                                made, and the run ends incomplete (needs the model's prices)
+                --keep                          keep the job for a follow-up (setting run.keep), for 14 days
+                --continue <id> --text <more>   a follow-up to a kept job, in the same workspace, from its
+                                                conversation; its options hold unless given again
+                --plan                          read and hand over a plan (its steps, the check, what it would
+                                                assume); nothing is written. Kept, --continue <id> works it
+                --no-web                        no web search, page or library question of the harness's own
+                                                in this job (setting run.no_web); the "web" field says what went out
+                --status-file <path>            what the job is doing while it runs: one JSON object written there whole
+                                                at every turn and every 15 s (setting run.status_every), the document
+                                                so far, and at the end the whole document; a path outside the workspace
+                                                and the folders its commands write, where no other file is
                 --text @FILE  (or -)            read the task from a file (or stdin). Windows needs
                                                 this for a task over ~8K: cmd.exe refuses a longer
                                                 command line, so the .bat launcher never starts
-                exit codes: 0 finished · 2 ran out of turns (files[] is still real) · 1 failed
+                also taken: -t (--text), -C/--workspace <folder>, --drive <address>, --max-turns <n>, --quiet,
+                            --no-session, --provider <name>, --wait <minutes>
+                exit codes: 0 finished (planned for --plan) · 2 ran out of turns or reached --max-usd (files[] is still
+                            real) · 1 failed
               --version                         print the version and exit — the health check
 
             SETUP
@@ -1174,7 +1278,7 @@ public final class FamiliarMain {
             --overseer <saved name> has a stronger model review the work; auto.overseer on makes auto pair one.
             config set fallback <saved name>: a job whose model does not answer or is busy runs on that one, and says so.
             Configuration is by environment variable; see docs/CONFIGURATION.md.
-            """.formatted(DEFAULT_DRIVE));
+            """.formatted(DEFAULT_DRIVE);
     }
 
     /** A goal of the form {@code @/path/to/file} is read from that file (avoids shell-quoting a long,
@@ -1222,14 +1326,21 @@ public final class FamiliarMain {
         // Shared language-server client: per-edit diagnostics + edit_file symbol-span fallback + replace_symbol.
         var lsp = LspClient.forProject(root, ProjectFacts.language(root));
         var tools = ToolRegistry.standard(root, lsp);
+        HeldBranch held = holdBranch(root, "decompose");
+        if (held.refusal() != null) { System.err.println(held.refusal()); System.exit(3); }   // another job holds this worktree's branch now
         FamiliarLoop.Result result;
         try {
             result = new FamiliarLoop(drive, tools, root, goal, maxTurns, library, index)
                     .lsp(lsp)
+                    .worktree(held.kickoff())
                     .run();
         } finally { DriveClient.stopCounting(); }
         System.out.println("\n=== LOOP " + (result.done() ? "task_done" : "ended")
                 + " after " + result.turns() + " turns ===\n" + result.summary());
+        // one loop, one job: its group ends first, before the worktree's end (JobGroup)
+        String left = JobGroup.line(JobGroup.jobEnding(root));
+        if (left != null) System.out.println(left);
+        held.end();
         try { System.out.println(settle("decompose", root, chosenModel, usage, 0, null, null, null, ending.claim()).line()); } finally { ending.over(); }
         System.out.println("(read the code at " + root + " to judge quality)");
         try { index.close(); } catch (Exception ignored) { }
@@ -2492,14 +2603,54 @@ public final class FamiliarMain {
     private static void loop(Path root, String goal, String baseUrl, int maxTurns, String gateName, String model) {
         refusedAtCapOrExit(baseUrl, model, Auto.Job.of("code", Auto.tierForCoding(goal, false), true, root));
         closingLinesAtEnd = true;   // the person or host reading `code` gets its last lines however it ends
-        Tracked t = runLoopTracked(root, goal, baseUrl, maxTurns, gateName, null, model);
+        HeldBranch held = holdBranch(root, "code");
+        if (held.refusal() != null) { System.err.println(held.refusal()); System.exit(3); }   // another job holds this worktree's branch now
+        Tracked t = runLoopTracked(root, goal, baseUrl, maxTurns, gateName, null, model, null, JobTerms.worktreeOnly(held.kickoff()));
         if (AtEnd.ending()) return;   // ended by a signal: the program's end says the job's last lines, once
         FamiliarLoop.Result result = t.result();
         System.out.println("\n=== LOOP " + (result.done() ? "task_done" : "STOPPED")
                 + " after " + result.turns() + " turns ===");
         System.out.println(result.summary());
         if (t.run() != null) System.out.println(t.run().line());
+        held.end();
         System.exit(result.done() ? 0 : 1);
+    }
+
+    /** --open-refs on the command line of code, loop or decompose. */
+    private static volatile boolean openRefsFlag;
+
+    /**
+     * A job of code, loop or decompose in a linked worktree: its branch held for it ({@link WorktreeBranch}), its end done by the job, or
+     * by the program's end when the job does not get there (a kill), within the put-back's budget, its lines printed either way.
+     */
+    public record HeldBranch(WorktreeBranch branch, AtEnd.Task atEnd) {
+        public String kickoff() { return branch == null || atEnd == null ? null : branch.kickoff(); }
+
+        /** Why the job may not begin: another job that is still running holds this worktree's branch; null when it begins. */
+        public String refusal() { return branch == null ? null : branch.refusal(); }
+
+        /** The job's own end: the branch settled and said, unless the program's end took it. */
+        void end() { endLines().forEach(System.out::println); }
+
+        /** The job's own end: the branch settled, and its lines; none when the program's end took it, or there was nothing to hold. */
+        public List<String> endLines() {
+            if (branch == null || atEnd == null || !atEnd.claim()) return List.of();
+            try { branch.end(10 * 60_000L); return branch.lines(); } finally { atEnd.over(); }
+        }
+    }
+
+    static HeldBranch holdBranch(Path root, String who) { return holdBranch(root, who, true); }
+
+    /**
+     * {@code printsAtItsEnd}: the program's end, when it takes the job's end (a kill), prints its lines; an MCP server, whose output is its
+     * protocol, prints nothing and says them in the call's answer when the call ends.
+     */
+    public static HeldBranch holdBranch(Path root, String who, boolean printsAtItsEnd) {
+        WorktreeBranch b = WorktreeBranch.begin(root.toAbsolutePath().normalize(), who, openRefsFlag || WorktreeBranch.openBySetting());
+        if (b == null) return new HeldBranch(null, null);
+        if (b.refusal() != null) return new HeldBranch(b, null);
+        AtEnd.Task t = AtEnd.add(() -> { b.end(WorktreeBranch.killBudgetMs()); if (printsAtItsEnd) b.lines().forEach(System.out::println); });
+        return new HeldBranch(b, t);
     }
 
     /**
@@ -2531,6 +2682,22 @@ public final class FamiliarMain {
         Sandbox.model(root, hosted);
         if (out != null) for (String line : Sandbox.lines(root, hosted)) out.println(line);
         if (out != null) Sandbox.say(root, out::println);    // the line of the job's first command: the Gradle fetch, when one is made
+    }
+
+    /**
+     * Why a ceiling on the model a job of {@code kind} would pick (named, or best judgement's) is refused, in the job's own sentence: a
+     * model whose prices are not known and whose calls are not free; null when it holds. No server is asked anything.
+     */
+    public static String ceilingRefusal(String kind, String drive, String model, Path root) {
+        try {
+            SavedModels.Choice c = picked(drive, model, Auto.Job.of(kind, "B", true, root));
+            Ceiling.pricesFor(c.entry(), c.model(), c.drive());
+            return null;
+        } catch (Ceiling.Unpriced e) {
+            return e.getMessage();
+        } catch (RuntimeException e) {
+            return null;   // the job itself says what it finds
+        }
     }
 
     /** The pick alone: auto's or the one named, refused at a cap reached; no server is asked anything. */
@@ -2647,10 +2814,64 @@ public final class FamiliarMain {
      * unscoped shell command that could modify files also ran, in which case the list is a lower bound
      * and the caller should reconcile against git rather than present it as the whole set.
      */
-    public record Tracked(FamiliarLoop.Result result, List<String> files, boolean filesComplete, ModelRun run, ModelRun overseer) {
+    public record Tracked(FamiliarLoop.Result result, List<String> files, boolean filesComplete, ModelRun run, ModelRun overseer, JobEnd end) {
+        public Tracked(FamiliarLoop.Result result, List<String> files, boolean filesComplete, ModelRun run, ModelRun overseer) { this(result, files, filesComplete, run, overseer, null); }
         public Tracked(FamiliarLoop.Result result, List<String> files, boolean filesComplete, ModelRun run) { this(result, files, filesComplete, run, null); }
         public Tracked(FamiliarLoop.Result result, List<String> files, boolean filesComplete) { this(result, files, filesComplete, null); }
     }
+
+    /**
+     * What a job's caller set for it beyond the task ({@code codezaiku run}'s options): the check the work is held to and its time limit,
+     * the caller's standing rules, the programs its commands are without, whether a hand-back is asked for at the end, the ceiling on its
+     * spend, and an earlier round of the same job to go on from with the caller's follow-up. {@link #NONE}: a job as every job was.
+     */
+    public record JobTerms(String check, int checkTimeoutSec, String rules, List<String> without, boolean report, Ceiling ceiling,
+                           FamiliarLoop.Carried carried, String followUp, boolean noCommit, boolean plan, boolean noWeb,
+                           FamiliarLoop.Progress progress, boolean line, String worktree, Runnable beforeEnd) {
+        public static final JobTerms NONE = new JobTerms(null, 180, null, List.of(), false, null, null, null, false, false, false, null, false, null, null);
+
+        /** Only what the model is told of a detached HEAD in a worktree (run.WorktreeBranch#kickoff); null: none. */
+        public static JobTerms worktreeOnly(String note) {
+            return note == null ? NONE : new JobTerms(null, 180, null, List.of(), false, null, null, null, false, false, false, null, false, note, null);
+        }
+
+        /**
+         * These terms with {@code beforeEnd}: what the caller runs in the sandbox for the job once its loop is over (run's --check, the
+         * project's tests for the verdict and the hand-back). It runs the job's code, so it runs inside the job's group, after the model's
+         * place on its server is given back and before the group ends (JobGroup); not when the program is ending.
+         */
+        public JobTerms withBeforeEnd(Runnable r) {
+            return new JobTerms(check, checkTimeoutSec, rules, without, report, ceiling, carried, followUp, noCommit, plan, noWeb, progress, line, worktree, r);
+        }
+
+        FamiliarLoop applyTo(FamiliarLoop loop) {
+            if (check != null && !check.isBlank()) loop.givenCheck(check, checkTimeoutSec);
+            if (rules != null && !rules.isBlank()) loop.rules(rules);
+            if (without != null && !without.isEmpty()) loop.without(without);
+            if (carried != null) loop.carryOn(carried, followUp);
+            if (noCommit) loop.noCommit();
+            if (worktree != null) loop.worktree(worktree);
+            if (noWeb) loop.noWeb();
+            if (plan) loop.planOnly();
+            if (progress != null) loop.progress(progress);
+            return loop;
+        }
+    }
+
+    /**
+     * The prices a job's ceiling holds its model to ({@link Ceiling#pricesFor}), null without a ceiling; {@link Ceiling.Unpriced} for a
+     * model that cannot hold one, and for a distiller seat whose calls cannot be priced. One place for every job that takes a ceiling.
+     */
+    static double[] ceilingPrices(JobTerms terms, SavedModels.Choice chosen) {
+        if (terms == null || terms.ceiling() == null) return null;
+        double[] prices = Ceiling.pricesFor(chosen.entry(), chosen.model(), chosen.drive());
+        Ceiling.distillerCostsNothing(Config.get("CODEZAIKU_DISTILLER_URL"));   // the distiller seat's calls cannot be priced
+        return prices;
+    }
+
+    /** What a job left that its caller asked for: the hand-back (null when none was asked), the state a later round needs, the mode it ran in. */
+    public record JobEnd(FamiliarLoop.HandBack handBack, FamiliarLoop.Carried carried, String mode, int assumedWindow, FamiliarLoop.Plan plan,
+                         List<String> copies) { }
 
     /**
      * What a job ran on and what it cost: the saved model's name (blank when none), the model id, the host, the tokens, the dollars;
@@ -2702,9 +2923,17 @@ public final class FamiliarMain {
 
     public static Tracked runLoopTracked(Path root, String goal, String baseUrl, int maxTurns,
                                          String gateName, String modeOverride, String model, Hooks hooks) {
+        return runLoopTracked(root, goal, baseUrl, maxTurns, gateName, modeOverride, model, hooks, JobTerms.NONE);
+    }
+
+    /** As above, with what the job's caller set for it ({@link JobTerms}). */
+    public static Tracked runLoopTracked(Path root, String goal, String baseUrl, int maxTurns,
+                                         String gateName, String modeOverride, String model, Hooks hooks, JobTerms terms) {
+        if (terms == null) terms = JobTerms.NONE;
         // The task is the person's words (or the host's, for a run another program asked for): an address in it may be opened. Only
         // the task as it came: what the harness adds to it below, and what a pass of its own writes later, gives nothing.
         GivenAddresses.personSaid(goal);
+        if (terms.followUp() != null) GivenAddresses.personSaid(terms.followUp());   // a later round's words are the person's too
         // C/M/R task-shape (SPEC_CODEZAIKU_AS_FAMILIAR §6): resolve the mode, surface it with evidence, and
         // prepend its shaping guidance to the goal so the small model gets the right posture.
         CodeMode mode = CodeMode.resolve(root, goal, modeOverride);
@@ -2717,18 +2946,31 @@ public final class FamiliarMain {
         Auto.Job job = Auto.Job.of("code", Auto.tierForCoding(goal, mode == CodeMode.CREATE), true, root);
         boolean autoPick = model != null && model.strip().equalsIgnoreCase(Auto.NAME) || ((model == null || model.isBlank()) && Auto.isDefault());
         SavedModels.Choice chosenModel = chosen(baseUrl, model, job);
+        // A ceiling on the job's spend holds only on a model whose prices are known, or whose calls cost nothing: else refused here, before
+        // anything is sent (Ceiling.Unpriced)
+        double[] ceilingPrices = ceilingPrices(terms, chosenModel);
         System.out.println("model: " + chosenModel.entry().describe());
         sandboxFor(root, chosenModel.drive(), System.out);
         // Where no command runs (a hosted model, no sandbox here) the model is told at the start, so it plans the work without them
         if (!Sandbox.commandsRun(root)) goal = goal + "\n\nNOTE: " + Sandbox.whyNoCommands();
+        // a plan only (run --plan): nothing is written, its commands may only read the project, and the model is told so after its task
+        if (terms.plan()) { Sandbox.readOnly(root); goal = goal + "\n\n" + FamiliarLoop.PLAN_ONLY; }
         var drive = new DriveClient(chosenModel.drive(), chosenModel.model()).effort(chosenModel.entry().effort());
+        if (terms.ceiling() != null) drive.ceiling(terms.ceiling(), ceilingPrices);
         // The overseer seat: a stronger model that writes the plan and reviews the work, while the drive does it (2026-10-18)
         SavedModels.Choice overseerChoice = overseerFor(chosenModel, autoPick, job);
         DriveClient overseer = overseerChoice == null ? null : new DriveClient(overseerChoice.drive(), overseerChoice.model()).effort(overseerChoice.entry().effort());
+        if (overseer != null && terms.ceiling() != null) overseer.ceiling(terms.ceiling(), Ceiling.pricesFor(overseerChoice.entry(), overseerChoice.model(), overseerChoice.drive()));
         if (overseerChoice != null) System.out.println(overseerChoice.why());
+        // a job's place in line on its model's server (and its overseer's), before its first model call; held for the job's life
+        // the job's tokens are counted from here: the line's reads of its server (its window read early, a model loaded) are the job's, as
+        // they were when the loop made them
         long[] usage = new long[4];
-        long startedAt = System.currentTimeMillis();
         DriveClient.countInto(usage);
+        JobLine.Held held;
+        try { held = placesFor(terms, chosenModel, drive, overseerChoice, overseer); }
+        catch (RuntimeException | Error e) { DriveClient.stopCounting(); throw e; }
+        long startedAt = System.currentTimeMillis();
         AtomicReference<FamiliarLoop> running = new AtomicReference<>();
         boolean sayAtEnd = closingLinesAtEnd;
         // ended by a signal before it got to its end: what it spent is recorded as "stopped", and `code` says so with its usual last lines
@@ -2746,31 +2988,41 @@ public final class FamiliarMain {
                 System.out.flush();
             }
         });
-        var lsp = LspClient.forProject(root, ProjectFacts.language(root));
-        var tools = ToolRegistry.standard(root, lsp); // no gate; lsp powers edit_file fallback + replace_symbol
-        tools.withGit(root, false);                   // with git.push on only: push, fetch and pull requests by CodeZaiku (an ACP client is asked as well)
+        // a plan writes nothing: a language server that writes into the project is not started for it
+        var lsp = terms.plan() ? LspClient.forReadingJob(root, ProjectFacts.language(root)) : LspClient.forProject(root, ProjectFacts.language(root));
+        var tools = terms.plan() ? ToolRegistry.readOnly(root, lsp)   // a plan only: the tools a review has
+                : ToolRegistry.standard(root, lsp); // no gate; lsp powers edit_file fallback + replace_symbol
+        if (!terms.plan()) tools.withGit(root, false);   // with git.push on only: push, fetch and pull requests by CodeZaiku (an ACP client is asked as well)
         if (hooks != null && hooks.listener() != null) tools.listener(hooks.listener());
+        if (terms.progress() != null) terms.progress().ledger(() -> tools.scope() == null ? List.of() : tools.scope().written());   // a status file's files so far
         // Tools the host brought: the MCP servers an ACP client named in session/new, already started and listed.
         if (hooks != null && hooks.extraTools() != null) for (var extra : hooks.extraTools()) tools.add(extra);
         BooleanSupplier cancel = hooks == null ? null : hooks.cancelled();
         FamiliarLoop loop = null;
         FamiliarLoop.Result result;
+        FamiliarLoop.HandBack handBack = null;
+        FamiliarLoop.Plan plan = null;
+        final JobTerms t = terms;
         try {
         // LIBRARY A/B (CODEZAIKU_LIB_OFF=1): OFF arm passes null library+index -> no idioms, no error-grounding
         // injection, no worked-examples. ProjectShape (project-shape snapshot) stays ON either way (always-on).
         if ("1".equals(Config.get("CODEZAIKU_LIB_OFF")) || "off".equalsIgnoreCase(Config.get("CODEZAIKU_LIB_OFF"))) {
             System.out.println("library: OFF (A/B baseline -- idioms + error-grounding + worked-examples disabled; project-shape still on)");
-            loop = forMode(new FamiliarLoop(drive, tools, root, goal, maxTurns, null, null), mode).lsp(lsp).cancelIf(cancel).overseer(overseer);
+            loop = t.applyTo(forMode(new FamiliarLoop(drive, tools, root, goal, maxTurns, null, null), mode).lsp(lsp).cancelIf(cancel).overseer(overseer));
             running.set(loop);
             result = loop.run();
+            if (t.plan()) plan = loop.planHandOver();   // the plan, as the hand-back is taken; --report's lists are not asked again
+            else if (t.report()) handBack = loop.handBack();   // one call after the run, however it ended; its tokens are the job's
         } else {
             try (var index = new LibraryIndex(libraryIndexDir())) {
                 if (index.available()) {
                     System.out.println("library: " + index.size() + " chunks indexed at " + libraryIndexDir());
                 }
-                loop = forMode(new FamiliarLoop(drive, tools, root, goal, maxTurns, new Library(), index), mode).lsp(lsp).cancelIf(cancel).overseer(overseer);
+                loop = t.applyTo(forMode(new FamiliarLoop(drive, tools, root, goal, maxTurns, new Library(), index), mode).lsp(lsp).cancelIf(cancel).overseer(overseer));
                 running.set(loop);
                 result = loop.run();
+                if (t.plan()) plan = loop.planHandOver();   // the plan, as the hand-back is taken; --report's lists are not asked again
+                else if (t.report()) handBack = loop.handBack();   // one call after the run, however it ended; its tokens are the job's
             }
         }
         } catch (RuntimeException | Error e) {
@@ -2778,14 +3030,17 @@ public final class FamiliarMain {
             if (ending.claim()) {
                 try { settle("code", root, chosenModel, usage, (System.currentTimeMillis() - startedAt) / 1000, "failed", null); } finally { ending.over(); }
             }
+            held.close();
             throw e;
         } finally { DriveClient.stopCounting(); }
         var scope = tools.scope();
         boolean mine = ending.claim();   // false when the program is ending: its end records the job and says its last lines
+        JobGroup.Ended leftRunning = null;
+        try {
+        ModelRun run, oversaw = null;
         try {
         String raised = null;   // the note on the model line: the overseer's part, when there is one
         // The overseer's own line and ledger entry: its calls were counted apart
-        ModelRun oversaw = null;
         if (overseer != null && loop != null) {
             long[] ou = loop.overseerUsage();
             oversaw = settle("oversee", root, overseerChoice, ou, (System.currentTimeMillis() - startedAt) / 1000, result.done() ? "success" : "incomplete", null, null, mine);
@@ -2793,17 +3048,29 @@ public final class FamiliarMain {
                     + ": " + loop.overseerReviews() + " review" + (loop.overseerReviews() == 1 ? "" : "s") + ", " + Spend.usageLine(ou, oversaw.cost(), oversaw.priced())
                     + (oversaw.servedBy().isEmpty() ? "" : ", " + Spend.servedLine(oversaw.servedBy()));
         }
-        ModelRun run = settle("code", root, chosenModel, usage, (System.currentTimeMillis() - startedAt) / 1000, result.done() ? "success" : "incomplete", raised, null, mine);
+        run = settle("code", root, chosenModel, usage, (System.currentTimeMillis() - startedAt) / 1000, result.done() ? "success" : "incomplete", raised, null, mine);
+        // what the caller runs in the sandbox for the job after its loop (run's --check, the project's tests): the job's code, so inside
+        // the job's group; the model's place on its server given back first, as it was before
+        if (terms.beforeEnd() != null && mine && !AtEnd.ending()) { held.close(); terms.beforeEnd().run(); }
+        } finally {
+            // then what a command, the check or the tests left running ends with the job, before the end does its own git (the put-back
+            // of the repository's settings, the worktree's end, the document's reading), so that no leftover writer races it (JobGroup)
+            leftRunning = JobGroup.jobEnding(root);
+        }
         if (mine) {
             System.out.println(run.line());
             for (String line : Sandbox.netLines(root, startedAt)) System.out.println(line);
             for (String line : GitOutside.lines(root, startedAt)) System.out.println(line);
+            String left = JobGroup.line(leftRunning);
+            if (left != null) System.out.println(left);
             for (String line : GitDirGuard.ended(root, startedAt, true)) System.out.println(line);
         }
         return new Tracked(result,
                 scope == null ? List.of() : scope.written(),
-                scope != null && !scope.mayBeIncomplete(), run, oversaw);
-        } finally { ending.over(); }
+                scope != null && !scope.mayBeIncomplete(), run, oversaw,
+                new JobEnd(handBack, loop == null ? null : plan != null ? loop.carriedWith(plan) : loop.carried(), mode.name(), loop == null ? 0 : loop.assumedWindow(), plan,
+                        loop == null ? List.of() : loop.copyNotes()));
+        } finally { ending.over(); held.close(); }
     }
 
     /** Read-only code REVIEW → structured findings (no edits). Reuses the familiar's navigation with the
@@ -2821,29 +3088,320 @@ public final class FamiliarMain {
         try { return reviewWith(root, scopeSpec, new DriveClient(c.drive(), c.model()).effort(c.entry().effort()), maxTurns); }
         finally {
             DriveClient.stopCounting();
+            String left = JobGroup.line(JobGroup.jobEnding(root));   // a reading job's check ran commands: they end with it (JobGroup)
+            if (left != null) System.out.println(left);
             try { System.out.println(settle("review", root, c, usage, (System.currentTimeMillis() - startedAt) / 1000, "done", null, null, ending.claim()).line()); } finally { ending.over(); }
         }
     }
 
+    /**
+     * What a review's caller set beyond its scope ({@code codezaiku review}'s options): the change in the working tree against HEAD,
+     * new files included ({@code --uncommitted}); what to look for, in the caller's words ({@code --brief}); the terms a run takes too
+     * (rules, programs it is without, a ceiling: {@link JobTerms}); and where the findings go as they are reported, so a review that is
+     * ended still says what it found. {@link #NONE}: a review as every review was.
+     */
+    public record ReviewTerms(boolean uncommitted, String brief, JobTerms terms, Consumer<List<ReviewReport.Finding>> live, boolean readsOnly) {
+        public static final ReviewTerms NONE = new ReviewTerms(false, null, JobTerms.NONE, null, false);
+    }
+
+    /**
+     * A review as it went: its last loop's result, the findings (placed and not, merged across passes and bundles), how many passes
+     * ran, and what was reviewed: the scope in words, the files and lines of the change, and how the change was shown to the model
+     * ({@code whole}; {@code bundles}; {@code cut} whenever anything was left out or shown only in part), the files left out with
+     * their reasons, the files shown in part, and, for a review in bundles, each bundle's files and how its run ended.
+     */
+    public record Reviewed(FamiliarLoop.Result last, List<ReviewReport.Finding> findings, int passes, String scope, List<String> files,
+                           int linesAdded, int linesRemoved, String shown, int diffChars, int shownChars, List<WorkingTreeChange.LeftOut> leftOut,
+                           List<CutFile> cut, List<BundleRun> bundles, ModelRun run) {
+        /** The turns the review took: every bundle's, summed, or its one loop's. */
+        public int turns() {
+            if (!bundles.isEmpty()) return bundles.stream().mapToInt(b -> b.result() == null ? 0 : b.result().turns()).sum();
+            return last == null ? 0 : last.turns();
+        }
+    }
+
+    /** A file shown to the model only in part: its part of the diff had {@code chars} characters, of which {@code shownChars} were shown. */
+    public record CutFile(String file, int chars, int shownChars) { }
+
+    /** One bundle of a review in bundles: its files, and its run's result (one per pass; the last), or null when it was not run. */
+    public record BundleRun(List<String> files, FamiliarLoop.Result result) { }
+
     static FamiliarLoop.Result reviewWith(Path root, String scopeSpec, DriveClient drive, int maxTurns) {
+        return reviewWith(root, scopeSpec, drive, maxTurns, ReviewTerms.NONE).last();
+    }
+
+    /**
+     * A review for a caller that takes a document ({@code codezaiku review --output-format json} and the options of a job): as
+     * {@link #review}, with the caller's terms, the ceiling held on the model as a run's is ({@link #ceilingPrices}, the same code),
+     * and what it reviewed, found and cost returned. Its spend goes on the ledger as every review's does.
+     */
+    public static Reviewed reviewTracked(Path root, String scopeSpec, String baseUrl, int maxTurns, String model, ReviewTerms rt) {
+        SavedModels.Choice c = chosen(baseUrl, model, Auto.Job.of("review", "B", true, root));
+        double[] prices = ceilingPrices(rt.terms(), c);
+        sandboxFor(root, c.drive(), System.out);
+        DriveClient drive = new DriveClient(c.drive(), c.model()).effort(c.entry().effort());
+        if (prices != null) drive.ceiling(rt.terms().ceiling(), prices);
+        long[] usage = new long[4];
+        DriveClient.countInto(usage);   // the line's reads of the server are the job's tokens too
+        JobLine.Held held;
+        try { held = placesFor(rt.terms(), c, drive, null, null); }
+        catch (RuntimeException | Error e) { DriveClient.stopCounting(); throw e; }
+        long startedAt = System.currentTimeMillis();
+        AtEnd.Task ending = AtEnd.add(() -> settle("review", root, c, usage, (System.currentTimeMillis() - startedAt) / 1000, "stopped"));
+        Reviewed r;
+        try { r = reviewWith(root, scopeSpec, drive, maxTurns, rt); }
+        catch (RuntimeException | Error e) {
+            if (ending.claim()) {
+                try { settle("review", root, c, usage, (System.currentTimeMillis() - startedAt) / 1000, "failed"); } finally { ending.over(); }
+            }
+            held.close();
+            throw e;
+        } finally { DriveClient.stopCounting(); }
+        JobGroup.Ended leftRunning = JobGroup.jobEnding(root);   // the review's check ran commands: they end with the job (JobGroup)
+        boolean mine = ending.claim();
+        try {
+            ModelRun run = settle("review", root, c, usage, (System.currentTimeMillis() - startedAt) / 1000,
+                    r.last() != null && r.last().done() ? "done" : "incomplete", null, null, mine);
+            if (mine) System.out.println(run.line());
+            String left = JobGroup.line(leftRunning);
+            if (mine && left != null) System.out.println(left);
+            return new Reviewed(r.last(), r.findings(), r.passes(), r.scope(), r.files(), r.linesAdded(), r.linesRemoved(), r.shown(),
+                    r.diffChars(), r.shownChars(), r.leftOut(), r.cut(), r.bundles(), run);
+        } finally { ending.over(); held.close(); }
+    }
+
+    /**
+     * A job's places in line ({@link JobLine}), before any request that may load its model: one on its model's count, and one on its
+     * overseer's when that is another. Only where somebody asked for a number ({@code model set <name> --jobs}, or the setting
+     * jobs_at_once): with neither, nothing is taken and nothing is sent. For {@code auto}, the server's number is asked in a way that loads
+     * nothing; a server that does not say it is counted as the server, through its door: a job that must run alone holds every place while
+     * its model loads ({@link DriveClient#learnAtOnce}) and records the number then said; a job that goes by a recorded number reads the
+     * server's number with its window and records it when it differs. An overseer on such a server is not counted, and its line says so.
+     * A wait the caller bounded with --wait, or that the program's end cut short, ends in {@link JobLine.NoPlace}.
+     */
+    static JobLine.Held placesFor(JobTerms terms, SavedModels.Choice worker, DriveClient drive, SavedModels.Choice overseer, DriveClient overseerDrive) {
+        if (terms == null || !terms.line()) return JobLine.Held.NONE;
+        JobLine.Limit mine = JobLine.limitFor(worker.entry(), worker.drive(), worker.model());
+        JobLine.Limit theirs = overseer == null ? null : JobLine.limitFor(overseer.entry(), overseer.drive(), overseer.model());
+        if (mine == null && theirs == null) return JobLine.Held.NONE;   // nothing asked for: nothing taken, nothing sent
+        List<JobLine.Want> wants = new ArrayList<>();
+        List<JobLine.Place> uncounted = new ArrayList<>();
+        JobLine.Want mineWant = null;
+        if (mine != null) {
+            Integer said = mine.auto() ? drive.serverSaysAtOnce() : null;
+            mineWant = mine.auto() ? new JobLine.Want(mine.server(), worker.model(), said)   // auto: the server's count, at its door
+                    : new JobLine.Want(mine, worker.model(), null);
+            wants.add(mineWant);
+        }
+        if (theirs != null) {
+            Integer said = theirs.auto() && overseerDrive != null ? overseerDrive.serverSaysAtOnce() : null;
+            if (theirs.auto() && said == null) uncounted.add(JobLine.uncounted(theirs, "the overseer's server does not say how many jobs it takes "
+                    + "without loading a model, so the overseer's calls are not counted"));
+            else wants.add(new JobLine.Want(theirs.auto() ? theirs.server() : theirs, overseer.model(), said));
+        }
+        FamiliarLoop.Progress p = terms.progress();
+        // the bound on a wait for a place: --wait when given; else, for a job an MCP server started, that server's (mcp.line_wait); else none
+        String mcpBound = System.getProperty(McpJobs.LINE_WAIT_PROPERTY);
+        boolean byServer = waitFlag < 0 && mcpBound != null && mcpBound.matches("\\d{1,6}(\\.\\d{1,6})?") && Double.parseDouble(mcpBound) > 0;
+        JobLine.Held held = JobLine.take(wants, byServer ? Double.parseDouble(mcpBound) : waitFlag > 0 ? waitFlag : 0,
+                byServer ? "mcp.line_wait, the MCP server's bound when no wait was given" : "--wait", System.err, w -> {
+            if (p == null) return;
+            p.lineWaiting(w);
+            p.state(w == null ? "starting" : "waiting", w == null ? null : "a place on " + w.server());
+        });
+        try {
+            if (p != null) p.line(withAlso(held.places(), uncounted));
+            if (mineWant != null && mineWant.atDoor()) {
+                if (held.alone(mineWant.limit())) {
+                    // every place held, and the door: its model loads now, the number then said is recorded, the door given back
+                    if (p != null) p.lineLearning(true);
+                    held.learned(mineWant.limit(), worker.model(), drive.learnAtOnce());
+                    if (p != null) p.lineLearning(false);
+                } else {
+                    held.corrected(mineWant.limit(), worker.model(), drive.learnAtOnce());   // the window read the loop makes first, read now
+                }
+            }
+        } catch (RuntimeException e) {
+            held.close();
+            throw e;
+        }
+        if (p != null) p.line(withAlso(held.places(), uncounted));
+        return held;
+    }
+
+    private static List<JobLine.Place> withAlso(List<JobLine.Place> held, List<JobLine.Place> more) {
+        List<JobLine.Place> all = new ArrayList<>(held);
+        all.addAll(more);
+        return all;
+    }
+
+    /** What an ask's caller set beyond its question: the terms a run takes too, and where the answer goes as it is given. */
+    public record AskTerms(JobTerms terms, Consumer<AnswerTool.Answer> live) { }
+
+    /** An ask as it went: its loop's result, the answer given (null when none was), and the model's spend. */
+    public record Asked(FamiliarLoop.Result last, AnswerTool.Answer answer, ModelRun run) { }
+
+    /** What the model of an ask is told in its closing turns, and when it finishes without answering. */
+    static final String ASK_CLOSING = "The reading is done. Answer now: call `" + AnswerTool.NAME + "` with what the code does and where, each "
+            + "claim with the code it rests on copied exactly from its file, then call task_done.";
+    static final String ASK_NONE = "You finished without answering through `" + AnswerTool.NAME + "`. Call it now with what the code does and "
+            + "where, each claim with the code it rests on copied exactly from its file, then call task_done.";
+
+    /** The goal of an ask: the question about this project's code, answered by reading, through the answer tool. */
+    static String askGoal(String question) {
+        return "QUESTION ABOUT THIS PROJECT'S CODE (READ-ONLY — do NOT modify any files). Find the answer by reading the code: read_file, "
+                + "search_code and shell (grep, cat) read what you need. Answer through the `" + AnswerTool.NAME + "` tool: what the code "
+                + "does and where, each claim with the code it rests on copied exactly from its file. Then call task_done. "
+                + FamiliarLoop.READS + "\n\nTHE QUESTION:\n" + question.strip();
+    }
+
+    /**
+     * A question about the code, answered by reading ({@code codezaiku ask}): a reading job, with the read-only tools of a review and the
+     * answer tool; its model chosen, its ceiling held and its spend recorded as a review's are.
+     */
+    public static Asked askTracked(Path root, String question, String baseUrl, int maxTurns, String model, AskTerms at) {
+        SavedModels.Choice c = chosen(baseUrl, model, Auto.Job.of("review", "B", true, root));
+        double[] prices = ceilingPrices(at.terms(), c);
+        sandboxFor(root, c.drive(), System.out);
+        DriveClient drive = new DriveClient(c.drive(), c.model()).effort(c.entry().effort());
+        if (prices != null) drive.ceiling(at.terms().ceiling(), prices);
+        long[] usage = new long[4];
+        DriveClient.countInto(usage);   // the line's reads of the server are the job's tokens too
+        JobLine.Held held;
+        try { held = placesFor(at.terms(), c, drive, null, null); }
+        catch (RuntimeException | Error e) { DriveClient.stopCounting(); throw e; }
+        long startedAt = System.currentTimeMillis();
+        AtEnd.Task ending = AtEnd.add(() -> settle("ask", root, c, usage, (System.currentTimeMillis() - startedAt) / 1000, "stopped"));
+        // each cited file read as a review reads a new file: a plain file, never through a link, within a size and a time limit
+        AnswerTool tool = new AnswerTool(f -> inProject(root, f), f -> WorkingTreeChange.readText(root, f, AnswerTool.MAX_FILE_BYTES, WorkingTreeChange.READ_MILLIS),
+                files -> trackedFiles(root, files)).onAnswer(at.live());
+        FamiliarLoop.Result last;
+        try {
+            var lsp = LspClient.forReadingJob(root, ProjectFacts.language(root));
+            var tools = ToolRegistry.readOnly(root, lsp).add(tool);
+            try (var index = new LibraryIndex(libraryIndexDir())) {
+                last = at.terms().applyTo(new FamiliarLoop(drive, tools, root, askGoal(question), maxTurns, new Library(), index))
+                        .lsp(lsp).report().reportsThrough(AnswerTool.NAME, ASK_CLOSING, ASK_NONE).findings(() -> tool.answer() == null ? 0 : 1).run();
+            } finally {
+                if (lsp != null) lsp.close();
+            }
+        } catch (RuntimeException | Error e) {
+            if (ending.claim()) {
+                try { settle("ask", root, c, usage, (System.currentTimeMillis() - startedAt) / 1000, "failed"); } finally { ending.over(); }
+            }
+            held.close();
+            throw e;
+        } finally { DriveClient.stopCounting(); }
+        JobGroup.Ended leftRunning = JobGroup.jobEnding(root);   // what a command of the ask left running ends with it (JobGroup)
+        boolean mine = ending.claim();
+        try {
+            ModelRun run = settle("ask", root, c, usage, (System.currentTimeMillis() - startedAt) / 1000,
+                    tool.answer() != null ? "done" : "incomplete", null, null, mine);
+            if (mine) System.out.println(run.line());
+            String left = JobGroup.line(leftRunning);
+            if (mine && left != null) System.out.println(left);
+            return new Asked(last, tool.answer(), run);
+        } finally { ending.over(); held.close(); }
+    }
+
+    /**
+     * A path the model gave, as a path from the project's root, in the file's own spelling under the project (on a file system that folds
+     * case, {@code Auth.py} is named as the file is, {@code auth.py}), so that one file is named, grouped and looked up by one spelling; a
+     * link on the way is not followed here (the reader refuses it). Null when it lies outside the project. An absolute path inside the
+     * project, by its real folder or another spelling of it, is that file.
+     */
+    static String inProject(Path root, String file) {
+        try {
+            String f = file.replace('\\', '/').strip();
+            if (f.isEmpty()) return null;
+            Path base = root.toAbsolutePath().normalize();
+            List<Path> bases = new ArrayList<>(List.of(base, spelled(base)));
+            try { bases.add(base.toRealPath()); } catch (IOException e) { /* as given */ }
+            for (Path b : bases) {
+                Path p = spelled((f.startsWith("/") ? Path.of(f) : b.resolve(f)).normalize());
+                Path at = spelled(b);
+                if (p.startsWith(at) && !p.equals(at)) return at.relativize(p).toString().replace('\\', '/');
+            }
+            return null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** A path in the spelling its file system keeps for it, where it is there (no link followed); as given where it is not. */
+    private static Path spelled(Path p) {
+        try { return p.toRealPath(LinkOption.NOFOLLOW_LINKS); } catch (IOException | RuntimeException e) { return p; }
+    }
+
+    /** Which of {@code files} git tracks in {@code root}: one {@code git ls-files} for all of them; none where git cannot say. */
+    static Set<String> trackedFiles(Path root, Collection<String> files) {
+        Set<String> out = new LinkedHashSet<>();
+        try {
+            List<String> cmd = new ArrayList<>(List.of("git", "ls-files", "-z", "--"));
+            cmd.addAll(files);
+            Process p = GitFolders.pinned(Sandbox.in(root), root, cmd).redirectErrorStream(false).start();
+            p.getOutputStream().close();
+            String text = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            p.waitFor();
+            for (String f : text.split("\u0000")) if (!f.isEmpty()) out.add(f);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            // git cannot say: none is said to be tracked
+        }
+        return out;
+    }
+
+    static Reviewed reviewWith(Path root, String scopeSpec, DriveClient drive, int maxTurns, ReviewTerms rt) {
         // HAND THE MODEL THE DIFF — do not ask it to go and fetch one. Measured: asked to review
         // "the changes in `git diff HEAD~2`", the 9B ran `git status --short`, saw a clean tree, and
         // concluded "no changes to review" — it never ran git diff at all, then wandered for 30 turns.
         // The harness already computes this diff to anchor findings, so making the model re-derive it
         // was pure risk. Machine-computed evidence outranks model judgment.
-        String diff = gitDiff(root, scopeSpec);
+        // --uncommitted: within limits on one file, the number of new files and the whole; what is over one is named, never sent
+        WorkingTreeChange.Collected change = rt.uncommitted() ? WorkingTreeChange.collect(root, WorkingTreeChange.Limits.fromSettings()) : null;
+        String diff = change != null ? change.diff() : gitDiff(root, scopeSpec);
+        List<WorkingTreeChange.LeftOut> leftOut = new ArrayList<>(change == null ? List.of() : change.leftOut());
+        String scopeWords = rt.uncommitted() ? "the working tree against HEAD, new files included"
+                : scopeSpec == null || scopeSpec.isBlank() ? "the whole project" : scopeSpec.startsWith("@") ? "the patch " + scopeSpec.substring(1) : "git diff " + scopeSpec;
+        // BUNDLING. Measured on 25 real PRs: 12 had diffs larger than DIFF_BUDGET_CHARS, so the model
+        // was shown only the first part of half the sample and reviewed the rest blind. That is the
+        // largest known drag on recall and nothing to do with the model.
+        //
+        // A diff splits cleanly at file boundaries and each file's hunk headers already carry absolute
+        // line numbers, so a per-file diff anchors exactly as well as the whole one. Only engaged when
+        // the change actually overflows — a diff that already fits is best reviewed whole, where the
+        // model sees every file at once and it costs one call.
+        List<String> filteredOut = new ArrayList<>();
+        List<DiffBundler.Bundle> bundles = diff.isBlank() || diff.length() <= DIFF_BUDGET_CHARS
+                ? List.of()
+                : DiffBundler.bundle(diff, DIFF_BUDGET_CHARS, filteredOut);
+        for (String f : filteredOut) leftOut.add(new WorkingTreeChange.LeftOut(f, WorkingTreeChange.GENERATED));
+        // one bundle: the change as that bundle holds it (the generated files it leaves out are not sent), shown whole or cut; none,
+        // when every file of a large change is generated: nothing of it is sent
+        String inline = bundles.size() == 1 ? bundles.get(0).diff() : bundles.isEmpty() && !filteredOut.isEmpty() ? "" : diff;
+        List<CutFile> cut = new ArrayList<>();
         String what;
         String evidence = "";
-        if (diff.isBlank()) {
+        int shownChars = inline.length();
+        if (inline.isBlank() && !leftOut.isEmpty()) {
+            // a change none of which is sent (every file generated, or over a limit): it is said to be that, and nothing is called
+            // "the change below", nor is the whole project reviewed in its place
+            what = noneShown(leftOut);
+            shownChars = 0;
+        } else if (diff.isBlank()) {
             what = "the project's code";
         } else {
             what = "the change below";
-            String shown = diff.length() > DIFF_BUDGET_CHARS
-                    ? diff.substring(0, DIFF_BUDGET_CHARS) + "\n[... diff truncated — read the files for the rest]"
-                    : diff;
-            String origin = scopeSpec.startsWith("@") ? "supplied patch" : "git diff " + scopeSpec;
-            evidence = "\n\nTHE CHANGE UNDER REVIEW (" + origin + "):\n"
-                     + "```diff\n" + shown + "\n```\n";
+            String shown = inline.length() > DIFF_BUDGET_CHARS
+                    ? inline.substring(0, DIFF_BUDGET_CHARS) + "\n[... diff truncated — read the files for the rest]"
+                    : inline;
+            if (inline.length() > DIFF_BUDGET_CHARS && bundles.size() <= 1) {   // in bundles, each bundle's own cut is said below
+                shownChars = DIFF_BUDGET_CHARS;
+                cut.addAll(cutFiles(inline, DIFF_BUDGET_CHARS));
+            }
+            String origin = rt.uncommitted() ? "the working tree against HEAD, new files included" : scopeSpec.startsWith("@") ? "supplied patch" : "git diff " + scopeSpec;
+            evidence = "\n\nTHE CHANGE UNDER REVIEW (" + origin + "):\n" + "```diff\n" + shown + "\n```\n";
         }
         // The model quotes the offending CODE; the harness computes the line (org.codezaiku.review).
         // Asking a model for file:line makes it do arithmetic over hunk headers, which is the usual
@@ -2861,16 +3419,20 @@ public final class FamiliarMain {
                 + "Report EVERY defect you find by calling the `report_finding` tool — one call per "
                 + "defect, as soon as you find it. It takes the offending line of code itself, copied "
                 + "exactly, and the harness works out which line that is. Report only problems: what a "
-                + "change DOES is not a defect.\n"
+                + "change DOES is not a defect." + (rt.readsOnly() ? " " + FamiliarLoop.FINDS_CODE : "") + "\n"
                 + "When you have reported every defect, call task_done. If the code is sound, call "
                 + "task_done saying so without reporting any finding. Do NOT edit anything."
+                + (rt.readsOnly() ? " " + FamiliarLoop.READS : "")
+                + briefBlock(rt.brief())
                 + evidence;
-        System.out.println("review: " + root + (scopeSpec == null ? "" : " @ " + scopeSpec));
+        System.out.println("review: " + root + (rt.uncommitted() ? " @ the working tree against HEAD" : scopeSpec == null ? "" : " @ " + scopeSpec));
 
-        var lsp = LspClient.forProject(root, ProjectFacts.language(root));
+        // a review job writes nothing: a language server that writes into the project is not started for it
+        var lsp = rt.readsOnly() ? LspClient.forReadingJob(root, ProjectFacts.language(root)) : LspClient.forProject(root, ProjectFacts.language(root));
         PathScope scope = new PathScope(root);
         var reporter = new ReportFindingTool(diff, f -> readWithinProject(scope, f));
         var tools = ToolRegistry.readOnly(root, lsp).add(reporter);
+        DiffStat stat = DiffStat.of(diff);
         // MULTI-PASS. Measured across 25 PRs at K=3: recall by the UNION of runs was 48% against 32%
         // for the mean — five of the thirteen PRs missed in one run had been found in another. The
         // findings are within reach; they just do not surface every pass. Repeating and unioning
@@ -2881,18 +3443,6 @@ public final class FamiliarMain {
         // positives, which the recall figure does not show.
         int passes = Math.max(1, Math.min(5, Integer.parseInt(Config.get("CODEZAIKU_REVIEW_PASSES", "1"))));
 
-        // BUNDLING. Measured on 25 real PRs: 12 had diffs larger than DIFF_BUDGET_CHARS, so the model
-        // was shown only the first part of half the sample and reviewed the rest blind. That is the
-        // largest known drag on recall and nothing to do with the model.
-        //
-        // A diff splits cleanly at file boundaries and each file's hunk headers already carry absolute
-        // line numbers, so a per-file diff anchors exactly as well as the whole one. Only engaged when
-        // the change actually overflows — a diff that already fits is best reviewed whole, where the
-        // model sees every file at once and it costs one call.
-        List<String> filteredOut = new ArrayList<>();
-        List<DiffBundler.Bundle> bundles = diff.isBlank() || diff.length() <= DIFF_BUDGET_CHARS
-                ? List.of()
-                : DiffBundler.bundle(diff, DIFF_BUDGET_CHARS, filteredOut);
         if (!filteredOut.isEmpty()) {
             // Announced, never silent: a file dropped quietly is indistinguishable from one reviewed
             // and found clean. Measured motivation — a 676k pandas diff was 599k of pixi.lock.
@@ -2902,7 +3452,17 @@ public final class FamiliarMain {
         if (bundles.size() > 1) {
             System.out.println("review: change is " + diff.length() / 1000 + "k — splitting into "
                     + bundles.size() + " bundles so none of it is truncated");
-            return reviewBundles(root, scopeSpec, maxTurns, bundles, passes, drive, lsp, scope);
+            List<BundleRun> runs = reviewBundles(root, scopeSpec, maxTurns, bundles, passes, drive, lsp, scope, rt);
+            int sent = 0;
+            for (DiffBundler.Bundle b : bundles) {
+                sent += Math.min(b.diff().length(), DIFF_BUDGET_CHARS);
+                if (b.diff().length() > DIFF_BUDGET_CHARS) cut.addAll(cutFiles(b.diff(), DIFF_BUDGET_CHARS));
+            }
+            FamiliarLoop.Result last = null;
+            for (BundleRun br : runs) if (br.result() != null) last = br.result();
+            sent = Math.min(sent, diff.length());   // the parts end each with a line's end, the whole may not: never more than there was
+            return new Reviewed(last, lastReviewFindings, passes, scopeWords, stat.files(), stat.added(), stat.removed(),
+                    leftOut.isEmpty() && cut.isEmpty() ? "bundles" : "cut", diff.length(), sent, List.copyOf(leftOut), List.copyOf(cut), runs, null);
         }
         try (var index = new LibraryIndex(libraryIndexDir())) {
             List<List<ReviewReport.Finding>> collected = new ArrayList<>();
@@ -2912,7 +3472,8 @@ public final class FamiliarMain {
                         : new ReportFindingTool(diff, f -> readWithinProject(scope, f));
                 var toolsN = (pass == 1) ? tools : ToolRegistry.readOnly(root, lsp).add(reporterN);
                 if (passes > 1) System.out.println("review: pass " + pass + "/" + passes);
-                last = new FamiliarLoop(drive, toolsN, root, goal, maxTurns, new Library(), index)
+                watch(rt, collected, reporterN);
+                last = rt.terms().applyTo(new FamiliarLoop(drive, toolsN, root, goal, maxTurns, new Library(), index))
                         .lsp(lsp).report().findings(() -> reporterN.findings().size()).run();
                 collected.add(reporterN.findings());
             }
@@ -2922,7 +3483,52 @@ public final class FamiliarMain {
                 System.out.println("review: " + raw + " finding(s) across " + passes
                         + " passes → " + lastReviewFindings.size() + " after merging duplicates");
             }
-            return last;
+            return new Reviewed(last, lastReviewFindings, passes, scopeWords, stat.files(), stat.added(), stat.removed(),
+                    leftOut.isEmpty() && cut.isEmpty() ? "whole" : "cut", diff.length(), shownChars, List.copyOf(leftOut), List.copyOf(cut), List.of(), null);
+        }
+    }
+
+    /** A change none of whose files is sent, in words for the goal: made only of generated files, or each left out with its reason. */
+    static String noneShown(List<WorkingTreeChange.LeftOut> leftOut) {
+        boolean generated = leftOut.stream().allMatch(l -> l.reason().equals(WorkingTreeChange.GENERATED));
+        List<String> named = new ArrayList<>();
+        for (WorkingTreeChange.LeftOut l : leftOut.subList(0, Math.min(20, leftOut.size()))) named.add(generated ? l.file() : l.file() + ": " + l.reason());
+        String list = String.join(", ", named) + (leftOut.size() > 20 ? " and " + (leftOut.size() - 20) + " more" : "");
+        return generated ? "a change made only of generated files (" + list + "), which are not shown"
+                : "a change none of whose files is shown (" + list + ")";
+    }
+
+    /** The caller's emphasis (--brief), put before the model after the review's own goal; nothing without one, so the goal is today's. */
+    static String briefBlock(String brief) {
+        if (brief == null || brief.isBlank()) return "";
+        return "\n\nWHAT WHOEVER ASKED FOR THIS REVIEW WANTS YOU TO LOOK FOR, in their words (their emphasis: report every defect you "
+                + "find all the same, each through report_finding):\n" + brief.strip();
+    }
+
+    /** The findings of the passes so far and of the one about to run, handed to whoever watches the review as each is reported. */
+    private static void watch(ReviewTerms rt, List<List<ReviewReport.Finding>> collected, ReportFindingTool now) {
+        if (rt.live() == null) return;
+        now.onReport(found -> {
+            List<List<ReviewReport.Finding>> all = new ArrayList<>(collected);
+            all.add(found);
+            rt.live().accept(ReviewReport.union(all));
+        });
+    }
+
+    /** The files and lines of a unified diff, as git wrote it: each file by its {@code diff --git} header (its new name), and the lines added and removed. */
+    record DiffStat(List<String> files, int added, int removed) {
+        static DiffStat of(String diff) {
+            List<String> files = new ArrayList<>();
+            int added = 0, removed = 0;
+            for (String line : diff.split("\n")) {
+                if (line.startsWith("diff --git ")) {
+                    int b = line.lastIndexOf(" b/");
+                    String path = b >= 0 ? line.substring(b + 3) : line.substring(11);
+                    if (!files.contains(path)) files.add(path);
+                } else if (line.startsWith("+") && !line.startsWith("+++ ")) added++;
+                else if (line.startsWith("-") && !line.startsWith("--- ")) removed++;
+            }
+            return new DiffStat(files, added, removed);
         }
     }
 
@@ -2937,49 +3543,74 @@ public final class FamiliarMain {
      * rule the multi-pass union uses, because two bundles can legitimately report the same defect when
      * a file appears in both.
      */
-    private static FamiliarLoop.Result reviewBundles(
+    private static List<BundleRun> reviewBundles(
             Path root, String scopeSpec, int maxTurns,
             List<DiffBundler.Bundle> bundles, int passes,
-            DriveClient drive, LspClient lsp, PathScope scope) {
+            DriveClient drive, LspClient lsp, PathScope scope, ReviewTerms rt) {
         List<List<ReviewReport.Finding>> collected = new ArrayList<>();
-        FamiliarLoop.Result last = null;
+        List<BundleRun> runs = new ArrayList<>();
+        boolean stopped = false;   // the ceiling was reached, or the program is ending: no bundle after it is started
         try (var index = new LibraryIndex(libraryIndexDir())) {
             int n = 0;
             for (DiffBundler.Bundle b : bundles) {
                 n++;
-                for (int pass = 1; pass <= passes; pass++) {
+                if (stopped || AtEnd.ending()) { runs.add(new BundleRun(b.files(), null)); continue; }
+                FamiliarLoop.Result last = null;
+                for (int pass = 1; pass <= passes && !stopped; pass++) {
                     var reporter = new ReportFindingTool(b.diff(), f -> readWithinProject(scope, f));
                     var tools = ToolRegistry.readOnly(root, lsp).add(reporter);
                     System.out.println("review: bundle " + n + "/" + bundles.size()
                             + (passes > 1 ? " pass " + pass + "/" + passes : "")
                             + " — " + String.join(", ", b.files()));
-                    last = new FamiliarLoop(drive, tools, root, bundleGoal(b), maxTurns,
-                            new Library(), index)
+                    watch(rt, collected, reporter);
+                    last = rt.terms().applyTo(new FamiliarLoop(drive, tools, root, bundleGoal(b, rt.brief(), rt.readsOnly()), maxTurns,
+                            new Library(), index))
                             .lsp(lsp).report().findings(() -> reporter.findings().size()).run();
                     collected.add(reporter.findings());
+                    stopped = !last.done() && last.summary() != null && last.summary().startsWith(ResultDocument.CEILING_REACHED);
                 }
+                runs.add(new BundleRun(b.files(), last));
             }
         }
         lastReviewFindings = ReviewReport.union(collected);
         int raw = collected.stream().mapToInt(List::size).sum();
         System.out.println("review: " + raw + " finding(s) across " + collected.size()
                 + " bundle-passes -> " + lastReviewFindings.size() + " after merging duplicates");
-        return last;
+        return runs;
+    }
+
+    /**
+     * The files of a diff shown only in part when it is cut at {@code budget} characters: the file the cut falls in (its part of the
+     * diff, and how much of it was shown), and every file after it (none of it shown).
+     */
+    static List<CutFile> cutFiles(String diff, int budget) {
+        List<CutFile> out = new ArrayList<>();
+        int at = 0;
+        for (var e : DiffBundler.parts(diff).entrySet()) {
+            int len = e.getValue().length();
+            if (at + len > budget) out.add(new CutFile(e.getKey(), len, Math.max(0, budget - at)));
+            at += len;
+        }
+        return out;
     }
 
     /** The per-bundle goal. Same contract as a whole-diff review, scoped to these files. */
-    private static String bundleGoal(DiffBundler.Bundle b) {
+    private static String bundleGoal(DiffBundler.Bundle b, String brief, boolean readsOnly) {
         return "REVIEW (READ-ONLY — do NOT modify any files). Find DEFECTS in the change below: "
                 + "bugs and incorrect logic, security problems, and maintainability traps. Use read_file "
                 + "and shell (grep, cat) to read any surrounding code you need for context.\n"
                 + "Report EVERY defect you find by calling the `report_finding` tool — one call per "
                 + "defect, as soon as you find it. It takes the offending line of code itself, copied "
                 + "exactly, and the harness works out which line that is. Report only problems: what a "
-                + "change DOES is not a defect.\n"
+                + "change DOES is not a defect." + (readsOnly ? " " + FamiliarLoop.FINDS_CODE : "") + "\n"
                 + "When you have reported every defect, call task_done. If the code is sound, call "
                 + "task_done saying so without reporting any finding. Do NOT edit anything."
+                + (readsOnly ? " " + FamiliarLoop.READS : "")
+                + briefBlock(brief)
                 + "\n\nTHE CHANGE UNDER REVIEW (" + String.join(", ", b.files()) + "):\n"
-                + "```diff\n" + b.diff() + "\n```\n";
+                + "```diff\n" + (b.diff().length() > DIFF_BUDGET_CHARS
+                        ? b.diff().substring(0, DIFF_BUDGET_CHARS) + "\n[... diff truncated — read the file for the rest]"
+                        : b.diff()) + "\n```\n";
     }
 
     /**
@@ -3001,21 +3632,36 @@ public final class FamiliarMain {
      * is what a person reads. The point is the other consumer — GitHub code scanning, DefectDojo, the
      * VS Code viewer — which needs a file rather than a terminal.
      */
-    static void writeSarif(List<ReviewReport.Finding> findings) {
+    static void writeSarif(List<ReviewReport.Finding> findings) { sarifWritten(findings); }
+
+    /** Where the SARIF file went: its path, and why it could not be written (null when it was). */
+    public record SarifWritten(String path, String error) { }
+
+    /** As {@link #writeSarif}, saying what happened: null when the setting names no path. A review job puts it in its document. */
+    public static SarifWritten sarifWritten(List<ReviewReport.Finding> findings) {
         String path = Config.get("CODEZAIKU_SARIF");
-        if (path == null || path.isBlank()) return;
+        if (path == null || path.isBlank()) return null;
         try {
             // VERSION, not a literal: the release checklist names three places to bump and this was a
             // silent fourth. A stale version here does not look wrong — the SARIF is valid and the
             // findings are right — it just tells whatever ingests it that an older CodeZaiku found them.
             String json = Sarif.toJson(
                     Sarif.fromReview(findings), "CodeZaiku", VERSION);
-            Files.writeString(Path.of(path), json);
+            // the person names the file; where it lies in a folder a job writes (a relative name, from the project), it is written by
+            // descent, only where no link stands on the way nor at its name (Descent); elsewhere a link at its name is not written through
+            Path at = Path.of(path).toAbsolutePath().normalize();
+            Path root = Descent.on() ? Descent.rootOf(at) : null;
+            if (root != null) {
+                if (!Descent.writeNoLinkIn(root, at, json.getBytes(StandardCharsets.UTF_8)))
+                    throw new IOException("a link stands on the way to it, or at its name, in a folder the job's commands could write");
+            } else Files.writeString(at, json, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
             System.out.println("review: wrote " + findings.size() + " finding(s) as SARIF to " + path);
+            return new SarifWritten(path, null);
         } catch (Exception e) {
             // Never fail a completed review because a report file could not be written — the findings
             // are already on the console, which is the copy a human reads.
             System.err.println("review: could not write SARIF to " + path + ": " + e.getMessage());
+            return new SarifWritten(path, String.valueOf(e.getMessage()));
         }
     }
 
@@ -3030,7 +3676,9 @@ public final class FamiliarMain {
         // anchored when they were made. Parsing prose is the fallback for a model that narrated its
         // findings instead of calling the tool.
         if (!lastReviewFindings.isEmpty()) return ReviewReport.render(lastReviewFindings);
-        String diff = gitDiff(root, scopeSpec);
+        String diff;
+        try { diff = gitDiff(root, scopeSpec); }
+        catch (DiffUnreadable e) { System.err.println("codezaiku review: " + e.getMessage() + "; the findings are placed by the files alone"); diff = ""; }
         PathScope scope = new PathScope(root);
         var findings = ReviewReport.parse(summary, diff, f -> readWithinProject(scope, f));
         if (findings.isEmpty()) return summary;
@@ -3047,7 +3695,14 @@ public final class FamiliarMain {
      * line fail to match. Masking does NOT cost a finding — {@code password=‹redacted›} still shows a
      * hardcoded credential is there, which is the reviewable fact.
      */
-    private static String gitDiff(Path root, String scopeSpec) {
+    /** Whether {@code p} lies in the project {@code root}, as written or where the project really lies. */
+    private static boolean insideProject(Path root, Path p) {
+        Path r = root.toAbsolutePath().normalize();
+        if (p.startsWith(r)) return true;
+        try { return p.startsWith(r.toRealPath()); } catch (IOException e) { return false; }
+    }
+
+    static String gitDiff(Path root, String scopeSpec) {
         if (scopeSpec == null || scopeSpec.isBlank()) return "";
         // `@path` = review a unified diff that is already on disk, with no checkout. Matches the
         // @file convention the other verbs use for goals. Two reasons this exists: CI systems
@@ -3056,31 +3711,53 @@ public final class FamiliarMain {
         // Rust among them. Anchoring still works: DiffAnchor's primary path reads the diff itself,
         // and only the whole-file fallback needs a checkout.
         if (scopeSpec.startsWith("@")) {
+            Path patch = Path.of(scopeSpec.substring(1)).toAbsolutePath().normalize();
+            if (insideProject(root, patch)) {
+                // a patch in the project, a folder jobs write: read by descent, no link followed out of it (Descent)
+                String text = Descent.textIn(root, patch, Long.MAX_VALUE);
+                if (text == null) throw new DiffUnreadable("the patch " + scopeSpec.substring(1) + " could not be read (it is no plain file of the "
+                        + "project's, or not UTF-8 text), so nothing was reviewed");
+                return Redactor.scrubDiff(text);
+            }
             try {
-                return Redactor.scrub(Files.readString(Path.of(scopeSpec.substring(1))));
+                return Redactor.scrubDiff(Files.readString(patch));   // the person's own file, named on the command line
             } catch (Exception e) {
-                System.err.println("could not read diff file " + scopeSpec + ": " + e);
-                return "";
+                throw new DiffUnreadable("the patch " + scopeSpec.substring(1) + " could not be read (" + e.getMessage() + "), so nothing was reviewed");
             }
         }
+        // never git's option: a scope that begins with a dash is refused before it gets here, in every form of review; after it, "--" says
+        // the scope is a revision and no path, which every git takes
+        if (scopeSpec.startsWith("-")) throw new DiffUnreadable("the scope " + scopeSpec + " begins with '-', so nothing was reviewed");
         try {
-            Process p = Sandbox.in(root).command("git", "diff", "-U3", scopeSpec)
-                    .redirectErrorStream(false).start();
+            Process p = GitFolders.pinned(Sandbox.in(root), root, List.of("git", "diff", "-U3", scopeSpec, "--")).redirectErrorStream(false).start();
+            p.getOutputStream().close();
             String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            p.waitFor();
-            return Redactor.scrub(out);
-        } catch (Exception e) {
+            String err = new String(p.getErrorStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+            int rc = p.waitFor();
+            if (rc != 0) throw new DiffUnreadable("git could not make the diff of " + scopeSpec + " (exit " + rc + (err.isEmpty() ? "" : ": "
+                    + Redactor.scrub(err.length() > 400 ? err.substring(0, 400) + "…" : err)) + "), so nothing was reviewed");
+            return Redactor.scrubDiff(out);   // a diff still, its hunks counting the lines they had: a masked key block keeps its lines
+        } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return "";
+            throw new DiffUnreadable("the diff of " + scopeSpec + " was not made: the program was ending");
+        } catch (IOException e) {
+            throw new DiffUnreadable("git could not be run for the diff of " + scopeSpec + " (" + e.getMessage() + "), so nothing was reviewed");
         }
     }
 
-    /** Read a finding's file for the content fallback — through PathScope, so a quoted path cannot escape. */
+    /** A review's change that could not be read (git failed, a patch file could not be read): said as that, never taken for no change. */
+    public static final class DiffUnreadable extends RuntimeException {
+        DiffUnreadable(String message) { super(message); }
+    }
+
+    /**
+     * Read a finding's file for the content fallback — through PathScope, so a quoted path cannot escape. Redacted as the model was
+     * shown it, by the redaction that keeps the file's lines: a quote of a masked line matches, and the lines a finding is placed at are
+     * the file's own.
+     */
     private static String readWithinProject(PathScope scope, String file) {
         try {
-            // Scrubbed for the same reason as gitDiff: this is the anchor fallback, so it must agree
-            // with the masked text the model was shown or a quote of a masked line can never match.
-            return Redactor.scrub(Files.readString(scope.resolve(file)));
+            return Redactor.redact(scope.readString(scope.resolve(file)), file).text();   // by descent; masked by the file's own kind, as the model saw it
         } catch (Exception e) {
             return null;
         }
@@ -3115,6 +3792,7 @@ public final class FamiliarMain {
         // decompose so the fan runs only on the GAPS. "" when no daemon answers or it holds nothing.
         String refused = LibraryBridge.refusedOnce(LibraryBridge.keptHere());   // a library that refuses CodeZaiku is said, not skipped in silence
         if (!refused.isEmpty()) System.err.println("codezaiku: " + refused);
+        WebLedger.askedLibrary(question);   // for a job's document: what its research asked of the library
         String libKnown = LibraryBridge.push(question, 6);
         List<String> open = new ArrayList<>();
         try {

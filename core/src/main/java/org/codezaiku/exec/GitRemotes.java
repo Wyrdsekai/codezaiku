@@ -75,25 +75,45 @@ public final class GitRemotes {
     private static Record read(Path project) {
         Path gitDir = gitDirOf(project);
         if (gitDir == null) return new Record(project, null, Map.of(), Map.of(), System.currentTimeMillis());
-        Map<String, Remote> remotes = remotesIn(gitDir.resolve("config"));
+        Map<String, Remote> remotes = remotesIn(project, gitDir.resolve("config"));
         Map<String, String> tracking = remotes.isEmpty() ? Map.of() : GitOutside.trackingAtStart(project, gitDir);
         return new Record(project, gitDir, remotes, tracking, System.currentTimeMillis());
     }
 
-    /** The project's git folder: {@code .git} when it is a folder, else the common folder a worktree's {@code .git} file leads to. */
+    /**
+     * The project's git folder, as read once at the start ({@link GitFolders}): {@code .git} when it is a folder, the common folder of a
+     * linked worktree, a separate git folder; null for none, and for a {@code .git} that names a folder not the project's own.
+     */
     static Path gitDirOf(Path project) {
-        Path dotGit = project.resolve(".git");
-        if (Files.isDirectory(dotGit)) return SandboxRules.real(dotGit);
-        List<Path> dirs = SandboxRules.gitDirs(project);
-        if (dirs.isEmpty()) return null;
-        return dirs.get(dirs.size() - 1);                 // the common folder when there is one, else the worktree's own
+        GitFolders.Reading r = GitFolders.of(project);
+        return switch (r.kind()) {
+            case INSIDE, WORKTREE, SEPARATE -> r.common();
+            default -> null;
+        };
     }
 
     /** The remotes in a config file, by name: {@code url} (the first) and {@code pushurl} (the first), as data. */
-    static Map<String, Remote> remotesIn(Path config) {
+    static Map<String, Remote> remotesIn(Path config) { return remotesIn(null, config); }
+
+    /**
+     * As above, for the config file of {@code project}'s git folder, a folder its jobs' commands write: the file is read by descent, no
+     * link followed out of the folder that holds it ({@link Descent#readUnder}), into a file of this program's own, and git reads that.
+     */
+    static Map<String, Remote> remotesIn(Path project, Path config) {
         Map<String, Remote> out = new LinkedHashMap<>();
-        if (!Files.isRegularFile(config)) return out;
-        Ran r = run(List.of(git(), "config", "--file", config.toString(), "--null", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"), neutralDir(), quietEnv(), 10);
+        byte[] text = Descent.readUnder(project, config, 1_000_001);
+        if (text == null || text.length > 1_000_000) return out;
+        Ran r;
+        Path copy = null;
+        try {
+            copy = Files.createTempFile(neutralDir().getParent(), "remotes-", ".config");   // in ~/.codezaiku/git, no shared temporary folder
+            Files.write(copy, text);
+            r = run(List.of(git(), "config", "--file", copy.toString(), "--null", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"), neutralDir(), quietEnv(), 10);
+        } catch (IOException e) {
+            return out;
+        } finally {
+            if (copy != null) try { Files.deleteIfExists(copy); } catch (IOException ignored) { /* a temporary file of our own */ }
+        }
         if (r.exit() != 0) return out;
         Map<String, List<String>> urls = new LinkedHashMap<>(), pushUrls = new LinkedHashMap<>();
         for (String entry : r.out().split("\0")) {
@@ -129,7 +149,7 @@ public final class GitRemotes {
     private static volatile Map<String, String> personForTests;
 
     /** For tests: the environment the person's git and gh run with, in place of this process's; null returns to it. */
-    public static void personForTests(Map<String, String> env) { personForTests = env; }
+    public static void personForTests(Map<String, String> env) { personForTests = env; Programs.envForTests(env); }
 
     /**
      * The person's own environment, as this program was started with it, for the git and gh CodeZaiku runs outside the sandbox: their
@@ -169,46 +189,26 @@ public final class GitRemotes {
     private static volatile String gitForTests, ghForTests;
 
     /** For tests: the gh program (a stand-in of the test's own), "" for none installed; null returns to the one on the person's PATH. */
-    public static void ghForTests(String path) { ghForTests = path; }
+    public static void ghForTests(String path) { ghForTests = path; Programs.standInForTests(path == null || path.isEmpty() ? null : Path.of(path)); }
 
-    /** git on the person's PATH, by an absolute folder; "git" when none is found (the error then says so). */
+    /**
+     * git on the person's PATH where no job writes ({@link Programs}), by its full real path: found with every folder a job of this
+     * process writes left out, the job's own among them. Where none may be run, a word that {@link #run} answers with the sentence.
+     */
     static String git() {
         if (gitForTests != null) return gitForTests;
-        String g = onPath("git", null);
-        return g == null ? "git" : g;
+        Programs.Found f = Programs.find(null, "git");
+        return f.found() ? f.path().toString() : NOT_RUN + f.sentence();
     }
 
-    /** gh on the person's PATH, by an absolute folder that is not the project's or one a command writes; null when not installed. */
+    /** What {@link #git} gives where no git may be run: {@link #run} answers with the sentence after it, and runs nothing. */
+    static final String NOT_RUN = "\0";
+
+    /** gh where no job writes ({@link Programs}), found for the job in {@code project}; null when not installed. */
     static String gh(Path project) {
         if (ghForTests != null) return ghForTests.isEmpty() ? null : ghForTests;
-        return onPath("gh", project);
-    }
-
-    /** A program on the person's PATH, in an absolute folder outside the project and the run's own folders. */
-    static String onPath(String name, Path project) {
-        Map<String, String> env = personForTests != null ? personForTests : System.getenv();
-        String path = env.getOrDefault("PATH", "");
-        List<Path> notFrom = new ArrayList<>();
-        if (project != null) {
-            notFrom.add(SandboxRules.real(project));
-            try { notFrom.add(SandboxRules.real(Sandbox.folders(project).dir())); } catch (IOException e) { /* none made */ }
-        }
-        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-        for (String dir : path.split(File.pathSeparator)) {
-            if (dir.isBlank()) continue;
-            Path d;
-            try { d = Path.of(dir); } catch (RuntimeException e) { continue; }
-            if (!d.isAbsolute()) continue;
-            Path real = SandboxRules.real(d);
-            boolean inside = false;
-            for (Path n : notFrom) if (real.startsWith(n)) inside = true;
-            if (inside) continue;
-            for (String ext : windows ? new String[]{".exe", ".cmd", ""} : new String[]{""}) {
-                Path p = d.resolve(name + ext);
-                if (Files.isRegularFile(p) && Files.isExecutable(p)) return p.toString();
-            }
-        }
-        return null;
+        Programs.Found f = Programs.find(project, "gh");
+        return f.found() ? f.path().toString() : f.sentence().endsWith("is not on your PATH") ? null : NOT_RUN + f.sentence();
     }
 
     /** An empty folder of CodeZaiku's own: where its git and gh run, so that neither finds a repository around them. */
@@ -226,10 +226,13 @@ public final class GitRemotes {
     static Ran run(List<String> cmd, Path dir, Map<String, String> env, int seconds) { return run(cmd, dir, env, seconds, null); }
 
     static Ran run(List<String> cmd, Path dir, Map<String, String> env, int seconds, String stdin) {
+        if (cmd.get(0).startsWith(NOT_RUN)) return new Ran(-1, "", cmd.get(0).substring(NOT_RUN.length()));   // no git where no job writes: the sentence
         try {
-            ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir.toFile());
+            // the program by its full real path where no job writes (git(), gh()); what it starts by name found on a PATH without those
+            // folders either (Programs)
+            ProcessBuilder pb = Programs.builder(null, cmd).directory(dir.toFile());
             pb.environment().clear();
-            pb.environment().putAll(env);
+            pb.environment().putAll(Programs.environment(null, env));
             if (stdin == null) pb.redirectInput(ProcessBuilder.Redirect.from(new File(nullFile())));
             Process p = pb.start();
             if (stdin != null) {

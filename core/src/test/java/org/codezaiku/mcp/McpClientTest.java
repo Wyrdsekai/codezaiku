@@ -59,7 +59,10 @@ class McpClientTest {
         var clients = McpClient.fromConfig("bad-entry-no-equals;ok=python3 " + mini(tmp),
                 reports::add);
         assertEquals(1, clients.size(), "the good entry started");
-        assertEquals(1, reports.size(), "the bad entry was reported");
+        // the bad entry reported; a line about the server's environment may come too (round 7: the suite's own home has the JVM's
+        // working folder on its record of projects jobs ran in, and a variable of the test's environment names a folder there)
+        assertEquals(1, reports.stream().filter(r -> r.startsWith("mcp: ignored malformed entry")).count(), "the bad entry was reported: " + reports);
+        assertTrue(reports.stream().allMatch(r -> r.startsWith("mcp: ignored malformed entry") || r.startsWith("mcp: server 'ok' was started without ")), reports.toString());
         clients.forEach(McpClient::close);
     }
 

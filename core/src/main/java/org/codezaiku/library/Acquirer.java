@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.codezaiku.exec.Shell;
+import org.codezaiku.exec.Sandbox;
 
 /**
  * Stage-3 acquirer (scaffold): for each UNGROUNDED concern the coverage check found, FETCH authoritative
@@ -53,7 +53,7 @@ public final class Acquirer {
             }
             try {
                 String source = deps.isEmpty() ? null : deps.get(0);
-                String material = source == null ? "" : readDepSource(source, stack);
+                String material = source == null ? "" : readDepSource(projectRoot, source, stack);
                 if (material.isBlank()) { log.info("acquire: no source found for '{}' (deps={}) → skip", concern, deps); continue; }
                 String idiom = distiller.distill(new Distiller.Request(concern, section, stack, source, material));
                 if (idiom == null || !validate(idiom, material)) { log.info("acquire: distill/validate failed for '{}' → skip", concern); continue; }
@@ -95,7 +95,7 @@ public final class Acquirer {
 
     /** Read the REAL installed source for a dep — the read-the-source primitive (Python stdlib/site-packages,
      *  node module main). Bounded; "" if not resolvable. (Live path only; the 27B distills from this.) */
-    static String readDepSource(String dep, String stack) {
+    static String readDepSource(Path projectRoot, String dep, String stack) {
         // Include the API SIGNATURE surface (class/def lines) up front so the distiller sees the REAL method
         // list (e.g. mailbox.Message has no get_count) — the whole point of read-the-source grounding — then
         // a chunk of source. Reading only head-from-start misses classes defined later in a big module.
@@ -113,7 +113,7 @@ public final class Acquirer {
         } else {
             return "";
         }
-        return sh(cmd);
+        return sh(projectRoot, cmd);
     }
 
     // ---- validate --------------------------------------------------------------------------------
@@ -162,9 +162,13 @@ public final class Acquirer {
 
     // ---- shell -----------------------------------------------------------------------------------
 
-    private static String sh(String command) {
+    /**
+     * {@code command} in the sandbox, with the job's rules: it imports the dependency to find its file, and an import runs the module's
+     * code, which may be one of the project's own (a {@code requests.py} beside where it starts), so it never runs outside the sandbox.
+     */
+    private static String sh(Path projectRoot, String command) {
         try {
-            Process p = Shell.pb(command).redirectErrorStream(true).start();
+            Process p = Sandbox.in(projectRoot).fixed().named("read a dependency's source (CodeZaiku's library)").shell(command).redirectErrorStream(true).start();
             String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             p.waitFor(30, TimeUnit.SECONDS);
             return out;

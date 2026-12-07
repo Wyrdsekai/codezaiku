@@ -1,6 +1,7 @@
 package org.codezaiku.library;
 
-import java.nio.file.Files;
+import org.codezaiku.exec.Descent;
+
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -69,13 +70,15 @@ public final class LibraryScope {
         if (language != null && !language.isBlank()) {
             out.addAll(LANG_BASE.getOrDefault(language, List.of(language)));
         }
-        if (Files.isRegularFile(root.resolve("project.godot"))) {
+        // the project's files, a folder jobs write: looked at and read by descent, no link followed out of it (Descent)
+        if (Descent.isFileIn(root, root.resolve("project.godot"))) {
             out.add("godot");
         }
         // Rust: each Cargo.toml dependency is a candidate framework pack (ratatui, sysinfo, crossterm…).
         Path cargo = root.resolve("Cargo.toml");
-        if (Files.isRegularFile(cargo)) {
-            out.addAll(cargoDeps(cargo));
+        String cargoText = Descent.textIn(root, cargo, Long.MAX_VALUE);
+        if (cargoText != null) {
+            out.addAll(cargoDeps(cargoText));
         }
         String manifest = readManifests(root).toLowerCase();
         for (Map.Entry<String, String> e : MARKERS.entrySet()) {
@@ -114,11 +117,11 @@ public final class LibraryScope {
     private static final Pattern CARGO_DEP = Pattern.compile("^\\s*([A-Za-z_][A-Za-z0-9_-]+)\\s*=");
 
     /** Crate names from Cargo.toml [dependencies]/[dev-dependencies] sections. */
-    private static List<String> cargoDeps(Path cargoToml) {
+    private static List<String> cargoDeps(String cargoToml) {
         List<String> deps = new ArrayList<>();
         try {
             boolean inDeps = false;
-            for (String line : Files.readAllLines(cargoToml)) {
+            for (String line : (Iterable<String>) cargoToml.lines()::iterator) {
                 String t = line.strip();
                 if (t.startsWith("[")) {
                     inDeps = t.contains("dependencies");
@@ -138,14 +141,8 @@ public final class LibraryScope {
     private static String readManifests(Path root) {
         StringBuilder sb = new StringBuilder();
         for (String n : MANIFESTS) {
-            Path p = root.resolve(n);
-            if (Files.isRegularFile(p)) {
-                try {
-                    sb.append(Files.readString(p)).append('\n');
-                } catch (Exception ignored) {
-                    // skip unreadable manifest
-                }
-            }
+            String text = Descent.textIn(root, root.resolve(n), Long.MAX_VALUE);   // unreadable manifest → skipped
+            if (text != null) sb.append(text).append('\n');
         }
         return sb.toString();
     }

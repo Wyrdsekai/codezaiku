@@ -1,5 +1,7 @@
 package org.codezaiku;
 
+import org.codezaiku.exec.RulePaths;
+
 import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -52,12 +54,38 @@ public final class Install {
             out.add(installRoot.resolve(dirName));
             out.add(installRoot.resolve("share").resolve(dirName));
         }
-        out.add(Paths.get(dirName));
+        Path tree = sourceTree();
+        if (tree != null) out.add(tree.resolve(dirName));
         return out;
     }
 
+    /**
+     * The program's own source tree, when it runs from it: its classes are a folder, not a jar, under {@code <tree>/core/build/}, and
+     * {@code <tree>} holds {@code settings.gradle.kts}; null otherwise, and when that tree is a folder a job in this process writes (a
+     * project's own files are never where the program's own cards come from). Ops cards and knowledge packs are taken from it in place
+     * of an install's; never from the working folder, which may be a project.
+     */
+    static Path sourceTree() {
+        try {
+            Path self = Paths.get(Install.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toAbsolutePath().normalize();
+            if (self.toString().endsWith(".jar")) return null;
+            for (Path p = self; p != null; p = p.getParent()) {
+                if (p.getFileName() != null && p.getFileName().toString().equals("build") && p.getParent() != null
+                        && p.getParent().getFileName() != null && p.getParent().getFileName().toString().equals("core")) {
+                    Path tree = p.getParent().getParent();
+                    if (tree == null || !Files.isRegularFile(tree.resolve("settings.gradle.kts"))) return null;
+                    for (Path w : RulePaths.settledFolders()) if (tree.startsWith(w) || w.startsWith(tree)) return null;
+                    return tree;
+                }
+            }
+            return null;
+        } catch (URISyntaxException | RuntimeException e) {
+            return null;
+        }
+    }
+
     /** The distribution root — the parent of the lib/ directory holding our jar. Null when running
-     *  from classes rather than a packaged install (dev via gradle), where the cwd candidate covers us. */
+     *  from classes rather than a packaged install (dev via gradle), where the source tree covers us. */
     private static Path installRoot() {
         try {
             Path self = Paths.get(Install.class.getProtectionDomain().getCodeSource()

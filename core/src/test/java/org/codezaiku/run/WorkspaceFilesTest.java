@@ -106,7 +106,10 @@ class WorkspaceFilesTest {
         String env = WorkspaceFiles.git(repo, "-c", "alias.e=!env", "e");
         assertTrue(env != null, "the alias ran");
         assertTrue(env.contains("GIT_OPTIONAL_LOCKS=0") && env.contains("LC_ALL=C") && env.contains("GIT_TERMINAL_PROMPT=0"), env);
-        assertFalse(env.lines().anyMatch(l -> l.startsWith("GIT_WORK_TREE=") || l.startsWith("GIT_INDEX_FILE=")), "stripped");
+        assertFalse(env.lines().anyMatch(l -> l.startsWith("GIT_INDEX_FILE=")), "stripped");
+        // the folders named to git are the ones read when the job began, never the caller's (GitFolders)
+        Path top = repo.toRealPath();
+        assertTrue(env.lines().anyMatch(l -> l.equals("GIT_WORK_TREE=" + top)) && env.lines().anyMatch(l -> l.equals("GIT_DIR=" + top.resolve(".git"))), env);
     }
 
     @Test void aGitThatHangsIsCutOffAtTheTimeout() throws Exception {

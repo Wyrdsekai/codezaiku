@@ -1,7 +1,7 @@
 package org.codezaiku.shape;
 
-import java.io.IOException;
-import java.nio.file.Files;
+import org.codezaiku.exec.Descent;
+
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -113,14 +113,14 @@ public final class Conflicts {
 
     private static void jsImportMismatch(Path root, List<Path> js, List<String> warnings) {
         for (Path b : js) {
-            String src = read(b);
+            String src = read(root, b);
             for (Pattern pat : List.of(JS_REQUIRE_DESTRUCT, JS_IMPORT_NAMED)) {
                 Matcher m = pat.matcher(src);
                 while (m.find()) {
                     List<String> names = splitImportNames(m.group(1));
-                    Path target = resolveJs(b.getParent(), m.group(2));
+                    Path target = resolveJs(root, b.getParent(), m.group(2));
                     if (target == null) continue;
-                    Set<String> exports = jsExports(read(target));
+                    Set<String> exports = jsExports(read(root, target));
                     if (exports.isEmpty()) continue;        // can't see the export shape → don't guess
                     for (String n : names) {
                         if (!exports.contains(n)) {
@@ -157,11 +157,11 @@ public final class Conflicts {
     }
 
     /** Resolve a relative JS import spec to a file on disk (.js, /index.js), or null. */
-    private static Path resolveJs(Path fromDir, String spec) {
+    private static Path resolveJs(Path root, Path fromDir, String spec) {
         if (fromDir == null) return null;
         Path basep = fromDir.resolve(spec).normalize();
         for (Path cand : List.of(basep, Path.of(basep + ".js"), basep.resolve("index.js"))) {
-            if (Files.isRegularFile(cand)) return cand;
+            if (Descent.isFileIn(root, cand)) return cand;
         }
         return null;
     }
@@ -185,14 +185,14 @@ public final class Conflicts {
 
     private static void pyImportMismatch(Path root, List<Path> py, List<String> warnings) {
         for (Path b : py) {
-            Matcher m = PY_FROM_IMPORT.matcher(read(b));
+            Matcher m = PY_FROM_IMPORT.matcher(read(root, b));
             while (m.find()) {
                 String mod = m.group(1);
                 String names = m.group(2);
                 if (names.contains("*")) continue;
                 Path target = resolvePy(root, b, mod);
                 if (target == null) continue;
-                String tsrc = read(target);
+                String tsrc = read(root, target);
                 Set<String> defined = new LinkedHashSet<>();
                 for (Matcher d = PY_DEF.matcher(tsrc); d.find(); ) defined.add(d.group(1));
                 for (Matcher d = PY_TOPLEVEL_ASSIGN.matcher(tsrc); d.find(); ) defined.add(d.group(1));
@@ -225,7 +225,7 @@ public final class Conflicts {
             cands.add(root.resolve(rel + ".py"));
             cands.add(root.resolve(rel).resolve("__init__.py"));
         }
-        for (Path c : cands) if (Files.isRegularFile(c)) return c;
+        for (Path c : cands) if (Descent.isFileIn(root, c)) return c;
         return null;
     }
 
@@ -234,7 +234,7 @@ public final class Conflicts {
         List<Path> routerFiles = new ArrayList<>();
         StringBuilder wiring = new StringBuilder();
         for (Path p : py) {
-            String src = read(p);
+            String src = read(root, p);
             if (PY_ROUTER_DEF.matcher(src).find()) routerFiles.add(p);
             if (PY_INCLUDE.matcher(src).find()) wiring.append(src).append('\n');
         }
@@ -252,13 +252,13 @@ public final class Conflicts {
         Map<String, Path> byModule = new HashMap<>();
         for (Path p : routerFiles) byModule.put(p.getFileName().toString().replaceAll("\\.py$", ""), p);
         for (Path p : py) {
-            Matcher inc = PY_INCLUDE_PREFIXED.matcher(read(p));
+            Matcher inc = PY_INCLUDE_PREFIXED.matcher(read(root, p));
             while (inc.find()) {
                 String mod = inc.group(1);
                 String prefix = inc.group(2);
                 Path rf = byModule.get(mod);
                 if (rf == null || prefix.isEmpty()) continue;
-                Matcher dec = PY_ROUTE_DECORATOR.matcher(read(rf));
+                Matcher dec = PY_ROUTE_DECORATOR.matcher(read(root, rf));
                 while (dec.find()) {
                     if (dec.group(1).startsWith(prefix)) {
                         warnings.add(root.relativize(rf) + " routes start with \"" + prefix
@@ -276,7 +276,7 @@ public final class Conflicts {
         List<String> cjs = new ArrayList<>();
         List<String> entries = new ArrayList<>();
         for (Path p : js) {
-            String src = read(p);
+            String src = read(root, p);
             String rel = root.relativize(p).toString();
             if (ESM.matcher(src).find()) esm.add(rel);
             if (CJS.matcher(src).find()) cjs.add(rel);
@@ -288,8 +288,8 @@ public final class Conflicts {
                     + "; pick ONE consistently (Node cannot load both under one package.json).");
         }
         Path pkg = root.resolve("package.json");
-        if (Files.isRegularFile(pkg)) {
-            boolean typeModule = TYPE_MODULE.matcher(read(pkg)).find();
+        if (Descent.isFileIn(root, pkg)) {
+            boolean typeModule = TYPE_MODULE.matcher(read(root, pkg)).find();
             if (typeModule && !cjs.isEmpty()) {
                 warnings.add("package.json has \"type\":\"module\" but CommonJS files exist (" + sample(cjs)
                         + ") — they will fail to load.");
@@ -307,7 +307,7 @@ public final class Conflicts {
 
     private static List<Path> filesByExt(Path root, String ext) {
         Path base = root.toAbsolutePath().normalize();
-        if (!Files.isDirectory(base)) return List.of();
+        if (!Descent.isFolderIn(base, base)) return List.of();
         // TreeWalk prunes ignored dirs + tolerates files vanishing under target/ (rust-analyzer churn).
         return TreeWalk.files(base, IGNORE).stream()
                 .filter(p -> p.getFileName().toString().endsWith(ext))
@@ -320,12 +320,10 @@ public final class Conflicts {
         return true;
     }
 
-    private static String read(Path p) {
-        try {
-            return Files.readString(p);
-        } catch (IOException e) {
-            return "";
-        }
+    /** A file of the project's, by descent from its real path, no link followed out of it (Descent); "" where it is not read. */
+    private static String read(Path root, Path p) {
+        String t = Descent.textIn(root, p, Long.MAX_VALUE);
+        return t == null ? "" : t;
     }
 
     private static String sample(List<String> xs) {

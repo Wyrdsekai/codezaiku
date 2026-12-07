@@ -9,11 +9,14 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 import org.codezaiku.Config;
+import org.codezaiku.exec.Descent;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -98,25 +101,44 @@ public final class ChatSession {
      * <p>Read from {@code .codezaiku/project-id}, created if absent. A UUID in a file beats both a
      * path hash (dies on {@code mv}) and the git remote (absent for a non-git project, and shared by
      * two checkouts that should have separate sessions).
+     *
+     * <p>The file lies in the project, where a job's commands write: it is read and made by descent, no link followed out of the
+     * project ({@link Descent}); only a name of letters, digits, dots, dashes and underscores is taken (it names a folder of the chat
+     * store, so one with a slash or a parent reference would put the store anywhere); and it is taken once per project in a process, so
+     * a job cannot move the store of the chat it runs in.
      */
     public static String projectId(Path projectRoot) {
-        Path f = projectRoot.toAbsolutePath().normalize().resolve(".codezaiku").resolve("project-id");
-        try {
-            if (Files.isRegularFile(f)) {
-                String s = Files.readString(f, StandardCharsets.UTF_8).trim();
-                if (!s.isBlank()) return s;
-            }
-            String fresh = UUID.randomUUID().toString();
-            Files.createDirectories(f.getParent());
-            Files.writeString(f, fresh + System.lineSeparator(), StandardCharsets.UTF_8);
-            return fresh;
-        } catch (IOException e) {
-            // A project we cannot write to still deserves a working chat. Fall back to a
-            // path-derived key and say nothing — the only cost is that sessions do not follow a
-            // move, which is exactly what every other harness does anyway.
-            return "local-" + Integer.toHexString(projectRoot.toAbsolutePath().normalize().toString().hashCode());
-        }
+        Path root = projectRoot.toAbsolutePath().normalize();
+        return IDS.computeIfAbsent(root.toString(), k -> readOrMakeId(root));
     }
+
+    private static final Map<String, String> IDS = new ConcurrentHashMap<>();
+    private static final Pattern ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
+
+    private static String readOrMakeId(Path root) {
+        Path f = root.resolve(".codezaiku").resolve("project-id");
+        String s = Descent.textIn(root, f, 4096);
+        if (s != null && !s.isBlank()) {
+            s = s.trim();
+            if (ID.matcher(s).matches()) return s;
+            return fallbackId(root);   // not a name: the file is left as it is
+        }
+        if (Descent.lookIn(root, f) == null) {
+            String fresh = UUID.randomUUID().toString();
+            if (Descent.writeNoLinkIn(root, f, (fresh + System.lineSeparator()).getBytes(StandardCharsets.UTF_8))) return fresh;
+        }
+        // A project we cannot write to still deserves a working chat. Fall back to a
+        // path-derived key and say nothing — the only cost is that sessions do not follow a
+        // move, which is exactly what every other harness does anyway.
+        return fallbackId(root);
+    }
+
+    private static String fallbackId(Path root) {
+        return "local-" + Integer.toHexString(root.toString().hashCode());
+    }
+
+    /** For tests: the identities taken forgotten. */
+    static void forgetIdsForTests() { IDS.clear(); }
 
     /** Where this project's sessions live. Honours {@code CODEZAIKU_CHAT_DIR}. */
     public static Path storeDir(Path projectRoot) {

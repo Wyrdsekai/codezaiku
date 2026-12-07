@@ -71,6 +71,20 @@ contains, or how the workspace is chosen is a breaking change for a caller that 
 `WITH_WYRDSEKAI.md` and `DEPLOYING_AS_A_BACKEND.md` are the specification, and both need updating in
 the same change. Narration belongs on stderr; stdout carries exactly one JSON document.
 
+## Handing work to `run`
+
+A coding agent can hand a task to `run` as it would to a helper of its own: the brief in a file (`--text @brief.md`), a git
+worktree as the workspace, the tests it wants run (`--check`), its standing rules (`--rules @rules.md`, and `--without` for
+programs the job must not have), a ceiling on spend (`--max-usd`), and a hand-back it can review (`--report`: what the model
+assumed, what is not done, its questions). With `--keep`, a second brief with what the review found goes to the same worker
+(`--continue <id> --text @review.md`), which still has its conversation and is told which files changed in between.
+[DEPLOYING_AS_A_BACKEND.md](docs/DEPLOYING_AS_A_BACKEND.md) has the options and the fields each adds to the document.
+
+An assistant that can run commands learns when and how to hand work over from the skill in
+`plugins/codezaiku/skills/codezaiku/SKILL.md`: a task, a plan first (`run --plan`), a second read of uncommitted work
+(`review --uncommitted --brief`), and how to read each document. Claude Code installs it as a plugin from this repository's
+marketplace (`.claude-plugin/marketplace.json`), and `SkillFilesTest` holds every option, verb and field it names to the program.
+
 ## Layout
 
 | Path | What lives there |

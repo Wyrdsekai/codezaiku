@@ -1,6 +1,7 @@
 package org.codezaiku.exec;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.codezaiku.ChildOutput;
 import org.codezaiku.Config;
 import org.codezaiku.tools.PathScope;
 import org.codezaiku.tools.ShellTool;
@@ -59,6 +60,7 @@ class SandboxTest {
         Sandbox.forTests(null);
         Sandbox.loginForTests(null);
         Sandbox.model(project, false);
+        GitDirGuard.forgetForTests();   // the guard Sandbox.model began here stops: no helper of it runs in a later test
         if (madeTmp != null && Files.isDirectory(madeTmp) && madeTmp.getFileName().toString().startsWith("cz-")) {
             try (var walk = Files.walk(madeTmp)) {
                 for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(p);
@@ -89,7 +91,8 @@ class SandboxTest {
         assertTrue(r.writes(project.resolve("src/Main.java")), "the project: " + r.readWrite());
         assertTrue(r.writes(f.home().resolve(".m2/settings.xml")) && r.writes(f.cache().resolve("gradle")) && r.writes(f.tmp().resolve("x")),
                 "the run's home, caches and temp folder: " + r.readWrite());
-        assertTrue(f.home().startsWith(home.resolve(".codezaiku/envs")), "the run's home is under CodeZaiku's own folder: " + f.home());
+        // the folders are real paths (settled once, RulePaths): on macOS the temporary folder is reached through /var, a link to /private/var
+        assertTrue(f.home().startsWith(SandboxRules.real(home).resolve(".codezaiku/envs")), "the run's home is under CodeZaiku's own folder: " + f.home());
         Files.writeString(home.resolve("notes.txt"), "mine");
         assertFalse(r.reads(home.resolve("notes.txt")), "a file of the person's home is not read");
         assertFalse(r.reads(home.resolve(".codezaiku/config")), "nor CodeZaiku's settings, which hold keys");
@@ -126,6 +129,9 @@ class SandboxTest {
     void aGitWorktreeMayWriteTheRepositoryItsGitFilePointsAt() throws Exception {
         Path repo = Files.createDirectories(outside.resolve("main/.git/worktrees/wt"));
         Files.writeString(repo.resolve("commondir"), "../..\n");
+        Files.writeString(repo.resolve("gitdir"), project.resolve(".git") + "\n");   // the worktree's folder names this project back, as git writes it
+        Files.createDirectories(outside.resolve("main/.git/objects"));
+        Files.createDirectories(outside.resolve("main/.git/refs"));
         Files.writeString(project.resolve(".git"), "gitdir: " + repo + "\n");
         Files.writeString(outside.resolve("main/README.md"), "the main checkout's own file");
         SandboxRules r = rules(Map.of("PATH", "/usr/bin"), false);
@@ -195,15 +201,29 @@ class SandboxTest {
         Path shared = outside.resolve("cache");
         Config.set("sandbox.cache", shared.toString());
         Sandbox.Folders f = folders();
-        assertEquals(shared, f.cache());
+        assertEquals(SandboxRules.real(shared), f.cache(), "the folder, by its real path (on macOS /var is a link to /private/var)");
         Map<String, String> env = SandboxEnv.build(Map.of(), f, Set.of(), List.of(home));
-        assertTrue(env.get("GRADLE_USER_HOME").startsWith(shared.toString()) && env.get("PIP_CACHE_DIR").startsWith(shared.toString()), env.toString());
+        assertTrue(env.get("GRADLE_USER_HOME").startsWith(f.cache().toString()) && env.get("PIP_CACHE_DIR").startsWith(f.cache().toString()), env.toString());
         assertEquals(f.home().toString(), env.get("HOME"), "the home stays the project's own");
         assertTrue(Files.isSymbolicLink(f.home().resolve(".m2")), "Maven's repository, found under the home alone, is a link into it");
         assertTrue(rules(env, false).writes(shared.resolve("gradle/caches")), "and it is written");
     }
 
     // ── where there is no sandbox ───────────────────────────────────────────────────────────────────────────────────
+
+    /**
+     * The launch as given, after the lead macOS puts before it: there a job's command with no group of its own leads a process group of
+     * its own, by perl, so the job's end finds what it leaves ({@link JobGroup#leading}); elsewhere the launch is the command itself.
+     */
+    static List<String> afterLead(List<String> cmd) {
+        if (cmd.size() > 4 && cmd.get(1).equals("-e") && cmd.get(2).equals(JobGroup.LEAD)) {
+            assertTrue(Sandbox.isMac(), "a lead on macOS only: " + cmd);
+            assertTrue(cmd.get(3).endsWith(".launches"), "recorded where no job writes: " + cmd);
+            return cmd.subList(cmd.indexOf("--") + 1, cmd.size());
+        }
+        assertFalse(Sandbox.isMac() && Programs.find(null, "perl").found(), "on macOS a job's command is led: " + cmd);
+        return cmd;
+    }
 
     @Test
     void theSuiteItselfRunsWithTheSandboxOff() {
@@ -218,7 +238,8 @@ class SandboxTest {
         Sandbox.model(project, false);
         assertTrue(Sandbox.commandsRun(project));
         ProcessBuilder pb = Sandbox.in(project).shell("echo hi");
-        assertEquals(List.of(Shell.command(), "-lc", "echo hi"), pb.command(), "the shell as it was, no helper before it");
+        // the shell as it was, no helper before it: by the full real path the finder gives (round 6c), found where no job writes
+        assertEquals(List.of(Programs.path(null, Shell.command()), "-lc", "echo hi"), afterLead(pb.command()), "the shell as it was, no helper before it");
         assertEquals(project.toFile(), pb.directory());
         List<String> lines = Sandbox.lines(project, false);
         assertEquals(1, lines.size(), lines.toString());
@@ -236,7 +257,7 @@ class SandboxTest {
         IOException refused = assertThrows(IOException.class, () -> Sandbox.in(project).shell("echo hi"));
         assertTrue(refused.getMessage().contains("no sandbox") && refused.getMessage().contains("hosted"), refused.getMessage());
         assertThrows(IOException.class, () -> Sandbox.in(project).command("git", "status"));
-        assertEquals(List.of("sh", "-c", "command -v rg"), Sandbox.in(project).fixed().command("sh", "-c", "command -v rg").command(),
+        assertEquals(List.of("sh", "-c", "command -v rg"), afterLead(Sandbox.in(project).fixed().command("sh", "-c", "command -v rg").command()),
                 "the harness's own search still runs: its words are fixed and it only reads");
 
         ToolRegistry tools = ToolRegistry.standard(project);
@@ -318,7 +339,7 @@ class SandboxTest {
 
     private Ran sh(String script) throws Exception {
         Process p = Sandbox.in(project).shell(script).redirectErrorStream(true).start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        String out = ChildOutput.all(p, 120_000);
         assertTrue(p.waitFor(120, TimeUnit.SECONDS), "the command ended");
         return new Ran(p.exitValue(), out);
     }

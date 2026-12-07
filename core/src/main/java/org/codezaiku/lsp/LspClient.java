@@ -52,6 +52,24 @@ public final class LspClient implements AutoCloseable {
     }
 
     /** Pick the off-the-shelf server for the project's language, or null if none/unsupported. */
+    /**
+     * For a job that writes nothing (a review, a plan): the language server only where it writes nothing into the project, nor needs to
+     * write the caches those jobs hold read-only: pyright and typescript-language-server. Not started for such a job: rust-analyzer
+     * (its cargo check writes target/), jdtls (its Gradle or Maven import writes .gradle/ and its files at the project's root), clangd
+     * (its index goes to .cache/clangd in the project), kotlin-language-server (its Gradle run), pylsp (its rope plugins write
+     * .ropeproject), and gopls (the go command it runs must write its build cache).
+     */
+    public static LspClient forReadingJob(Path root, String language) {
+        if (language == null) return null;
+        String lang = language.toLowerCase(Locale.ROOT);
+        boolean writesNothing = switch (lang) {
+            case "python" -> have(root, "pyright-langserver");
+            case "typescript", "javascript", "js", "ts", "jsx", "tsx" -> true;
+            default -> false;
+        };
+        return writesNothing ? forProject(root, language) : null;
+    }
+
     public static LspClient forProject(Path root, String language) {
         if (language == null) return null;
         String lang = language.toLowerCase(Locale.ROOT);

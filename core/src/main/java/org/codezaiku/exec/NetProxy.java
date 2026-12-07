@@ -1,5 +1,6 @@
 package org.codezaiku.exec;
 
+import org.codezaiku.redact.Redactor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.Config;
@@ -32,6 +33,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.Locale;
 import java.util.Map;
@@ -65,10 +67,12 @@ public final class NetProxy {
         final List<Try> tries = new ArrayList<>();
         volatile Process keeper;
         volatile ServerSocketChannel listener;
+        volatile Thread acceptor;
         volatile int port;
         volatile int preferred;
         volatile long inode;
         volatile boolean host;
+        volatile String group;
 
         Job(Path project, NetRules rules, String token) { this.project = project; this.rules = rules; this.token = token; }
 
@@ -81,12 +85,20 @@ public final class NetProxy {
         boolean alive(boolean wantHost) { Process k = keeper; return k != null && k.isAlive() && host == wantHost && port > 0; }
         boolean listening() { ServerSocketChannel l = listener; return l != null && l.isOpen() && port > 0; }
 
-        /** Its keeper ended, or its listener closed. */
+        /**
+         * Its keeper ended, or its listener closed. A listener's port is free only once the thread waiting in its accept has woken (a
+         * channel closed under a waiting virtual thread keeps its port until then): that thread is waited for, so a listener opened
+         * again in this program gets the project's own port again, and the address a settings file holds stays right.
+         */
         void end() {
             Process k = keeper;
             if (k != null) k.destroy();
             ServerSocketChannel l = listener;
             if (l != null) try { l.close(); } catch (IOException e) { /* closed */ }
+            Thread a = acceptor;
+            if (a != null && a != Thread.currentThread()) {
+                try { a.join(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
         }
     }
 
@@ -97,8 +109,9 @@ public final class NetProxy {
 
     /**
      * macOS: where a project's port for the proxy is taken from, below the ports the system hands out by itself (49152 and up), so
-     * that it is the same every time CodeZaiku works in the project: a Gradle daemon a command left running keeps the port in its
-     * settings, and finds the proxy there again.
+     * that it is the same every time CodeZaiku works in the project: an address a command wrote into a settings file (Gradle's, npm's)
+     * stays right from one job to the next, and so does one a program kept that outlived a job where it had no group (one that cleared
+     * its environment); a program a command left running is otherwise ended with its job (JobGroup).
      */
     static final int PORT_FIRST = 47000, PORT_COUNT = 1000;
     /**
@@ -191,10 +204,16 @@ public final class NetProxy {
      * The project's keeper, started when there is none or it ended. {@code host}: no namespace, the keeper listens on this
      * machine's loopback (where the machine gives no user namespace).
      */
-    public synchronized Job keeper(Path project, String python, Path helper, boolean host) throws IOException {
+    public synchronized Job keeper(Path project, String python, Path helper, boolean host) throws IOException { return keeper(project, python, helper, host, null); }
+
+    /**
+     * As above; {@code group}: the job's group ({@link JobGroup}), in whose user namespace the network is made, so that the group's
+     * commands can join it. A keeper of another group, or of none, is ended and made again.
+     */
+    public synchronized Job keeper(Path project, String python, Path helper, boolean host, String group) throws IOException {
         String k = key(project);
         Job job = byProject.get(k);
-        if (job != null && job.alive(host)) return job;
+        if (job != null && job.alive(host) && Objects.equals(job.group, group)) return job;
         if (job != null) job.end();
         String token = HexFormat.of().formatHex(bytes(12));
         job = new Job(project, rules(project), token);
@@ -202,7 +221,8 @@ public final class NetProxy {
         // in a network of its own every port is free, so the proxy's address is the same for every project and every keeper: a Gradle
         // daemon or a Maven settings file that holds it stays right; on the machine's own loopback the kernel picks one
         if (host) cmd.add("--net-host"); else cmd.addAll(List.of("--net-port", String.valueOf(PORT_INSIDE)));
-        Process p = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        if (group != null && !host) cmd.addAll(List.of("--in-group", group));
+        Process p = Programs.builder(project, cmd).redirectError(ProcessBuilder.Redirect.DISCARD).start();   // the sandbox's python, where no job writes
         String ready = readLine(p.getInputStream(), 10_000);
         String[] w = ready == null ? new String[0] : ready.strip().split("\\s+");
         if (w.length < 3 || !w[0].equals("ready")) {
@@ -213,6 +233,7 @@ public final class NetProxy {
         job.port = Integer.parseInt(w[1]);
         job.inode = Long.parseLong(w[2]);
         job.host = host;
+        job.group = group;
         if (byProject.get(k) != null) byToken.remove(byProject.get(k).token);
         byProject.put(k, job);
         byToken.put(token, job);
@@ -252,7 +273,7 @@ public final class NetProxy {
         made.host = true;
         byProject.put(k, made);
         ServerSocketChannel bound = l;
-        Thread.ofVirtual().name("net-proxy-" + made.port).start(() -> {
+        made.acceptor = Thread.ofVirtual().name("net-proxy-" + made.port).start(() -> {
             while (bound.isOpen()) {
                 try {
                     SocketChannel ch = bound.accept();
@@ -287,6 +308,19 @@ public final class NetProxy {
         return out;
     }
 
+    /** The job's group ended ({@link JobGroup}): the keeper made in its user namespace goes with it; a later job makes its own. */
+    static void groupEnded(Path project, String group) {
+        NetProxy p = running;
+        if (p == null) return;
+        synchronized (p) {
+            Job j = p.byProject.get(key(project));
+            if (j == null || j.group == null || !j.group.equals(group)) return;
+            j.end();
+            p.byProject.remove(key(project));
+            p.byToken.remove(j.token);
+        }
+    }
+
     /** The keeper of a project, if one runs. */
     public Job job(Path project) { return byProject.get(key(project)); }
 
@@ -315,12 +349,20 @@ public final class NetProxy {
         }
     }
 
+    /**
+     * A command's text as a try names it (in the run document's networkRefused and in the job's last lines): redacted whole, then cut
+     * to 300 characters. It was cut and never redacted, so a key in a refused command (a bearer header, a password in an address) was
+     * printed, and a cut before the redaction would leave the part of a secret that came before the cut.
+     */
+    static String said(String text) {
+        String t = Redactor.scrub(text == null ? "" : text.strip());
+        return t.length() > 300 ? t.substring(0, 300) + "…" : t;
+    }
+
     /** A command about to start in a project: the number its proxy address carries, so its tries name it. */
     public int register(Path project, String text) {
         int id = ids.incrementAndGet();
-        String t = text == null ? "" : text.strip();
-        if (t.length() > 300) t = t.substring(0, 300) + "…";
-        Cmd c = new Cmd(id, project, t);
+        Cmd c = new Cmd(id, project, said(text));
         commands.put(id, c);
         last.put(key(project), c);
         if (commands.size() > 5000) commands.keySet().removeIf(n -> n < id - 4000);

@@ -142,7 +142,7 @@ final class Doctor {
         // CodeZaiku is set to use is to CodeZaiku. Until 0.3.21 the second was said only for an install here, so a library on another
         // machine read "not installed" though the chat used it.
         String rzHave = ResearchZoshoInstall.installedVersion();
-        checks.addAll(libraryChecks(rzHave, rzHave == null ? null : ResearchZoshoInstall.latestCached(), LibraryBridge.seen(), LibraryBridge.configured(),
+        checks.addAll(libraryChecks(rzHave, rzHave == null ? null : ResearchZoshoInstall.latestCached(), LibraryBridge.seenPatiently(), LibraryBridge.configured(),
                 LibraryBridge.url(), LibraryBridge.elsewhere(), LibraryBridge.token() != null));
         String shared = ResearchZoshoInstall.livesInOurFolderSaid();
         if (!shared.isEmpty()) checks.add(new Check("researchzosho's files", false, true, shared, ""));
@@ -257,7 +257,8 @@ final class Doctor {
      */
     static List<Check> libraryChecks(String rzHave, String latest, LibraryBridge.Seen seen, boolean configured, String url, boolean elsewhere, boolean haveSignIn) {
         List<Check> out = new ArrayList<>();
-        if (rzHave == null && seen.door() == LibraryBridge.Door.NONE && !configured) {
+        // "not installed" only where nothing answered at all: never of an address whose health check a library answered
+        if (rzHave == null && seen.door() == LibraryBridge.Door.NONE && !seen.answered() && !configured) {
             out.add(new Check("researchzosho (the research library)", false, false, "not installed; research keeps its findings in the research memory only", "codezaiku install researchzosho"));
             return out;
         }
@@ -285,7 +286,13 @@ final class Doctor {
                                 : "CodeZaiku has not been given a sign-in for it (CODEZAIKU_LIBRARIAN_TOKEN is empty)") + (said.isEmpty() ? "" : "; the library says: " + said),
                         LibraryBridge.fixCommand(installedHere && !elsewhere));
             }
-            case NONE -> new Check("research library at " + url + where + ": nothing answers", false, false,
+            case BUSY -> new Check("research library at " + url + where + ": running, but " + (seen.why().startsWith("no answer within") ? "did not answer in time" : "its answer failed"),
+                    false, false, "its health address answered; CodeZaiku's request got " + seen.why() + ". It may be busy",
+                    "try again in a moment: codezaiku doctor");
+            case NONE -> seen.answered() ? new Check("research library at " + url + where + ": answers, but cannot be used now", false, false, seen.why(),
+                    seen.why().contains("is not a ResearchZosho") ? "point CodeZaiku at the library's address: codezaiku config set CODEZAIKU_LIBRARIAN_URL <its address>"
+                    : "try again in a moment: codezaiku doctor")
+                : new Check("research library at " + url + where + ": nothing answers", false, false,
                     seen.why().isBlank() || seen.why().startsWith("nothing answers") ? "" : seen.why(),   // the name says it already
                     elsewhere ? "check that the computer that keeps it is on and its library is running there (researchzosho service install, on that computer); "
                               + "or point CodeZaiku at another library: codezaiku config set CODEZAIKU_LIBRARIAN_URL <its address>"

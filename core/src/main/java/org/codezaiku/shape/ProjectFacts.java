@@ -1,7 +1,6 @@
 package org.codezaiku.shape;
 
-import java.io.IOException;
-import java.nio.file.Files;
+import org.codezaiku.exec.Descent;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -11,7 +10,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 /**
  * The derived "project-shape snapshot" — build system, language, source root, test framework, and
@@ -35,13 +33,13 @@ public final class ProjectFacts {
      *  framework filter so retrieval is stack-scoped. */
     public static String language(Path root) {
         Path base = root.toAbsolutePath().normalize();
-        if (!Files.isDirectory(base)) return null;
+        if (!Descent.isFolderIn(base, base)) return null;
         return detectLanguage(base, detectBuild(base));
     }
 
     public static String render(Path root) {
         Path base = root.toAbsolutePath().normalize();
-        if (!Files.isDirectory(base)) return "";
+        if (!Descent.isFolderIn(base, base)) return "";
 
         List<String> lines = new ArrayList<>();
         String build = detectBuild(base);
@@ -56,7 +54,7 @@ public final class ProjectFacts {
         String test = detectTest(base, build);
         if (test != null) lines.add("test: " + test);
         if (srcRoot != null) {
-            List<String> inv = inventory(base.resolve(srcRoot));
+            List<String> inv = inventory(base, base.resolve(srcRoot));
             if (!inv.isEmpty()) lines.add("existing under source root: " + String.join(", ", inv));
         }
 
@@ -84,16 +82,16 @@ public final class ProjectFacts {
         String ext = SYMBOL_EXT.get(lang);
         if (pat == null || ext == null) return "";
         Path sr = base.resolve(srcRootRel);
-        if (!Files.isDirectory(sr)) return "";
+        if (!Descent.isFolderIn(base, sr)) return "";
         // Caps tuned for the 16K-ctx tier (prompt-weight audit): this block is re-pinned every turn.
-        List<Path> files = TreeWalk.files(sr, IGNORE).stream()
+        List<Path> files = TreeWalk.files(base, sr, IGNORE, TreeWalk.MAX_ENTRIES).stream()
                 .filter(p -> p.getFileName().toString().endsWith(ext))
                 .sorted()
                 .limit(10)
                 .toList();
         StringBuilder sb = new StringBuilder();
         for (Path f : files) {
-            List<String> syms = extractSymbols(f, pat);
+            List<String> syms = extractSymbols(base, f, pat);
             if (!syms.isEmpty()) {
                 sb.append("\n - ").append(base.relativize(f)).append(": ").append(String.join(", ", syms));
             }
@@ -101,13 +99,9 @@ public final class ProjectFacts {
         return sb.isEmpty() ? "" : "\nEXISTING SYMBOLS (import/reuse these; do not redefine or duplicate):" + sb;
     }
 
-    private static List<String> extractSymbols(Path f, Pattern pat) {
-        String src;
-        try {
-            src = Files.readString(f);
-        } catch (IOException e) {
-            return List.of();
-        }
+    private static List<String> extractSymbols(Path base, Path f, Pattern pat) {
+        String src = readProjectFile(base, f);
+        if (src == null) return List.of();
         LinkedHashSet<String> out = new LinkedHashSet<>();
         Matcher m = pat.matcher(src);
         while (m.find() && out.size() < 8) {
@@ -160,7 +154,11 @@ public final class ProjectFacts {
         if (build == null) return null;
         return switch (build) {
             case "cargo" -> "cargo build 2>&1";
-            case "gradle" -> "(./gradlew -q classes 2>&1 || gradle -q classes 2>&1)";
+            // as the test command (round 8b): the wrapper when it can start, and then its result is the result; one that cannot start
+            // hands on to a gradle on the PATH, what it said shown first. `./gradlew … || gradle …` handed a project that does not compile
+            // on to gradle, which on a machine with none answered "command not found" (127) after the compile errors (round 8c)
+            case "gradle" -> "(v=; if [ -x ./gradlew ] && v=$(./gradlew --version 2>&1); then ./gradlew -q classes 2>&1; "
+                    + "else [ -n \"$v\" ] && printf '%s\\n' \"$v\"; gradle -q classes 2>&1; fi)";
             case "maven" -> "mvn -q -o compile 2>&1";
             case "npm" -> "npx --no-install tsc --noEmit 2>&1"; // only meaningful for TS projects
             // py_compile only checks SYNTAX — a NameError / missing import (e.g. using FastAPI without
@@ -195,7 +193,13 @@ public final class ProjectFacts {
             // which reads as "no tests" — force it to actually execute. Then dump the JUnit XML testsuite
             // line(s): gradle's console output is silent on success (no "N passed"), so the XML
             // (tests=/failures=/errors=) is the reliable pass/fail signal the classifier reads.
-            case "gradle" -> "(./gradlew test --rerun-tasks 2>&1 || gradle test --rerun-tasks 2>&1); "
+            // The project's own wrapper when it can START (`./gradlew --version`, quiet; it fetches its distribution first if it has to),
+            // and then its result is the result, whatever it is: a build that failed (a compile error, no report) is a failing suite, never
+            // handed on to `gradle` (round 8: where there is none, as on most Macs, its "command not found" read as no runner, a red build
+            // as untested). A wrapper that cannot start (not executable, its jar missing, its distribution not fetched on a closed network)
+            // hands on to a gradle on the PATH, as before, what the wrapper said shown first; where there is none, that is no runner (round 8b)
+            case "gradle" -> "(v=; if [ -x ./gradlew ] && v=$(./gradlew --version 2>&1); then ./gradlew test --rerun-tasks 2>&1; "
+                    + "else [ -n \"$v\" ] && printf '%s\\n' \"$v\"; gradle test --rerun-tasks 2>&1; fi); "
                     + "grep -ho '<testsuite[^>]*>' build/test-results/test/*.xml 2>/dev/null";
             case "maven" -> "mvn -q -o test 2>&1";
             case "npm" -> "npm test 2>&1"; // the package.json test script
@@ -241,20 +245,13 @@ public final class ProjectFacts {
 
     /** A pytest-discoverable test file near the root: {@code test_*.py} or {@code *_test.py}. */
     private static boolean hasPythonTests(Path base) {
-        try (Stream<Path> w = Files.walk(base, 3)) {
-            return w.filter(Files::isRegularFile).anyMatch(p -> {
-                String n = p.getFileName().toString();
-                if (!n.endsWith(".py")) return false;
-                for (Path seg : p) {
-                    String s = seg.toString();
-                    if (s.equals(".venv") || s.equals("venv") || s.equals("node_modules")
-                            || s.equals(".git") || s.equals("__pycache__")) return false;
-                }
-                return n.startsWith("test_") || n.endsWith("_test.py");
-            });
-        } catch (Exception e) {
-            return false;
-        }
+        Set<String> skip = Set.of(".venv", "venv", "node_modules", ".git", "__pycache__");
+        // by descent, no link followed (Descent): a file is a test file of the project's own, never one reached through a link
+        return Descent.filesIn(base, base, d -> skip.contains(d.getFileName().toString()), 3, TreeWalk.MAX_ENTRIES).stream().anyMatch(p -> {
+            String n = p.getFileName().toString();
+            if (!n.endsWith(".py")) return false;
+            return n.startsWith("test_") || n.endsWith("_test.py");
+        });
     }
 
     private static String detectLanguage(Path base, String build) {
@@ -318,38 +315,49 @@ public final class ProjectFacts {
     }
 
     /** Immediate modules/files under the source root, descending java package nesting first. */
-    private static List<String> inventory(Path srcRoot) {
-        if (!Files.isDirectory(srcRoot)) return List.of();
+    private static List<String> inventory(Path base, Path srcRoot) {
+        if (!Descent.isFolderIn(base, srcRoot)) return List.of();
         Path cur = srcRoot;
         for (int i = 0; i < 12; i++) {
-            List<Path> kids = children(cur);
-            List<Path> dirs = kids.stream().filter(Files::isDirectory).toList();
-            long files = kids.stream().filter(Files::isRegularFile).count();
-            if (dirs.size() == 1 && files == 0) cur = dirs.get(0); // descend com/library/api
+            List<Descent.Entry> kids = children(base, cur);
+            List<Descent.Entry> dirs = kids.stream().filter(k -> isFolder(base, k)).toList();
+            long files = kids.stream().filter(k -> !isFolder(base, k) && (k.file() || Descent.isFileIn(base, k.path()))).count();
+            if (dirs.size() == 1 && files == 0) cur = dirs.get(0).path(); // descend com/library/api
             else break;
         }
         List<String> out = new ArrayList<>();
-        for (Path k : children(cur)) {
-            out.add(Files.isDirectory(k) ? k.getFileName() + "/" : k.getFileName().toString());
+        for (Descent.Entry k : children(base, cur)) {
+            out.add(isFolder(base, k) ? k.path().getFileName() + "/" : k.path().getFileName().toString());
         }
         Collections.sort(out);
         return out.size() > 24 ? out.subList(0, 24) : out;
     }
 
-    private static List<Path> children(Path dir) {
-        try (Stream<Path> s = Files.list(dir)) {
-            return s.filter(p -> !IGNORE.contains(p.getFileName().toString())).toList();
-        } catch (IOException e) {
-            return List.of();
-        }
+    /** A folder, or a link of the project's own to one (by descent: a link out of the project is none). */
+    private static boolean isFolder(Path base, Descent.Entry e) {
+        return e.folder() || (e.link() && Descent.isFolderIn(base, e.path()));
+    }
+
+    /** What {@code dir} holds, by descent from the project's real path, no link followed ({@link Descent#walkIn}). */
+    private static List<Descent.Entry> children(Path base, Path dir) {
+        return Descent.walkIn(base, dir, d -> false, 1, TreeWalk.MAX_ENTRIES).stream()
+                .filter(e -> !IGNORE.contains(e.path().getFileName().toString())).toList();
     }
 
     private static boolean exists(Path base, String rel) {
-        return Files.isRegularFile(base.resolve(rel));
+        return Descent.isFileIn(base, base.resolve(rel));
     }
 
     private static boolean isDir(Path base, String rel) {
-        return Files.isDirectory(base.resolve(rel));
+        return Descent.isFolderIn(base, base.resolve(rel));
+    }
+
+    /**
+     * A file of the project, for what the model is told of it: by descent from the project's real path, no link followed out of it,
+     * never more than its size when it was looked at ({@link Descent#textIn}); null where it is not read.
+     */
+    private static String readProjectFile(Path base, Path f) {
+        return Descent.textIn(base, f, Long.MAX_VALUE);
     }
 
     private static boolean notIgnored(Path p) {
@@ -360,14 +368,8 @@ public final class ProjectFacts {
     private static String readAny(Path base, String... names) {
         StringBuilder sb = new StringBuilder();
         for (String n : names) {
-            Path p = base.resolve(n);
-            if (Files.isRegularFile(p)) {
-                try {
-                    sb.append(Files.readString(p)).append('\n');
-                } catch (IOException ignored) {
-                    // skip
-                }
-            }
+            String t = readProjectFile(base, base.resolve(n));   // null where it is no plain file of the project's: skipped
+            if (t != null) sb.append(t).append('\n');
         }
         return sb.toString();
     }

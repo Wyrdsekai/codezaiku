@@ -205,7 +205,47 @@ public final class GitOutside {
     }
 
     /** For tests: nothing done. */
-    public static void forgetForTests() { DONE.clear(); KNOWN.clear(); }
+    public static void forgetForTests() { DONE.clear(); KNOWN.clear(); HELD.clear(); }
+
+    /** Per project, the branch a job holds in a linked worktree (run.WorktreeBranch), by its full name: its commits are on HEAD until the job ends. */
+    private static final Map<String, String> HELD = new ConcurrentHashMap<>();
+
+    /** A job in the linked worktree {@code project} holds {@code branchRef}: a push of that branch sends the job's HEAD. */
+    public static void holds(Path project, String branchRef) { if (project != null && branchRef != null) HELD.put(key(project), branchRef); }
+
+    /** The job's end: its branch is moved to its commits now, and a push of it is as any other's. */
+    public static void released(Path project) { if (project != null) HELD.remove(key(project)); }
+
+    /**
+     * The commit a job's HEAD is at, when it holds {@code branch} in a linked worktree and HEAD is detached there (its commits are on HEAD,
+     * and go on the branch at its end); null otherwise. Read by this program's own git in the sandbox, on the git folders read at the start.
+     */
+    static String heldHead(Path project, String branch) {
+        if (!("refs/heads/" + branch).equals(HELD.get(key(project)))) return null;
+        try {
+            if (gitInProject(project, List.of("git", "symbolic-ref", "-q", "HEAD")) != null) return null;   // HEAD names a branch: pushed by name
+            String sha = gitInProject(project, List.of("git", "rev-parse", "-q", "--verify", "HEAD^{commit}"));
+            return sha != null && sha.strip().matches("[0-9a-f]{40,64}") ? sha.strip() : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** One git command of this program's in the project, in the sandbox, on the git folders read at the start: its output when it succeeded. */
+    private static String gitInProject(Path project, List<String> cmd) throws IOException {
+        ProcessBuilder pb = GitFolders.pinned(Sandbox.in(project).named("git (CodeZaiku, reading the project)"), project, cmd);
+        pb.redirectError(ProcessBuilder.Redirect.DISCARD).redirectInput(ProcessBuilder.Redirect.from(new File(GitRemotes.nullFile())));
+        Process p = pb.start();
+        try {
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            if (!p.waitFor(60, TimeUnit.SECONDS)) { p.destroyForcibly(); return null; }
+            return p.exitValue() == 0 ? out : null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            p.destroyForcibly();
+            return null;
+        }
+    }
 
     // ── CodeZaiku's own repository ──────────────────────────────────────────────────────────────────────────────────
 
@@ -404,7 +444,8 @@ public final class GitOutside {
         try {
             Path bare = bare(project);
             String local = "refs/cz/push/" + remoteName + "/" + branch;
-            GitRemotes.Ran took = fromProject(project, rec.gitDir(), bare, List.of("+refs/heads/" + branch + ":" + local));
+            String head = heldHead(project, branch);   // the branch this job holds in a worktree: its commits are on HEAD until the job ends
+            GitRemotes.Ran took = fromProject(project, rec.gitDir(), bare, List.of((head != null ? "+" + head : "+refs/heads/" + branch) + ":" + local));
             if (took.exit() != 0) {
                 List<String> have = branchesNow(project, rec.gitDir());
                 return "Nothing pushed: this project has no branch " + q2(branch) + (have.isEmpty() ? "." : "; its branches: " + String.join(", ", have.subList(0, Math.min(20, have.size()))) + ".");
@@ -424,7 +465,10 @@ public final class GitOutside {
                 String no = asker.ask(key, "push " + branch + " to " + remoteName + " (" + to.shown() + ")" + (force ? ", a force push" : ""), question(project, remote, branch, plan, force));
                 if (no != null) return no;
             }
-            return pushNow(project, rec, remote, bare, branch, plan, force);
+            String pushed = pushNow(project, rec, remote, bare, branch, plan, force);
+            if (head != null && pushed.startsWith("Pushed ")) pushed += "\nThe commit pushed as " + branch + " is this job's HEAD, " + head + ": " + branch
+                    + " in this worktree is moved to it when the job ends.";
+            return pushed;
         } catch (IOException e) {
             return "Nothing pushed: " + e.getMessage();
         }
@@ -611,7 +655,8 @@ public final class GitOutside {
             List<String> cmd = new ArrayList<>(List.of("git", "-c", "transfer.fsckObjects=true", "-c", "protocol.file.allow=always", "fetch", "--quiet", "--no-tags",
                     "--no-write-fetch-head", "--no-recurse-submodules", "--end-of-options", bare.toString()));
             cmd.addAll(refspecs);
-            ProcessBuilder pb = Sandbox.in(project).read(bare).named("git fetch (CodeZaiku, into the project)").command(cmd).redirectErrorStream(true);
+            // on the git folders read at the start, with no hook of the project's (a reference-transaction hook included) and no file monitor
+            ProcessBuilder pb = GitFolders.pinned(Sandbox.in(project).read(bare).named("git fetch (CodeZaiku, into the project)"), project, cmd).redirectErrorStream(true);
             pb.redirectInput(ProcessBuilder.Redirect.from(new File(GitRemotes.nullFile())));
             Process p = pb.start();
             String said = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
@@ -698,9 +743,10 @@ public final class GitOutside {
         try {
             List<String> cmd = settings(bare, false);
             cmd.addAll(List.of("cat-file", "--batch"));
-            ProcessBuilder pb = new ProcessBuilder(cmd).directory(bare.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
+            if (cmd.get(0).startsWith(GitRemotes.NOT_RUN)) return out;   // no git where no job writes: none read
+            ProcessBuilder pb = Programs.builder(null, cmd).directory(bare.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
             pb.environment().clear();
-            pb.environment().putAll(GitRemotes.quietEnv());
+            pb.environment().putAll(Programs.environment(null, GitRemotes.quietEnv()));
             Process p = pb.start();
             Thread.ofVirtual().start(() -> { try (var o = p.getOutputStream()) { o.write(shas.getBytes(StandardCharsets.UTF_8)); } catch (IOException e) { /* ended */ } });
             byte[] all;

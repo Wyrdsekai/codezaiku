@@ -53,6 +53,8 @@ final class DoneCheck {
     final List<Condition> conditions;
     /** The command that does the check's slow step once and stores its results; null when none is declared. */
     final String prepare;
+    /** Given by whoever gave the task ({@code run --check}), not declared by the model: run as written, held to exit 0. */
+    final boolean given;
 
     /**
      * A bare test runner is run through the interpreter, so the project's own package imports from the working folder as it does when
@@ -66,10 +68,18 @@ final class DoneCheck {
         return m.group(1) + "\"$(command -v python3 || command -v python)\" -m pytest" + m.group(2);
     }
 
-    private DoneCheck(String command, List<Condition> conditions, String prepare) {
+    private DoneCheck(String command, List<Condition> conditions, String prepare) { this(command, conditions, prepare, false); }
+
+    private DoneCheck(String command, List<Condition> conditions, String prepare, boolean given) {
         this.command = command;
         this.conditions = conditions;
         this.prepare = prepare;
+        this.given = given;
+    }
+
+    /** The check whoever gave the task named: its command as written (no interpreter put in front of it), passing on exit 0. */
+    static DoneCheck given(String command) {
+        return new DoneCheck(command.strip(), List.of(), null, true);
     }
 
     /**
@@ -211,7 +221,10 @@ final class DoneCheck {
 
     /** {@code prepared}: where the prepare command stands ("not written yet", "ran at turn 12 (410 s), exit 0"); null when none is declared. */
     String pinned(Outcome last, String prepared) {
-        StringBuilder sb = new StringBuilder("\n\nDONE CHECK (declared from the goal; the harness runs it when a named program changes "
+        StringBuilder sb = new StringBuilder(given
+                ? "\n\nDONE CHECK (given by whoever gave the task; the project's tests are run with this command; the harness runs it when "
+                  + "you call task_done, and the work is done when it passes):\n run: `"
+                : "\n\nDONE CHECK (declared from the goal; the harness runs it when a named program changes "
                 + "and the work is done when it passes):\n run: `").append(command).append("`\n pass when: ")
                 .append(conditions.isEmpty() ? "it exits 0" : String.join(" and ", conditions.stream().map(Condition::toString).toList()));
         if (last != null) sb.append("\n last run by the harness, turn ").append(last.turn()).append(": ").append(last.report());

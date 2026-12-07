@@ -1,7 +1,9 @@
 package org.codezaiku.chat;
 
+import org.codezaiku.exec.Descent;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -68,6 +70,7 @@ final class ChatJournal {
         final Map<String, Boolean> existed = new LinkedHashMap<>();  // rel path -> was on disk
         Path treeCopy;                                         // whole-tree snapshot, or null
         boolean shellNotCovered;                               // a mutating shell ran uncovered
+        final List<String> notCopied = new ArrayList<>();      // files that could not be copied when journaled: said by the undo
 
         TurnRecord(int turn, String label, Path dir) { this.turn = turn; this.label = label; this.dir = dir; }
     }
@@ -121,19 +124,19 @@ final class ChatJournal {
         if (current.preImages.containsKey(relPath) || current.existed.containsKey(relPath)) return;
         Path f = projectRoot.resolve(relPath).normalize();
         if (!f.startsWith(projectRoot)) return;
+        if (!Descent.isFileIn(projectRoot, f)) {
+            current.existed.put(relPath, false);   // undo of a creation is a deletion
+            return;
+        }
         try {
-            if (Files.isRegularFile(f)) {
-                Files.createDirectories(current.dir);
-                Path copy = current.dir.resolve(Integer.toHexString(relPath.hashCode()) + ".pre");
-                Files.copy(f, copy);
-                current.preImages.put(relPath, copy);
-                current.existed.put(relPath, true);
-            } else {
-                current.existed.put(relPath, false);   // undo of a creation is a deletion
-            }
-        } catch (IOException ignored) {
-            // A failed capture makes this turn partially undoable; recorded as such below.
-            current.shellNotCovered = true;
+            Files.createDirectories(current.dir);
+            Path copy = current.dir.resolve(Integer.toHexString(relPath.hashCode()) + ".pre");
+            Descent.copyOut(projectRoot, f, copy, false);   // a stream, by descent, to the journal's own folder
+            current.preImages.put(relPath, copy);
+            current.existed.put(relPath, true);
+        } catch (IOException e) {
+            // A failed capture makes this turn partially undoable: said by the undo, never an empty copy in silence
+            current.notCopied.add(relPath + " (" + e.getMessage() + ")");
         }
     }
 
@@ -156,7 +159,8 @@ final class ChatJournal {
             for (Path rel : files) {
                 Path to = dst.resolve(rel.toString());
                 Files.createDirectories(to.getParent() == null ? dst : to.getParent());
-                Files.copy(projectRoot.resolve(rel), to);
+                try { Descent.copyOut(projectRoot, projectRoot.resolve(rel), to, false); }   // a stream, by descent, to the journal's own folder
+                catch (IOException e) { current.notCopied.add(rel + " (" + e.getMessage() + ")"); }
             }
             Files.createDirectories(dst);               // an empty tree is still a snapshot
             current.treeCopy = dst;
@@ -175,10 +179,12 @@ final class ChatJournal {
         int restored = 0, created = 0, removed = 0;
         boolean partial = false;
         var labels = new ArrayList<String>();
+        var notCopied = new ArrayList<String>();
         for (int i = 0; i < n && !records.isEmpty(); i++) {
             TurnRecord r = records.pop();
             labels.add(r.label);
             partial |= r.shellNotCovered;
+            notCopied.addAll(r.notCopied);
             try {
                 if (r.treeCopy != null) {
                     // The tree snapshot first — then the per-file pre-images OVER it. The snapshot
@@ -193,15 +199,13 @@ final class ChatJournal {
                         for (Path p : (Iterable<Path>) st.filter(Files::isRegularFile)::iterator) {
                             String rel = r.treeCopy.relativize(p).toString();
                             then.add(rel);
-                            Path to = projectRoot.resolve(rel);
-                            Files.createDirectories(to.getParent());
-                            Files.copy(p, to, StandardCopyOption.REPLACE_EXISTING);
+                            Descent.copyBack(p, projectRoot, projectRoot.resolve(rel), false);
                             restored++;
                         }
                     }
                     for (Path rel : now) {
                         if (!then.contains(rel.toString())) {
-                            Files.deleteIfExists(projectRoot.resolve(rel));
+                            deleteProject(projectRoot.resolve(rel));
                             removed++;
                         }
                     }
@@ -210,11 +214,9 @@ final class ChatJournal {
                     for (var e : r.existed.entrySet()) {
                         Path f = projectRoot.resolve(e.getKey());
                         if (e.getValue()) {
-                            Files.createDirectories(f.getParent());
-                            Files.copy(r.preImages.get(e.getKey()), f,
-                                    StandardCopyOption.REPLACE_EXISTING);
+                            Descent.copyBack(r.preImages.get(e.getKey()), projectRoot, f, false);
                             restored++;
-                        } else if (Files.deleteIfExists(f)) {
+                        } else if (deleteProject(f)) {
                             removed++;
                             created++;
                         }
@@ -233,22 +235,30 @@ final class ChatJournal {
             what += " — PARTIAL: a shell command in the range ran without a tree snapshot"
                     + " (tree larger than " + MAX_TREE_FILES + " files); its changes remain";
         }
+        if (!notCopied.isEmpty()) {
+            what += " — PARTIAL: " + notCopied.size() + " file(s) could not be copied when the step was journaled, so they were not rewound: "
+                    + String.join("; ", notCopied.size() > 5 ? notCopied.subList(0, 5) : notCopied) + (notCopied.size() > 5 ? "; …" : "");
+        }
         return what;
     }
 
-    /** Non-ignored project files, relative. Skips {@code .git} and the store's own droppings. */
-    private List<Path> listTree() throws IOException {
+    /** A file of the project removed as itself, by descent (Descent). */
+    private boolean deleteProject(Path f) {
+        return Descent.deleteIn(projectRoot, f);
+    }
+
+    /** Non-ignored project files, relative: walked by descent, no link followed (Descent). Skips {@code .git} and the store's own droppings. */
+    private List<Path> listTree() {
         var out = new ArrayList<Path>();
-        try (var st = Files.walk(projectRoot)) {
-            for (Path p : (Iterable<Path>) st::iterator) {
-                if (!Files.isRegularFile(p)) continue;
-                Path rel = projectRoot.relativize(p);
-                String s = rel.toString();
-                if (s.startsWith(".git/") || s.startsWith(".codezaiku/")
-                        || s.contains("/.git/") || s.startsWith("build/") || s.contains("/build/")) continue;
-                out.add(rel);
-                if (out.size() > MAX_TREE_FILES + 1) return out;   // enough to know it is too big
-            }
+        Path own = projectRoot.resolve(".codezaiku");
+        for (Path p : Descent.filesIn(projectRoot, projectRoot, d -> d.getFileName().toString().equals(".git") || d.getFileName().toString().equals("build")
+                || d.equals(own), Integer.MAX_VALUE, Integer.MAX_VALUE)) {
+            Path rel = projectRoot.relativize(p);
+            String s = rel.toString();
+            if (s.startsWith(".git/") || s.startsWith(".codezaiku/")
+                    || s.contains("/.git/") || s.startsWith("build/") || s.contains("/build/")) continue;
+            out.add(rel);
+            if (out.size() > MAX_TREE_FILES + 1) return out;   // enough to know it is too big
         }
         return out;
     }

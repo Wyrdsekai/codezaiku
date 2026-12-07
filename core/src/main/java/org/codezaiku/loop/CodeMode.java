@@ -1,10 +1,10 @@
 package org.codezaiku.loop;
 
-import java.nio.file.Files;
+import org.codezaiku.exec.Descent;
+
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Set;
-import java.util.stream.Stream;
 
 /**
  * The Create / Maintain / Repair task-shape triad (SPEC_CODEZAIKU_AS_FAMILIAR §6). Distinct optimal
@@ -71,21 +71,20 @@ public enum CodeMode {
     }
 
     private static boolean hasSource(Path root) {
-        if (root == null || !Files.isDirectory(root)) return false;
-        try (Stream<Path> w = Files.walk(root, 10)) {
-            return w.filter(Files::isRegularFile).anyMatch(p -> {
-                String rel = root.relativize(p).toString().replace('\\', '/');
-                if (rel.contains(".venv/") || rel.contains("node_modules/") || rel.contains("/target/")
-                        || rel.contains("/build/") || rel.contains(".git/") || rel.contains("__pycache__/")) return false;
-                if (rel.contains("test")) return false;
-                String name = p.getFileName().toString();
-                int dot = name.lastIndexOf('.');
-                if (dot < 0) return false;
-                if (!SOURCE_EXTS.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT))) return false;
-                try { return Files.size(p) >= 10; } catch (Exception e) { return false; } // skip empty stubs only
-            });
-        } catch (Exception e) {
-            return true; // unreadable → assume existing (Maintain), safer than Create
-        }
+        if (root == null || !Descent.isFolderIn(root, root)) return false;
+        // walked by descent on open folders, no link followed (Descent): the sizes are those of the project's own files
+        return Descent.walkIn(root, root, d -> false, 10, Integer.MAX_VALUE).stream().anyMatch(e -> {
+            if (!e.file()) return false;
+            Path p = e.path();
+            String rel = root.relativize(p).toString().replace('\\', '/');
+            if (rel.contains(".venv/") || rel.contains("node_modules/") || rel.contains("/target/")
+                    || rel.contains("/build/") || rel.contains(".git/") || rel.contains("__pycache__/")) return false;
+            if (rel.contains("test")) return false;
+            String name = p.getFileName().toString();
+            int dot = name.lastIndexOf('.');
+            if (dot < 0) return false;
+            if (!SOURCE_EXTS.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT))) return false;
+            return e.size() >= 10; // skip empty stubs only
+        });
     }
 }

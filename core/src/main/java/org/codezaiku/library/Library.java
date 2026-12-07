@@ -2,6 +2,7 @@ package org.codezaiku.library;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import org.codezaiku.exec.Descent;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -283,20 +284,15 @@ public final class Library {
     private String readManifest(Path root) {
         StringBuilder all = new StringBuilder();
         for (String name : List.of("build.gradle", "build.gradle.kts", "pom.xml", "package.json", "requirements.txt", "Cargo.toml")) {
-            Path p = root.resolve(name);
-            if (Files.isRegularFile(p)) {
-                try {
-                    all.append(Files.readString(p)).append('\n');
-                } catch (IOException ignored) {
-                    // skip unreadable manifest
-                }
-            }
+            // a file of the project's, a folder jobs write: by descent, no link followed out of it (Descent); unreadable → skipped
+            String text = Descent.textIn(root, root.resolve(name), Long.MAX_VALUE);
+            if (text != null) all.append(text).append('\n');
         }
         // Godot projects have no dependency manifest — the project file itself is the marker.
-        if (Files.isRegularFile(root.resolve("project.godot"))) all.append("project.godot\n");
+        if (Descent.isFileIn(root, root.resolve("project.godot"))) all.append("project.godot\n");
         // File-presence markers: the manifest's NAME counts even when its content names no framework yet.
         for (String name : List.of("package.json", "requirements.txt", "pyproject.toml")) {
-            if (Files.isRegularFile(root.resolve(name))) all.append(name).append('\n');
+            if (Descent.isFileIn(root, root.resolve(name))) all.append(name).append('\n');
         }
         return all.toString();
     }

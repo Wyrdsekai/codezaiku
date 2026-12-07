@@ -2,13 +2,12 @@ package org.codezaiku.verify;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
 import org.codezaiku.shape.ProjectFacts;
+import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.tools.ProjectEnv;
 
@@ -101,7 +100,7 @@ public final class ProjectTests {
             // 127 and the caller read that as the SUITE failing — every project on macOS reporting
             // red whether or not it passed. Timeout picks a mechanism that exists on this host.
             int secs = RUN_BUDGET_MS / 1000;
-            Sh r = sh(projectRoot, work.toString(), ProjectEnv.prelude(projectRoot), Timeout.wrap(secs, testCmd + " 2>&1"));
+            Sh r = sh(projectRoot, work.toString(), ProjectEnv.jobLine(projectRoot, "", true), Timeout.wrap(secs, testCmd + " 2>&1"));
             output = r.out;
             if (r.exit == -1) return new Run(Verdict.notRun(), command, output);          // we never got to run it
             // A suite that collected NOTHING did not fail — it did not run. pytest exits 5 for "no
@@ -122,6 +121,36 @@ public final class ProjectTests {
         } catch (Exception e) {
             return new Run(Verdict.notRun(), command, output);
         }
+    }
+
+    /**
+     * One run of a check whoever gave the task named ({@code run --check}): the command as written, from the workspace's root, in the
+     * project's environment and the sandbox, killed at {@code timeoutSec}. Its verdict is its exit code: 0 passed, any other failed
+     * (one the harness could not start, too), with the counts where the output prints them. A run that ran out of time is that, never a
+     * failing suite: it gives no verdict ({@link Verdict#notRun}) and {@code timedOut} says so.
+     */
+    public record Ran(String command, int exit, long seconds, boolean timedOut, Verdict verdict, String output) { }
+
+    public static Ran runCommand(Path projectRoot, String command, int timeoutSec) {
+        long start = System.currentTimeMillis();
+        int secs = Math.max(1, timeoutSec);
+        Sh r;
+        try {
+            r = sh(projectRoot, projectRoot.toString(), ProjectEnv.jobLine(projectRoot, "", true), Timeout.wrap(secs, command + " 2>&1"), (secs + 20) * 1000L);
+        } catch (RuntimeException e) {
+            r = new Sh(-1, "");
+        }
+        long took = (System.currentTimeMillis() - start) / 1000;
+        boolean timedOut = r.exit != 0 && (r.exit == 124 || r.exit == 137 || r.exit == 142 ? took >= secs - 1 : took >= secs);
+        // judged by its exit code and nothing else: 0 passed, anything else failed, out of time no verdict. The excuses read in the
+        // output of the command the harness detects (no runner installed, no tests collected) are not the caller's to be given.
+        Verdict v;
+        if (timedOut) v = Verdict.notRun();
+        else {
+            int[] counts = TestCounts.parse(r.out);
+            v = new Verdict(true, r.exit == 0, counts == null ? null : counts[0], counts == null ? null : counts[1]);
+        }
+        return new Ran(command, r.exit, took, timedOut, v, r.out);
     }
 
     /**
@@ -176,17 +205,14 @@ public final class ProjectTests {
     private static Path findWorkDir(Path root) {
         Path best = root;
         int bestDepth = -1;
-        try (Stream<Path> w = Files.walk(root, 8)) {
-            for (Path p : (Iterable<Path>) w.filter(ProjectTests::notVendor)::iterator) {
-                if (!Files.isRegularFile(p)) continue;
-                if (!MANIFESTS.contains(p.getFileName().toString())) continue;
-                int d = p.getNameCount();
-                if (d > bestDepth) { bestDepth = d; best = p.getParent(); }
-            }
-        } catch (Exception ignored) {
-            // unreadable → fall back to root
+        // walked by descent on open folders, no link followed (Descent): the folder chosen is one of the project's own
+        for (Path p : Descent.filesIn(root, root, d -> !notVendor(d.getFileName()), 8, Integer.MAX_VALUE)) {
+            if (!notVendor(p)) continue;
+            if (!MANIFESTS.contains(p.getFileName().toString())) continue;
+            int d = p.getNameCount();
+            if (d > bestDepth) { bestDepth = d; best = p.getParent(); }
         }
-        return best;
+        return best;   // nothing found → the root
     }
 
     private static boolean notVendor(Path p) {
@@ -206,7 +232,9 @@ public final class ProjectTests {
     private static Sh sh(String cwd, String prelude, String command) { return sh(Path.of(cwd), cwd, prelude, command); }
 
     /** {@code project}: the folder the command is sandboxed to; {@code cwd}: the folder in it that the tests start in. */
-    private static Sh sh(Path project, String cwd, String prelude, String command) {
+    private static Sh sh(Path project, String cwd, String prelude, String command) { return sh(project, cwd, prelude, command, RUN_BUDGET_MS + 20_000L); }
+
+    private static Sh sh(Path project, String cwd, String prelude, String command, long waitMs) {
         try {
             // The working directory is set on the PROCESS, never with a `cd` inside the command string.
             // On Windows `bash` resolves to C:\Windows\System32\bash.exe — the WSL launcher — whenever
@@ -220,7 +248,7 @@ public final class ProjectTests {
                     .directory(new File(cwd))
                     .redirectErrorStream(true).start();
             String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            boolean done = p.waitFor(RUN_BUDGET_MS + 20_000L, TimeUnit.MILLISECONDS);
+            boolean done = p.waitFor(waitMs, TimeUnit.MILLISECONDS);
             if (!done) { p.descendants().forEach(ProcessHandle::destroyForcibly); p.destroyForcibly(); return new Sh(124, out); }
             return new Sh(p.exitValue(), out);
         } catch (Exception e) {

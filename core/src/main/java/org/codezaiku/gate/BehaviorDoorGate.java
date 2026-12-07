@@ -1,5 +1,6 @@
 package org.codezaiku.gate;
 
+import org.codezaiku.exec.Programs;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.codezaiku.exec.Sandbox;
-import org.codezaiku.exec.Shell;
 
 /**
  * Certifies an HTTP service by REAL execution: boot it on a freshly-allocated free port, wait
@@ -203,7 +203,7 @@ public final class BehaviorDoorGate implements Gate {
         }
         // backstop: free the port in case the app JVM detached from our tree
         try {
-            Shell.pb("fuser -k " + port + "/tcp")
+            Programs.builder(null, "fuser", "-k", port + "/tcp")   // found where no job writes, no shell between
                     .redirectErrorStream(true).start().waitFor(5, TimeUnit.SECONDS);
         } catch (Exception ignored) {
             // best effort

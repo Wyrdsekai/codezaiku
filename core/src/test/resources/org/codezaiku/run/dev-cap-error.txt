@@ -1,0 +1,1 @@
+java.lang.IllegalStateException: The saved model capped has reached its cap for this month: $1.00 of $0.50 at its prices. Raise the cap (codezaiku model set capped --cap <dollars>) or choose another model.

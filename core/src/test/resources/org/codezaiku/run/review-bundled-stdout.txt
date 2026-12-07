@@ -1,0 +1,15 @@
+sandbox: none (it is switched off in the settings (sandbox = off)). The commands this job runs are not sandboxed: they can read and write whatever your account can.
+review: <PROJECT> @ HEAD
+review: change is 14k — splitting into 2 bundles so none of it is truncated
+review: bundle 1/2 — big_a.py
+review: bundle 2/2 — big_b.py, calc.py
+review: 4 finding(s) across 2 bundle-passes -> 2 after merging duplicates
+model: stand-in via 127.0.0.1 — 12,000 prompt + 600 completion tokens
+
+=== REVIEW ===
+[high] calc.py:6 — add multiplies its arguments instead of adding them
+
+COULD NOT LOCATE (the quoted code was not found in the reviewed change — treat with suspicion: most often the quote was invented):
+  [low] calc.py — a call to a helper that does not exist
+
+1 located, 1 unlocated

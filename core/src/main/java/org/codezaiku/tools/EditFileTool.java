@@ -68,8 +68,8 @@ public final class EditFileTool implements Tool {
             content = ContainerExec.read(rel);
             if (content == null) return "ERROR: no such file: " + rel;
         } else {
-            if (!Files.exists(f)) return "ERROR: no such file: " + rel;
-            content = Files.readString(f);
+            if (!scope.exists(f)) return "ERROR: no such file: " + rel;
+            content = scope.readString(f);   // by descent where commands run in a sandbox (PathScope)
         }
         if (oldS.isEmpty()) return "ERROR: old_string is empty";
 
@@ -175,7 +175,7 @@ public final class EditFileTool implements Tool {
      */
     private void writeBack(Path f, String rel, String content) throws IOException {
         if (ContainerExec.active()) ContainerExec.write(rel, content);
-        else Files.writeString(f, content);
+        else scope.writeString(f, content);
         scope.recordWrite(rel);
     }
 

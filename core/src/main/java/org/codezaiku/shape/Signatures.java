@@ -1,6 +1,7 @@
 package org.codezaiku.shape;
 
-import java.nio.file.Files;
+import org.codezaiku.exec.Descent;
+
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,19 +21,19 @@ public final class Signatures {
     private Signatures() {
     }
 
-    /** Trimmed top-level declaration lines of {@code file}, capped; empty if none/unsupported. */
-    public static List<String> of(Path file) {
+    /**
+     * Trimmed top-level declaration lines of {@code file}, a file of the project {@code project}, capped; empty if none/unsupported, or
+     * where it is not read: by descent from the project's real path, no link followed out of it ({@link Descent#textIn}), never more
+     * than its size when it was looked at (a named pipe put at its name is not waited on, nor read without end).
+     */
+    public static List<String> of(Path project, Path file) {
         String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
         String lang = lang(name);
         if (lang == null) return List.of();
         List<String> out = new ArrayList<>();
-        List<String> lines;
-        try {
-            lines = Files.readAllLines(file);
-        } catch (Exception e) {
-            return List.of();
-        }
-        for (String line : lines) {
+        String text = Descent.textIn(project, file, Long.MAX_VALUE);
+        if (text == null) return List.of();
+        for (String line : (Iterable<String>) text.lines()::iterator) {
             String t = line.strip();
             if (isDecl(t, lang)) {
                 String s = t.endsWith("{") ? t.substring(0, t.length() - 1).strip() : t;

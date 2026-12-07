@@ -1,5 +1,9 @@
 package org.codezaiku.review;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -167,6 +171,28 @@ public final class ReviewReport {
     }
 
     /** Located findings first (severity order), then anything that could not be placed. */
+    /**
+     * The findings as a document's two lists, from the same split {@link #render} prints: {@code findings}, those the harness placed
+     * ({@code severity}, {@code file}, {@code startLine}, {@code endLine}, {@code side}: {@code new} for code the change has,
+     * {@code old} for code it deletes; {@code snippet} as quoted, {@code body}), in the order render prints them; and {@code unplaced},
+     * those whose quoted code was found nowhere ({@code severity}, {@code file}, {@code snippet}, {@code body}), never among the placed.
+     */
+    public static ObjectNode json(List<Finding> findings) {
+        ObjectNode out = J.createObjectNode();
+        ArrayNode placed = out.putArray("findings"), unplaced = out.putArray("unplaced");
+        List<String> order = List.of("high", "med", "low");
+        for (Finding f : findings.stream().filter(Finding::located).sorted(Comparator.comparingInt(f -> order.indexOf(f.severity()))).toList()) {
+            DiffAnchor.Anchor a = f.anchor().get();
+            placed.addObject().put("severity", f.severity()).put("file", f.file()).put("startLine", a.startLine()).put("endLine", a.endLine())
+                    .put("side", a.side() == DiffAnchor.Side.OLD ? "old" : "new").put("snippet", f.snippet()).put("body", f.body());
+        }
+        for (Finding f : findings.stream().filter(fi -> !fi.located()).toList())
+            unplaced.addObject().put("severity", f.severity()).put("file", f.file()).put("snippet", f.snippet()).put("body", f.body());
+        return out;
+    }
+
+    private static final ObjectMapper J = new ObjectMapper();
+
     public static String render(List<Finding> findings) {
         if (findings.isEmpty()) return "No findings in the expected format.";
         List<String> order = List.of("high", "med", "low");

@@ -19,7 +19,10 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.time.Duration;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -35,14 +38,24 @@ class LibraryDoorTest {
     HttpServer library;
     final List<String> asked = new CopyOnWriteArrayList<>();
     boolean health = true;   // false: a ResearchZosho from before 0.7.0, which has no health address
+    volatile String notTaking;   // set: the health address answers 503 with this reason
+    volatile long statusDelayMs;   // how long the slow status requests take
+    volatile int slowStatuses;     // how many of the first status requests are slow; -1: all of them
+    final AtomicInteger statuses = new AtomicInteger();
     final BooleanSupplier realInstalled = LibraryBridge.installed;
 
     @BeforeEach void standIn() throws IOException {
         library = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        library.setExecutor(Executors.newCachedThreadPool());   // a slow request does not hold up the next one, as in the library itself
         library.createContext("/", x -> {
             String path = x.getRequestURI().getPath(), auth = x.getRequestHeaders().getFirst("Authorization");
             asked.add(x.getRequestMethod() + " " + path + (auth == null ? "" : " " + auth));
+            if (path.equals("/healthz") && notTaking != null) { reply(x, 503, "{\"ok\":false,\"why\":\"" + notTaking + "\"}"); return; }
             if (path.equals("/healthz") && health) { reply(x, 200, "{\"version\":\"0.8.3\",\"ok\":true,\"library_id\":\"lib-1\",\"library_name\":\"t\"}"); return; }
+            if (path.equals("/v1/status")) {
+                int n = statuses.incrementAndGet();
+                if (slowStatuses < 0 || n <= slowStatuses) { try { Thread.sleep(statusDelayMs); } catch (InterruptedException e) { return; } }
+            }
             if (!path.startsWith("/v1/")) { reply(x, 404, "{\"error\":{\"code\":\"not_found\",\"message\":\"no such route\"}}"); return; }
             if (auth == null) { reply(x, 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"An anonymous patron may not read this library; the person who keeps it edits catalog/patrons.md.\"}}"); return; }
             if (!auth.equals("Bearer the-good-token")) { reply(x, 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"That token does not match any user. The library owner makes tokens with `researchzosho reader token <did>`.\"}}"); return; }
@@ -61,8 +74,17 @@ class LibraryDoorTest {
         LibraryBridge.urlOverride = null;
         LibraryBridge.tokenOverride = null;
         LibraryBridge.installed = realInstalled;
+        LibraryBridge.statusWait = Duration.ofSeconds(5);
+        LibraryBridge.statusWaitAgain = Duration.ofSeconds(15);
+        LibraryBridge.busyRememberedMs = 5_000;
         LibraryBridge.reprobe();
         LibraryBridge.forgetRefusalSaid();
+    }
+
+    /** The waits short enough for a test: 0.3 s at first, 1.5 s on the one more try. */
+    void shortWaits() {
+        LibraryBridge.statusWait = Duration.ofMillis(300);
+        LibraryBridge.statusWaitAgain = Duration.ofMillis(1500);
     }
 
     static void reply(HttpExchange x, int code, String body) throws IOException {
@@ -155,5 +177,72 @@ class LibraryDoorTest {
             System.setProperty("user.home", realHome);
             Config.invalidate();
         }
+    }
+
+    // A library whose health address answers and whose status is slow (seen 2026-11-26 on the first doctor after an update: "nothing
+    // answers", and the advice to start a service that was running). It is running and did not answer in time: its own case.
+
+    @Test
+    void aLibraryUpButSlowToAnswerOnceIsGivenOneMoreTryWhenAPersonAsks() {
+        token("the-good-token");
+        shortWaits();
+        slowStatuses = 1; statusDelayMs = 1_000;
+        long t0 = System.currentTimeMillis();
+        assertEquals(LibraryBridge.Door.IN, LibraryBridge.seenPatiently().door(), asked.toString());
+        assertEquals(2, statuses.get(), "one more try: " + asked);
+        assertTrue(System.currentTimeMillis() - t0 < 2_500, "within the bound");
+    }
+
+    @Test
+    void beforeATurnASlowLibraryIsNotNowAndIsLookedAtAgainSoon() throws Exception {
+        token("the-good-token");
+        shortWaits();
+        LibraryBridge.busyRememberedMs = 400;
+        slowStatuses = 1; statusDelayMs = 1_000;
+        long t0 = System.currentTimeMillis();
+        assertFalse(LibraryBridge.answers(), "not now");
+        assertTrue(System.currentTimeMillis() - t0 < 1_000, "the turn waits for one short try only");
+        assertEquals(LibraryBridge.Door.BUSY, LibraryBridge.seen().door());
+        assertEquals("", LibraryBridge.push("lead paint", 4));
+        assertEquals("", LibraryBridge.refusedOnce(true), "nothing is said before a turn of a library that is only busy");
+        assertEquals(1, statuses.get(), "remembered, not asked again at once");
+        Thread.sleep(500);
+        assertTrue(LibraryBridge.answers(), "looked at again sooner than a library that is not there: " + asked);
+        assertEquals(2, statuses.get());
+    }
+
+    @Test
+    void aCommandAfterATurnFoundTheLibraryBusyLooksAgainPatiently() {
+        token("the-good-token");
+        shortWaits();
+        slowStatuses = 1; statusDelayMs = 1_000;
+        assertFalse(LibraryBridge.answers());
+        assertTrue(LibraryBridge.answer("lead paint", 5).contains("F-0001"), "/librarian right after: " + asked);
+    }
+
+    @Test
+    void aLibraryUpButNeverAnsweringInTimeIsSaidAsRunningNeverAsNotRunning() {
+        token("the-good-token");
+        shortWaits();
+        slowStatuses = -1; statusDelayMs = 5_000;
+        long t0 = System.currentTimeMillis();
+        String said = LibraryBridge.unusable(true);
+        assertTrue(System.currentTimeMillis() - t0 < 3_000, "bounded: 0.3 s and 1.5 s, not the library's 5 s");
+        assertEquals("the library at " + LibraryBridge.url() + " is running (its health address answered), but did not answer CodeZaiku (no answer within 0.3 s; "
+                + "again on a second try: no answer within 1.5 s); it may be busy: try again in a moment", said);
+        assertFalse(said.contains("service") || said.contains("install") || said.contains("start"), said);
+        LibraryBridge.Seen s = LibraryBridge.seenPatiently();
+        assertEquals(LibraryBridge.Door.BUSY, s.door());
+        assertTrue(s.answered());
+        assertEquals(2, statuses.get(), "the remembered look, not a third: " + asked);
+    }
+
+    @Test
+    void aLibraryThatDoesNotTakeRequestsNowIsSaidAsAnsweringNotAsMissing() {
+        notTaking = "this start of the library does not hold it now";
+        assertEquals(LibraryBridge.Door.NONE, LibraryBridge.seen().door());
+        assertTrue(LibraryBridge.seen().answered());
+        String said = LibraryBridge.unusable(true);
+        assertEquals("the library at " + LibraryBridge.url() + " answers, but cannot be used now: it does not take requests now: this start of the library does not hold it now", said);
     }
 }

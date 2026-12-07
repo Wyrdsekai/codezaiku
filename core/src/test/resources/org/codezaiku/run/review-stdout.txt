@@ -1,0 +1,11 @@
+sandbox: none (it is switched off in the settings (sandbox = off)). The commands this job runs are not sandboxed: they can read and write whatever your account can.
+review: <PROJECT> @ HEAD
+model: stand-in via 127.0.0.1 — 6,000 prompt + 300 completion tokens
+
+=== REVIEW ===
+[high] calc.py:6 — add multiplies its arguments instead of adding them
+
+COULD NOT LOCATE (the quoted code was not found in the reviewed change — treat with suspicion: most often the quote was invented):
+  [low] calc.py — a call to a helper that does not exist
+
+1 located, 1 unlocated

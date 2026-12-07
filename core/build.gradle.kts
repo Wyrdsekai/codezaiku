@@ -109,6 +109,9 @@ tasks.test {
     // GitHub's API at a port nothing listens on (until 2026-11-26 the suite's home held a codezaiku-latest.txt that came from GitHub).
     // The tests of the check stand GitHub in themselves (UpdateCheckTest).
     systemProperty("codezaiku.github.api", "http://127.0.0.1:9")
+    // The start scripts an install ships, as generated: StartScriptJavaOptsTest runs the one for Linux and macOS and reads the other.
+    dependsOn("startScripts")
+    systemProperty("codezaiku.startScripts", layout.buildDirectory.dir("scripts").get().asFile.path)
 }
 
 application {
@@ -149,6 +152,26 @@ distributions {
         }
     }
 }
+
+/**
+ * The start scripts an install ships read CODEZAIKU_JAVA_OPTS, as the source tree's bin/codezaiku does, so one variable sets the
+ * program's Java options (a home of its own with -Duser.home, a heap cap) whichever launcher runs it. Gradle's own scripts read only
+ * JAVA_OPTS and CODEZAIKU_OPTS: a run of the installed program given CODEZAIKU_JAVA_OPTS=-Duser.home=… used the real home (2026-12-05).
+ * The options go after the default ones and before JAVA_OPTS and CODEZAIKU_OPTS, which keep working and still win. The same edit
+ * as ResearchZosho's build makes for its own scripts.
+ */
+fun CreateStartScripts.readsCodezaikuJavaOpts() = doLast {
+    val task = this as CreateStartScripts
+    fun edit(f: File, from: String, to: String) {
+        val text = f.readText()
+        check(text.split(from).size == 2) { "${f.name}: gradle's start script changed, and the place that passes the Java options was not found once: $from" }
+        f.writeText(text.replace(from, to))
+    }
+    edit(task.unixScript, "\"\$DEFAULT_JVM_OPTS \$JAVA_OPTS ", "\"\$DEFAULT_JVM_OPTS \$CODEZAIKU_JAVA_OPTS \$JAVA_OPTS ")
+    edit(task.windowsScript, "%DEFAULT_JVM_OPTS% %JAVA_OPTS% ", "%DEFAULT_JVM_OPTS% %CODEZAIKU_JAVA_OPTS% %JAVA_OPTS% ")
+}
+
+tasks.named<CreateStartScripts>("startScripts") { readsCodezaikuJavaOpts() }
 
 // Print the runtime classpath (used by bench runners to launch FamiliarMain without gradle startup cost).
 tasks.register("printCp") {

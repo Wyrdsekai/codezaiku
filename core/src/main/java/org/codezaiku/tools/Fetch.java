@@ -120,6 +120,7 @@ public final class Fetch {
             was = uri;
             String why = refusal(uri);
             if (why != null) throw new IllegalArgumentException("refused: " + why);
+            WebLedger.sent(uri, uri.toString(), true);   // every hop: the host each redirect reaches is a request of its own
             HttpResponse<InputStream> resp = HTTP.send(HttpRequest.newBuilder(uri)
                             .timeout(timeout)
                             .header("User-Agent", USER_AGENT)

@@ -2,9 +2,11 @@
 #
 #   landlock.py [--ro PATH]... [--rw PATH]... [--dev PATH]... [--no-unix] [--fds SOFT,HARD]
 #               [--net-join PID:INODE | --net-port PORT | --no-inet] -- COMMAND [ARG]...
-#   landlock.py --net-keep SOCKET TOKEN [--net-host]
+#   landlock.py --net-keep SOCKET TOKEN [--net-host] [--in-group GROUP]
+#   landlock.py --group
 #   landlock.py --probe
 #
+# A PATH that is a link at its last name gets no rule: CodeZaiku gives real paths, so such a link was made since (by a command).
 # --ro PATH    read and execute beneath PATH (a folder, or one file)
 # --rw PATH    everything beneath PATH
 # --dev PATH   read, write and ioctl on a device file, or on the device files beneath a folder
@@ -25,12 +27,22 @@
 #              namespace of its own every port is free) or a port the kernel picks, print "ready <port> <network namespace
 #              inode>", and pass each connection to the UNIX socket SOCKET, after a first line "TOKEN\n", until standard
 #              input closes
+# --group      the job's group: make a user namespace and a PID namespace, whose first process (the group's init) does
+#              nothing but reap what is left to it; print "group <init pid> <user namespace inode> <pid namespace inode>", and
+#              hold the group until standard input closes (CodeZaiku holds the other end: its end, or this program's death, closes
+#              it); then end the init, and with it every process of the group. The init also ends when this holder does, by any way
+#              (a pipe it watches), so it never outlives the program.
+# --in-group GROUP
+#              PID:USERINODE:PIDINODE of a group made by --group: the command runs in it, a child of this helper in the group's
+#              PID namespace, so what it leaves running is the group's and ends with it; with --net-keep, the keeper's network is
+#              made in the group's user namespace, where a command of the group can join it
 # --probe      print what this kernel gives, as "landlock=<abi> arch=<machine> filter=<yes|no> netns=<yes|no:errno>", and
 #              exit 0 when there is Landlock
 #
 # Signals and abstract sockets stay inside the sandbox where the kernel can scope them (Landlock ABI 6). A rule for a
 # path that is not on this machine is skipped. Exit 125: the sandbox could not be applied, and the command was not run.
-# Nothing here mounts anything or changes a path: the namespaces made are a user namespace and a network namespace.
+# Nothing here mounts anything or changes a path: the namespaces made are a user namespace, a network namespace and a PID
+# namespace (the group's). /proc stays the machine's: a process of the group is seen there by its number outside.
 import ctypes, os, resource, stat, struct, sys
 
 FAIL = 125
@@ -124,7 +136,8 @@ def lower_fds(spec):
 
 # ── the job's network ────────────────────────────────────────────────────────────────────────────────────────────────
 
-CLONE_NEWUSER, CLONE_NEWNET = 0x10000000, 0x40000000
+CLONE_NEWUSER, CLONE_NEWNET, CLONE_NEWPID = 0x10000000, 0x40000000, 0x20000000
+PR_SET_PDEATHSIG = 1
 
 
 def write_file(path, text):
@@ -133,18 +146,33 @@ def write_file(path, text):
     finally: os.close(fd)
 
 
-def own_network(libc):
-    """A user namespace that maps this account to itself, and a network namespace with loopback up and nothing else.
-
-    Returns None when made, else the reason. Nothing is mounted. The process stays itself: same uid, same files.
-    """
-    import fcntl, socket
+def own_user(libc, more=0):
+    """A user namespace that maps this account to itself (and the namespaces of {@code more} with it); None when made, else why."""
     uid, gid = os.getuid(), os.getgid()
-    if libc.unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0: return "unshare: errno %d" % ctypes.get_errno()
+    if libc.unshare(CLONE_NEWUSER | more) != 0: return "unshare: errno %d" % ctypes.get_errno()
     try:
         write_file("/proc/self/setgroups", "deny")
         write_file("/proc/self/uid_map", "%d %d 1" % (uid, uid))
         write_file("/proc/self/gid_map", "%d %d 1" % (gid, gid))
+    except OSError as e:
+        return "%s: errno %d" % (getattr(e, "filename", None) or "uid_map", e.errno or 0)
+    return None
+
+
+def own_network(libc, group=None):
+    """A user namespace that maps this account to itself, and a network namespace with loopback up and nothing else; in a group's
+    user namespace (--in-group), only the network namespace, owned by it.
+
+    Returns None when made, else the reason. Nothing is mounted. The process stays itself: same uid, same files.
+    """
+    import fcntl, socket
+    if group:
+        enter_user(libc, group)
+        if libc.unshare(CLONE_NEWNET) != 0: return "unshare: errno %d" % ctypes.get_errno()
+    else:
+        why = own_user(libc, CLONE_NEWNET)
+        if why: return why
+    try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             flags = struct.unpack("16sh14x", fcntl.ioctl(s.fileno(), 0x8913, struct.pack("16sh14x", b"lo", 0)))[1]    # SIOCGIFFLAGS
@@ -157,7 +185,8 @@ def own_network(libc):
 
 
 def join_network(libc, spec):
-    """Into the keeper's user and network namespaces; its network namespace has to be the one CodeZaiku recorded."""
+    """Into the keeper's user and network namespaces; its network namespace has to be the one CodeZaiku recorded. A keeper made in
+    the group's user namespace: that one is already joined, and only the network is."""
     try:
         pid, inode = spec.split(":")
         user = os.open("/proc/%d/ns/user" % int(pid), os.O_RDONLY | os.O_CLOEXEC)
@@ -165,17 +194,116 @@ def join_network(libc, spec):
     except (ValueError, OSError) as e:
         die("the job's network is gone (%s); the command was not run" % e)
     if os.fstat(net).st_ino != int(inode): die("the job's network is gone (another process has its number); the command was not run")
-    if libc.setns(user, CLONE_NEWUSER) != 0: die("the job's user namespace could not be joined (errno %d)" % ctypes.get_errno())
+    if os.fstat(user).st_ino != os.stat("/proc/self/ns/user").st_ino and libc.setns(user, CLONE_NEWUSER) != 0:
+        die("the job's user namespace could not be joined (errno %d)" % ctypes.get_errno())
     if libc.setns(net, CLONE_NEWNET) != 0: die("the job's network could not be joined (errno %d)" % ctypes.get_errno())
     os.close(user)
     os.close(net)
 
 
-def keep(libc, sock_path, token, host, port):
+# ── the job's group: one for the whole job, ended with it ─────────────────────────────────────────────────────────────
+
+def group_files(spec):
+    """The group's user and PID namespaces, opened from its init; each has to be the one CodeZaiku recorded."""
+    try:
+        pid, uino, pino = spec.split(":")
+        user = os.open("/proc/%d/ns/user" % int(pid), os.O_RDONLY | os.O_CLOEXEC)
+        pidns = os.open("/proc/%d/ns/pid" % int(pid), os.O_RDONLY | os.O_CLOEXEC)
+    except (ValueError, OSError) as e:
+        die("the job's group is gone (%s); the command was not run" % e)
+    if os.fstat(user).st_ino != int(uino) or os.fstat(pidns).st_ino != int(pino):
+        die("the job's group is gone (another process has its number); the command was not run")
+    return user, pidns
+
+
+def enter_user(libc, spec):
+    user, pidns = group_files(spec)
+    if libc.setns(user, CLONE_NEWUSER) != 0: die("the job's group could not be joined (errno %d)" % ctypes.get_errno())
+    os.close(user)
+    os.close(pidns)
+
+
+def join_group(libc, spec):
+    """Into the group's user namespace, and its PID namespace for the children made from here on (the command, forked below)."""
+    user, pidns = group_files(spec)
+    if libc.setns(user, CLONE_NEWUSER) != 0: die("the job's group could not be joined (errno %d)" % ctypes.get_errno())
+    if libc.setns(pidns, CLONE_NEWPID) != 0: die("the job's group could not be joined (errno %d)" % ctypes.get_errno())
+    os.close(user)
+    os.close(pidns)
+
+
+def run_in_group(libc):
+    """Fork: the child goes on (the sandbox applied, then the command), the first process of this command in the group's PID
+    namespace; this one waits for it, passes on a signal it is sent (CodeZaiku's end of a command), and ends as it ended."""
+    import signal
+    pid = os.fork()
+    if pid == 0:
+        libc.prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0)      # this helper is single-threaded: its death is the command's
+        return
+    def forward(sig, _):
+        try: os.kill(pid, sig)
+        except OSError: pass
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2):
+        signal.signal(sig, forward)
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            break
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            os._exit(FAIL)
+    if os.WIFSIGNALED(status):
+        sig = os.WTERMSIG(status)
+        try: signal.signal(sig, signal.SIG_DFL)     # SIGKILL has no handler to set: it ends this one as it ended the command
+        except (OSError, ValueError): pass
+        os.kill(os.getpid(), sig)
+        os._exit(128 + sig)
+    os._exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else FAIL)
+
+
+def group(libc):
+    """The holder of the job's group. A user namespace, a PID namespace, and its first process, the init: it reaps whatever is left to
+    it and ends when this holder is gone, by a pipe only this holder writes to (and by the parent-death signal, this holder being
+    single-threaded). The holder ends the init when standard input closes. The init's end ends every process of the PID namespace."""
+    import select, signal
+    why = own_user(libc)
+    if why: die("no group for the job (%s)" % why)
+    if libc.unshare(CLONE_NEWPID) != 0: die("no group for the job (unshare pid: errno %d)" % ctypes.get_errno())
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:                                      # the init: pid 1 of the group
+        os.close(w)
+        libc.prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0)
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2): os.dup2(null, fd)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, signal.SIG_IGN)
+        while True:
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0] != 0: pass
+            except ChildProcessError:
+                pass
+            ready, _, _ = select.select([r], [], [], 0.2)
+            if ready and not os.read(r, 1): os._exit(0)   # the holder is gone: so is the group
+    os.close(r)
+    os.write(1, b"group %d %d %d\n" % (pid, os.stat("/proc/self/ns/user").st_ino, os.stat("/proc/%d/ns/pid" % pid).st_ino))
+    null = os.open(os.devnull, os.O_RDWR)
+    os.dup2(null, 1)
+    os.dup2(null, 2)
+    try:
+        while os.read(0, 4096): pass
+    except OSError:
+        pass
+    try: os.kill(pid, 9)
+    except OSError: pass
+    os._exit(0)
+
+
+def keep(libc, sock_path, token, host, port, group=None):
     """The keeper: the job's network, and the one way out of it, to CodeZaiku's proxy through a socket file."""
     import socket, threading
     if not host:
-        why = own_network(libc)
+        why = own_network(libc, group)
         if why: die("no network of its own (%s)" % why)
     ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     ls.bind(("127.0.0.1", port or 0))
@@ -245,7 +373,7 @@ def probe_network(libc):
 def main():
     args = sys.argv[1:]
     ro, rw, dev, no_unix, probe, fds = [], [], [], False, False, None
-    join, port, no_inet, keeper, host = None, None, False, None, False
+    join, port, no_inet, keeper, host, make_group, in_group = None, None, False, None, False, False, None
     while args and args[0] != "--":
         k = args.pop(0)
         if k == "--no-unix": no_unix = True
@@ -257,12 +385,15 @@ def main():
         elif k == "--no-inet": no_inet = True
         elif k == "--net-keep" and len(args) >= 2: keeper = (args.pop(0), args.pop(0))
         elif k == "--net-host": host = True
+        elif k == "--group": make_group = True
+        elif k == "--in-group" and args: in_group = args.pop(0)
         else: die("unknown option " + k)
     if args: args.pop(0)
     libc = ctypes.CDLL(None, use_errno=True)
     sc = libc.syscall
     sc.restype = ctypes.c_long
-    if keeper: keep(libc, keeper[0], keeper[1], host, port)
+    if make_group: group(libc)
+    if keeper: keep(libc, keeper[0], keeper[1], host, port, in_group)
     abi = sc(CREATE, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
     if probe:
         os.write(1, ("landlock=%d arch=%s filter=%s netns=%s\n" % (abi if abi > 0 else 0, os.uname().machine, "yes" if machine_arch() else "no",
@@ -271,7 +402,9 @@ def main():
     if abi < 1: die("this kernel has no Landlock (errno %d)" % ctypes.get_errno())
     if not args: die("no command")
     if port is not None and abi < 4: die("this kernel's Landlock has no network rules (they came with version 4)")
+    if in_group: join_group(libc, in_group)
     if join: join_network(libc, join)
+    if in_group: run_in_group(libc)     # from here on, the command's own process, in the group
     fs = (1 << 13) - 1
     if abi >= 2: fs |= 1 << 13          # moving and linking between folders
     if abi >= 3: fs |= 1 << 14          # truncate
@@ -292,11 +425,14 @@ def main():
     for paths, access in ((ro, READ), (rw, fs), (dev, DEVICE)):
         for p in paths:
             try:
-                fd = os.open(p, os.O_PATH | os.O_CLOEXEC)
+                fd = os.open(p, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
             except OSError:
                 continue                 # a path that is not on this machine needs no rule
             try:
-                allowed = access if stat.S_ISDIR(os.fstat(fd).st_mode) else access & FILE
+                mode = os.fstat(fd).st_mode
+                if stat.S_ISLNK(mode):
+                    continue             # a link at a rule's last name is not followed: CodeZaiku gives real paths, so a command made it
+                allowed = access if stat.S_ISDIR(mode) else access & FILE
                 rule = ctypes.create_string_buffer(struct.pack("=Qi", allowed, fd))      # landlock_path_beneath_attr, packed
                 if allowed and sc(ADD_RULE, ctypes.c_int(ruleset), ctypes.c_int(1), rule, ctypes.c_uint32(0)) != 0:
                     die("the rule for %s was refused (errno %d)" % (p, ctypes.get_errno()))

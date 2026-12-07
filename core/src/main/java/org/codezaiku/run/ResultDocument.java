@@ -1,11 +1,13 @@
 package org.codezaiku.run;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.codezaiku.exec.GitDirGuard;
@@ -40,8 +42,8 @@ public final class ResultDocument {
      * an unverified assertion onto the caller's board. {@code failed} means the oracle failed, or the
      * run did.
      *
-     * <p>No oracle runs on the current path, so {@code success} is unreachable today; the rule is
-     * written out in full because that is the half a later change would get wrong.
+     * <p>The oracle is the project's own test command, run after the loop, or the caller's {@code --check}
+     * ({@link RunVerb}); the rule is written out in full because that is the half a later change would get wrong.
      *
      * @param passed / {@code failed} null when no oracle ran — NOT zero, which would be
      *                indistinguishable from an oracle that ran and found nothing.
@@ -66,6 +68,8 @@ public final class ResultDocument {
     public static final String UNRECOVERABLE = "context overflow:";
     /** The same, when the model server failed call after call: too slow, not answering, or refusing the requests. */
     public static final String DRIVE_UNAVAILABLE = "model server unavailable:";
+    /** Marker a loop puts at the front of its summary when the next call could have taken the run past its ceiling (run --max-usd). */
+    public static final String CEILING_REACHED = "stopped at the ceiling:";
 
     /**
      * As {@link #statusFor(boolean, ProjectTests.Verdict)}, but a summary naming an unrecoverable
@@ -79,8 +83,25 @@ public final class ResultDocument {
      * the wrong response.
      */
     public static String statusForRun(boolean done, ProjectTests.Verdict v, String summary) {
+        // stopped by the ceiling the caller set: the run ran out of money as another runs out of turns, with its files kept
+        if (!done && summary != null && summary.startsWith(CEILING_REACHED)) return "incomplete";
         if (!done && summary != null && (summary.startsWith(UNRECOVERABLE) || summary.startsWith(DRIVE_UNAVAILABLE))) return "failed";
         return statusFor(done, v);
+    }
+
+    /**
+     * The status when the verdict is the caller's own check ({@code run --check}): judged by its exit code alone, so a check that exits
+     * 0 is a pass whatever its output counts. The rule that a suite which ran no test verified nothing is for the command the harness
+     * detects; the caller said what verifies the work.
+     */
+    public static String statusForCheck(boolean done, ProjectTests.Verdict v, String summary) {
+        // stopped at the ceiling: the work was not finished, whatever the check says at that moment (exit 2, as documented for --max-usd)
+        if (!done && summary != null && summary.startsWith(CEILING_REACHED)) return "incomplete";
+        String marked = statusForRun(done, null, summary);
+        if (!done && !"incomplete".equals(marked)) return marked;    // a run that could not proceed, as for any run
+        if (!done) return v != null && v.ran() && !v.passed() ? "failed" : "incomplete";
+        if (v == null || !v.ran()) return "untested";
+        return v.passed() ? "success" : "failed";
     }
 
     public static String statusFor(boolean done, ProjectTests.Verdict v) {
@@ -105,7 +126,8 @@ public final class ResultDocument {
      *
      * <ul>
      *   <li>{@code 0} — {@code success} or {@code untested}: the agent finished; the difference is
-     *       only whether an oracle verified it.
+     *       only whether an oracle verified it. A review that finished is {@code reviewed} and a plan handed over is {@code planned}:
+     *       finished, and nothing verified either.
      *   <li>{@code 2} — {@code incomplete}: stopped on its turn budget. Distinct on purpose, so a
      *       caller can tell "ran out of room" from "went wrong" without parsing anything.
      *   <li>{@code 1} — {@code failed}, and any error that produced no document at all.
@@ -113,7 +135,7 @@ public final class ResultDocument {
      */
     public static int exitFor(String status) {
         return switch (status == null ? "failed" : status) {
-            case "success", "untested" -> 0;
+            case "success", "untested", "reviewed", "planned", "answered" -> 0;
             case "incomplete" -> 2;
             default -> 1;
         };
@@ -125,6 +147,7 @@ public final class ResultDocument {
     private List<String> files = List.of();
     private boolean filesComplete;
     private String filesSource = "ledger";
+    private String filesNote;
     private int filesExcluded;
     private String status = "failed";
     private Integer turns;
@@ -145,6 +168,8 @@ public final class ResultDocument {
     private List<GitOutside.Act> git = List.of();
     private List<GitDirGuard.PutBack> gitPutBack = List.of();
     private ProjectTests.Verdict verdict;
+    /** Fields of the options a caller gave (run --check, --report, --rules, --max-usd, --keep): after every other field, in the order added. */
+    private final Map<String, JsonNode> added = new LinkedHashMap<>();
 
     public static ResultDocument of(Path workspace, String status) {
         var r = new ResultDocument();
@@ -201,6 +226,9 @@ public final class ResultDocument {
     /** The refused tries of a workspace's commands since {@code sinceMillis}: what {@link #networkRefused} is given. */
     public static List<NetProxy.Try> refusedSince(Path workspace, long sinceMillis) { return NetProxy.tries(workspace, sinceMillis); }
 
+    /** A field of an option the caller gave, placed after every field a run without options has; null adds nothing. */
+    public ResultDocument add(String key, JsonNode value) { if (value != null) added.put(key, value); return this; }
+
     /** The test-oracle verdict, which decides {@code status} and fills the counts. */
     public ResultDocument verdict(ProjectTests.Verdict v) { this.verdict = v; return this; }
 
@@ -210,6 +238,18 @@ public final class ResultDocument {
         this.filesSource = gitAvailable
                 ? (ledgerComplete ? "ledger+git" : "ledger+git (shell ran)")
                 : (ledgerComplete ? "ledger" : "ledger (shell ran; no git to reconcile)");
+        return this;
+    }
+
+    /**
+     * Git was there when the run began and could not be read at its end ({@code why}, null when it was read): the list is the ledger's,
+     * complete only when the ledger is, and {@code filesNote} says why.
+     */
+    public ResultDocument filesUnread(String why, boolean ledgerComplete) {
+        if (why == null) return this;
+        this.filesComplete = ledgerComplete;
+        this.filesSource = ledgerComplete ? "ledger" : "ledger (shell ran)";
+        this.filesNote = why;
         return this;
     }
 
@@ -233,6 +273,7 @@ public final class ResultDocument {
 
         d.put("filesComplete", filesComplete);
         d.put("filesSource", filesSource);
+        if (filesNote != null) d.put("filesNote", filesNote);
         // Present only when something was actually held back. A caller that never installs anything
         // sees the document it saw before; one that did is told, rather than handed a short list that
         // looks complete. Silence here would be the same defect as an unreported cap anywhere else.
@@ -271,6 +312,8 @@ public final class ResultDocument {
         // Present only when a command of the run changed the repository's own settings, hooks or info and CodeZaiku put it back: added last.
         var putBack = GitDirGuard.document(gitPutBack);
         if (putBack != null) d.set("gitPutBack", putBack);
+        // The fields of the options the caller gave, after all of the above: a run without them has none of these.
+        added.forEach(d::set);
         return d;
     }
 }

@@ -1,5 +1,6 @@
 package org.codezaiku.verify;
 
+import org.codezaiku.exec.Programs;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -9,7 +10,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -18,12 +18,12 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.Sandbox;
-import org.codezaiku.exec.Shell;
+import org.codezaiku.tools.ProjectEnv;
 
 /**
  * Harness-owned END-TO-END BOOT CHECK, run on the model's real task_done attempt (NOT a write
@@ -127,7 +127,7 @@ public final class BootCheck {
         // just has to not crash on its own sample. Residual (crashes only on richer-than-own data) stays the
         // held-out grader's job. Bounded: only fires when the fixture actually exists.
         Path mbox = root.resolve("fixtures/sample.mbox");
-        if (Files.isRegularFile(mbox)) {
+        if (Descent.isFileIn(projectRoot, mbox)) {   // by descent, no link followed out of the project
             cmd = "EMAIL_MBOX=" + sh(mbox.toAbsolutePath().toString()) + " " + cmd;
         }
 
@@ -139,7 +139,7 @@ public final class BootCheck {
             // `exec env <cmd>`: env makes any VAR=val prefix in cmd valid (exec alone rejects it), and exec
             // lets destroyForcibly + the descendants kill reach the real server, not just a wrapping shell.
             Sandbox.firstCommand(root);                  // a closed network's first command: the Gradle fetch, once
-            proc = Sandbox.in(root).shell("cd " + sh(root.toString()) + " && exec env " + cmd)
+            proc = Sandbox.in(root).shell(ProjectEnv.jobLine(root, "cd " + sh(root.toString()) + " && exec env " + cmd, false))
                     .redirectErrorStream(true)
                     .start();
             Thread drain = drain(proc, out);
@@ -233,7 +233,7 @@ public final class BootCheck {
         if (spring != null) return new Http("Spring Boot", "spring", spring, null);
         // Express: deepest package.json that depends on express AND has a start script.
         Path express = deepestManifestWith(projectRoot, List.of("package.json"), "\"express\"");
-        if (express != null && readSafe(express.resolve("package.json")).contains("\"start\"")) {
+        if (express != null && readSafe(projectRoot, express.resolve("package.json")).contains("\"start\"")) {
             return new Http("Express", "express", express, null);
         }
         // FastAPI / Flask: the file that constructs the app; derive run-dir + module:var.
@@ -268,18 +268,21 @@ public final class BootCheck {
     private static Path deepestManifestWith(Path root, List<String> names, String needle) {
         Path best = null;
         int bestDepth = -1;
-        try (Stream<Path> walk = Files.walk(root, 8)) {
-            for (Path p : (Iterable<Path>) walk.filter(BootCheck::notVendor)::iterator) {
-                if (!Files.isRegularFile(p)) continue;
-                if (!names.contains(p.getFileName().toString())) continue;
-                if (!readSafe(p).contains(needle)) continue;
-                int d = p.getNameCount();
-                if (d > bestDepth) { bestDepth = d; best = p.getParent(); }
-            }
-        } catch (IOException ignored) {
-            // unreadable tree → no match
+        for (Path p : projectFiles(root, 8)) {
+            if (!names.contains(p.getFileName().toString())) continue;
+            if (!readSafe(root, p).contains(needle)) continue;
+            int d = p.getNameCount();
+            if (d > bestDepth) { bestDepth = d; best = p.getParent(); }
         }
         return best;
+    }
+
+    /**
+     * The plain files of the project to {@code depth} folders down, vendor trees left out: walked by descent on open folders, no link
+     * followed (Descent), so a link a job put there leads the boot to nothing of the person's.
+     */
+    private static List<Path> projectFiles(Path root, int depth) {
+        return Descent.filesIn(root, root, d -> !notVendor(d.getFileName()), depth, Integer.MAX_VALUE).stream().filter(BootCheck::notVendor).toList();
     }
 
     /** A python boot target: the directory to run from + the {@code module:var} uvicorn/flask imports. */
@@ -293,26 +296,21 @@ public final class BootCheck {
     private static PyTarget pyTarget(Path root, Pattern appPattern) {
         Path appFile = null;
         int bestDepth = -1;
-        try (Stream<Path> walk = Files.walk(root, 10)) {
-            for (Path p : (Iterable<Path>) walk.filter(BootCheck::notVendor)::iterator) {
-                if (!Files.isRegularFile(p)) continue;
-                String fn = p.getFileName().toString();
-                if (!fn.endsWith(".py")) continue;
-                if (fn.startsWith("test_") || fn.equals("conftest.py")) continue;
-                if (!appPattern.matcher(readSafe(p)).find()) continue;
-                int d = p.getNameCount();
-                if (d > bestDepth) { bestDepth = d; appFile = p; }
-            }
-        } catch (IOException ignored) {
-            // unreadable tree → no match
+        for (Path p : projectFiles(root, 10)) {
+            String fn = p.getFileName().toString();
+            if (!fn.endsWith(".py")) continue;
+            if (fn.startsWith("test_") || fn.equals("conftest.py")) continue;
+            if (!appPattern.matcher(readSafe(root, p)).find()) continue;
+            int d = p.getNameCount();
+            if (d > bestDepth) { bestDepth = d; appFile = p; }
         }
         if (appFile == null) return null;
-        Matcher m = appPattern.matcher(readSafe(appFile));
+        Matcher m = appPattern.matcher(readSafe(root, appFile));
         if (!m.find()) return null;
         String var = m.group(1);
         // Climb to the top of the package (highest ancestor still holding __init__.py).
         Path top = appFile.getParent();
-        while (top.getParent() != null && Files.isRegularFile(top.getParent().resolve("__init__.py"))) {
+        while (top.getParent() != null && Descent.isFileIn(root, top.getParent().resolve("__init__.py"))) {   // within the project
             top = top.getParent();
         }
         Path runDir = top.getParent() != null ? top.getParent() : top;
@@ -394,7 +392,7 @@ public final class BootCheck {
     /** Parse `ss -ltnpH` for a LISTEN socket owned by one of {@code pids}; prefer the hinted port. */
     private static int listeningPort(List<Long> pids, int hintPort) {
         if (pids.isEmpty()) return -1;
-        String ss = capture("ss -ltnpH 2>/dev/null");
+        String ss = capture("ss", "-ltnpH");
         if (ss.isBlank()) return -1;
         int any = -1;
         for (String line : ss.split("\\R")) {
@@ -467,7 +465,7 @@ public final class BootCheck {
             }
         }
         // belt-and-suspenders: free the port in case a grandchild outlived its parent group
-        capture("fuser -k -9 " + port + "/tcp 2>/dev/null");
+        capture("fuser", "-k", "-9", port + "/tcp");
     }
 
     // ---- small utilities -----------------------------------------------------------------------
@@ -493,9 +491,10 @@ public final class BootCheck {
     }
 
     /** Run a quick shell command via the login shell, return stdout (best-effort, 8s cap). */
-    private static String capture(String command) {
+    /** {@code cmd} outside the sandbox, its program found where no job writes ({@link Programs}), no shell between; its output. */
+    private static String capture(String... cmd) {
         try {
-            Process p = Shell.pb(command).redirectErrorStream(true).start();
+            Process p = Programs.builder(null, cmd).redirectError(ProcessBuilder.Redirect.DISCARD).start();
             String s = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             p.waitFor(8, TimeUnit.SECONDS);
             return s;
@@ -504,12 +503,10 @@ public final class BootCheck {
         }
     }
 
-    private static String readSafe(Path p) {
-        try {
-            return Files.readString(p);
-        } catch (Exception e) {
-            return "";
-        }
+    /** A file of the project's, by descent from its real path, no link followed out of it (Descent); "" where it is not read. */
+    private static String readSafe(Path project, Path p) {
+        String t = Descent.textIn(project, p, Long.MAX_VALUE);
+        return t == null ? "" : t;
     }
 
     private static int safeExit(Process p) {
