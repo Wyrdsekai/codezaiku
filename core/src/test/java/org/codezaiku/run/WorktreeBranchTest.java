@@ -488,7 +488,7 @@ class WorktreeBranchTest {
         sandboxOn();
         worktree();
         Path remote = wt.resolve(".remote.git");
-        git(tmp, "init", "-q", "--bare", remote.toString());
+        git(tmp, "init", "-q", "--bare", "-b", "main", remote.toString());   // the branch named: a machine's git may call a new repository's branch otherwise
         Files.writeString(main.resolve(".git/info/exclude"), ".remote.git/\n", StandardCharsets.UTF_8);
         git(main, "remote", "add", "origin", remote.toString());
         git(main, "push", "-q", "origin", "main");

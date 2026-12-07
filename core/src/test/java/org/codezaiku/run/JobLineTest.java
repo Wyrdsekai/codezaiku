@@ -221,6 +221,19 @@ class JobLineTest {
         });
     }
 
+    /** As {@link #pausing(String...)}, but the jobs named are held only until {@code gate} opens, and are then answered as the others are. */
+    static RecordingModel pausing(CountDownLatch gate, String... untilGate) throws Exception {
+        return new RecordingModel(req -> {
+            for (String h : untilGate) {
+                if (!ofJob(req, h)) continue;
+                try { gate.await(60, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            try { Thread.sleep(800); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            if (!RunPins.called(req, "write_file")) return RunPins.writesCalc();
+            return RecordingModel.calls("task_done", "{\"summary\":\"Added add.\"}");
+        });
+    }
+
     String[] job(RecordingModel m, String name, String model, String... more) {
         List<String> a = new ArrayList<>(List.of("--text", RunPins.TASK + " (job " + name + ")", "--output-format", "json", "-q", "--drive", m.url(), "--model", model));
         a.addAll(List.of(more));
@@ -237,7 +250,10 @@ class JobLineTest {
     @Test void threeJobsOnAServerOfTwo() throws Exception {
         Path home = Files.createDirectories(tmp.resolve("job-home"));
         Map<String, String> two = Map.of(JobLine.SETTING, "2");
-        try (RecordingModel m = pausing()) {
+        // A and B are held at the model until C has stood in the line for more than a second. How long C waits is then this test's doing
+        // and not the machine's: on a slower machine C started later, and A ended 0.4 s after C had begun to wait
+        CountDownLatch cHasWaited = new CountDownLatch(1);
+        try (RecordingModel m = pausing(cHasWaited, "(job A)", "(job B)")) {
             List<Process> ps = new ArrayList<>();
             List<Path> statuses = new ArrayList<>();
             for (String job : List.of("A", "B", "C")) {
@@ -252,6 +268,8 @@ class JobLineTest {
             assertEquals("a place on " + server, waiting.path("waiting").path("for").asText(), waiting.toString());
             assertFalse(waiting.path("waiting").path("since").asText().isEmpty());
             assertTrue(waiting.path("line").path("waiting").asBoolean() && waiting.path("line").path("place").isNull(), "the line so far: " + waiting.path("line"));
+            Thread.sleep(1_200);
+            cHasWaited.countDown();
             JsonNode a = finish(ps.get(0)), b = finish(ps.get(1)), c = finish(ps.get(2));
             for (JsonNode d : List.of(a, b, c)) assertEquals("untested", d.path("status").asText(), d.toString());
             assertEquals(2, c.path("line").path("jobsAtOnce").asInt(), c.path("line").toString());
