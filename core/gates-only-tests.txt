@@ -1,0 +1,139 @@
+# The test classes that run at the release gates and not on the public CI (the second tier).
+#
+# A test class belongs here when it starts a real program (git, a shell, Python, perl, a second Java), opens a raw network socket, sleeps,
+# or waits on a real limit: on a shared CI runner such a test fails now and then for no fault of the program (three of five red runs of
+# the 0.3.22 release did, each once). They are run in full, with every other test, before each release on the maintainers' own machines
+# (Linux and macOS), and by `./gradlew :core:test` with no option. The public CI runs `./gradlew :core:test -Ptier=one`: every class but
+# these. TiersTest fails when a test class whose source shows one of these things is missing from this list, and when a class listed here
+# is gone. The list was first made by recording a whole run (Java's flight recorder: every program started and every sleep, given to the
+# test class whose call made it); a look at a source cannot see a program the code under test starts, so a class can be here that the
+# look would not put here.
+#
+# One class a line, by its full name.
+
+# Starts a real program (directly, or through the code it tests)
+org.codezaiku.FallbackJobTest
+org.codezaiku.ModelJobTest
+org.codezaiku.ResearchZoshoInstallTest
+org.codezaiku.ResearchZoshoUpdateTest
+org.codezaiku.ReviewScopeTest
+org.codezaiku.SelfUpdateTest
+org.codezaiku.StartScriptJavaOptsTest
+org.codezaiku.UpdateCheckTest
+org.codezaiku.UpdateCommandTest
+org.codezaiku.acp.AcpServerTest
+org.codezaiku.acp.McpServerFolderTest
+org.codezaiku.chat.ChatInterruptProcessTest
+org.codezaiku.chat.ChatTasksTest
+# a chat's turn begins its project's guard, whose helper is Python (found by a trace of the first tier: no word of the look shows it)
+org.codezaiku.chat.PagePolicyTest
+org.codezaiku.chat.V1ServerTest
+org.codezaiku.drive.FallbackTest
+org.codezaiku.drive.ServedByTest
+org.codezaiku.drive.StreamUsageTest
+org.codezaiku.exec.DescentCopyTest
+org.codezaiku.exec.DescentPipeTest
+org.codezaiku.exec.DescentTest
+org.codezaiku.exec.GitDirGuardTest
+org.codezaiku.exec.GitFoldersTest
+org.codezaiku.exec.GitIdentityTest
+org.codezaiku.exec.GitOutsideTest
+org.codezaiku.exec.JobEnvPinTest
+org.codezaiku.exec.JobGroupKeeperTest
+org.codezaiku.exec.JobGroupNamesTest
+org.codezaiku.exec.JobGroupTest
+org.codezaiku.exec.ProgramsTest
+org.codezaiku.exec.PullRequestsTest
+org.codezaiku.exec.RulePathsTest
+org.codezaiku.exec.SandboxMacNetTest
+org.codezaiku.exec.SandboxNetTest
+org.codezaiku.exec.SandboxRefsTest
+org.codezaiku.exec.SandboxTest
+org.codezaiku.exec.UvStoreTest
+org.codezaiku.loop.ArtifactCopiesTest
+org.codezaiku.loop.ClaudeDriveLoopTest
+org.codezaiku.loop.DoneCheckLoopTest
+org.codezaiku.loop.OverseerTest
+org.codezaiku.loop.PlanAheadTest
+org.codezaiku.loop.ReasoningKeptOnceTest
+org.codezaiku.loop.ResearchFirstTest
+org.codezaiku.loop.ReviewReportingTurnsTest
+org.codezaiku.loop.SelfVerifyScopeTest
+org.codezaiku.loop.UntestedFixTest
+org.codezaiku.loop.WriteOnlyTurnsTest
+org.codezaiku.mcp.McpClientTest
+org.codezaiku.mcp.McpJobArgsTest
+org.codezaiku.mcp.McpJobLimitsTest
+org.codezaiku.mcp.McpJobLimitsPartTwoTest
+org.codezaiku.mcp.McpTasksTest
+org.codezaiku.ops.ProcsStdinTest
+org.codezaiku.ops.SecurityAlertsWazuhTest
+org.codezaiku.research.LibraryDoorTest
+org.codezaiku.review.WorkingTreeChangeTest
+org.codezaiku.run.AskJobTest
+org.codezaiku.run.DependencyFilterTest
+org.codezaiku.run.JobFormKeepsTest
+org.codezaiku.run.JobLineTest
+org.codezaiku.run.JobLinePartTwoTest
+org.codezaiku.run.JobRefsTest
+org.codezaiku.run.LineNotAskedPinTest
+org.codezaiku.run.ReadingJobTest
+org.codezaiku.run.ReviewJobTest
+org.codezaiku.run.ReviewLimitsTest
+org.codezaiku.run.ReviewNoOptionPinTest
+org.codezaiku.run.RunCeilingTest
+org.codezaiku.run.RunCheckTest
+org.codezaiku.run.RunContinueTest
+org.codezaiku.run.RunJobGroupTest
+org.codezaiku.run.RunKillTest
+org.codezaiku.run.RunLeadPerlTest
+org.codezaiku.run.RunKillPartTwoTest
+org.codezaiku.run.RunNoCommitTest
+org.codezaiku.run.RunNoOptionPinTest
+org.codezaiku.run.RunPlanTest
+org.codezaiku.run.RunReportTest
+org.codezaiku.run.RunRulesTest
+org.codezaiku.run.RunWebTest
+org.codezaiku.run.RunWindowTest
+org.codezaiku.run.SkillFilesTest
+org.codezaiku.run.StatusFileTest
+org.codezaiku.run.WorkspaceFilesTest
+org.codezaiku.run.WorktreeBranchTest
+org.codezaiku.tools.FileToolsPinTest
+org.codezaiku.tools.GitWriteBoundaryTest
+org.codezaiku.tools.GitWriteDetectionTest
+org.codezaiku.tools.GivenToCommandsTest
+org.codezaiku.tools.ProjectEnvTest
+org.codezaiku.tools.SearchCodeToolTest
+org.codezaiku.tools.ShellNonInteractiveTest
+org.codezaiku.tools.ShellWithoutLineTest
+org.codezaiku.tools.SyntaxCheckTest
+org.codezaiku.tools.WriteLedgerTest
+org.codezaiku.verify.GradleWrapperVerdictTest
+org.codezaiku.verify.TestShellCwdTest
+org.codezaiku.verify.TimeoutPerlTest
+org.codezaiku.verify.TimeoutShimTest
+
+# Sleeps or waits on a real limit, starts no program
+org.codezaiku.ModelServerShutInTest
+org.codezaiku.chat.WebChatTest
+org.codezaiku.chat.WebIoTest
+org.codezaiku.drive.CeilingCountTest
+org.codezaiku.drive.CeilingRequestTest
+org.codezaiku.drive.CeilingTimeOutCountTest
+org.codezaiku.drive.CeilingRecoveryTimeOutTest
+org.codezaiku.drive.DriveContextWindowTest
+org.codezaiku.drive.DriveHostedLimitsTest
+org.codezaiku.drive.OpenRouterProvidersTest
+org.codezaiku.drive.StreamEndsTest
+org.codezaiku.drive.UsageSinkTest
+org.codezaiku.exec.CopyOntoItselfTest
+org.codezaiku.loop.ServerAwayLoopTest
+org.codezaiku.tools.FetchDeadlineTest
+org.codezaiku.tools.GoogleRungsTest
+
+# Opens a raw socket or sleeps, by its source
+org.codezaiku.HostDefaultContractTest
+org.codezaiku.chat.OwnPageTest
+org.codezaiku.chat.WebQuietMomentTest
+org.codezaiku.drive.DriveStaleConnectionTest

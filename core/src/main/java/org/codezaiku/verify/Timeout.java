@@ -1,6 +1,7 @@
 package org.codezaiku.verify;
 
 import org.codezaiku.Config;
+import org.codezaiku.exec.JobGroup;
 import org.codezaiku.exec.Programs;
 
 import java.io.File;
@@ -219,17 +220,17 @@ public final class Timeout {
      * The folder of CodeZaiku's own whose {@code timeout} a job's commands find first on their PATH, on a machine that has none of its
      * own: {@code ~/.codezaiku/job-bin}, which no job writes; first on the job's PATH ({@link #onPath}), it is opened to the job's commands
      * for reading and running as every folder on their PATH is (a toolchain's), never for writing.
-     * Written there (perl found where no job writes, as its first line) when it is not as this program has it. Null where the machine
-     * has a timeout, or where there is no perl to run it.
+     * Written there ({@link #shimText}) when it is not as this program has it. Null where the machine has a timeout, or where there is no
+     * perl to run it.
      */
     public static Path jobBin() {
         if (machineHasOne()) return null;
         Path dir = Config.home().resolve("job-bin");
         Path done = PLACED.get(dir);
         if (done != null && Files.isRegularFile(done.resolve("timeout"), LinkOption.NOFOLLOW_LINKS)) return done;
-        Programs.Found perl = Programs.find(null, "perl");
+        Programs.Found perl = JobGroup.leadPerl();
         if (!perl.found()) return null;
-        String text = "#!" + perl.path() + "\n" + SHIM;
+        String text = shimText(perl.path().toString());
         Path f = dir.resolve("timeout");
         try {
             if (!Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS) || !Files.readString(f).equals(text)) {
@@ -245,6 +246,32 @@ public final class Timeout {
         } catch (IOException | UnsupportedOperationException e) {
             return null;
         }
+    }
+
+    /** The name a variable perl reads for itself is kept under while the timeout's own perl starts without it ({@link #shimText}). */
+    static final String KEPT = "CODEZAIKU_KEPT_";
+
+    /**
+     * The timeout's file: a shell script that starts {@link #SHIM} on {@code perl} (the perl a launch's lead runs on, {@link
+     * JobGroup#leadPerl}: macOS's own where it is there, as macOS runs no script as another script's interpreter and a perl a version
+     * manager puts first on the PATH is often a script) without the variables perl reads for itself ({@link JobGroup#PERL_VARS}: a module
+     * path, switches, its debugger), which belong to the job's perl, not this one: a module built for another perl in PERL5LIB, or one
+     * PERL5OPT loads before any line of the program, would end it. Each is kept under another name ({@link #KEPT}) and given back before
+     * the command runs, which gets them as they were, set or not. Every word the job's command gives comes after a {@code --}: perl reads
+     * its own switches after {@code -e} until a word that is none, and would take the timeout's options ({@code -v}, {@code -s KILL},
+     * {@code --preserve-status}) as its own.
+     */
+    static String shimText(String perl) {
+        StringBuilder unset = new StringBuilder(), kept = new StringBuilder();
+        for (String k : JobGroup.PERL_VARS) {
+            unset.append(" -u ").append(k);
+            kept.append(" ${").append(k).append("+\"").append(KEPT).append(k).append("=$").append(k).append("\"}");
+        }
+        String back = "for my $k (qw(" + String.join(" ", JobGroup.PERL_VARS) + ")) { my $v = delete $ENV{\"" + KEPT + "$k\"}; $ENV{$k} = $v if defined $v }\n";
+        return "#!/bin/sh\n"
+                + "# timeout, CodeZaiku's own, on a machine that has none: this machine's own perl, started without the variables perl reads for\n"
+                + "# itself, which belong to the job's perl; the command gets them back as they were\n"
+                + "exec /usr/bin/env" + unset + kept + " " + shq(perl) + " -e " + shq(back + SHIM) + " -- \"$@\"\n";
     }
 
     /** The folder of {@link #jobBin} first on a job's command's PATH; nothing where the machine has a timeout of its own. */

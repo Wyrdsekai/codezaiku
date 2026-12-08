@@ -16,7 +16,10 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
@@ -47,8 +50,16 @@ class RunJobGroupTest {
     @TempDir Path tmp;
     String realHome;
 
-    /** A loopback port of the 47xx range, for the server a job leaves for its check. */
-    static final int PORT = 4761;
+    /**
+     * A free loopback port, for the server a job leaves for its check: asked of the system once for the class, not a number of the test's
+     * own, so that two test JVMs of one run (forks) never ask for the same one.
+     */
+    static final int PORT = freePort();
+
+    static int freePort() {
+        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) { return s.getLocalPort(); }
+        catch (IOException e) { throw new UncheckedIOException(e); }
+    }
 
     @BeforeEach void before() throws Exception {
         tmp = tmp.toRealPath();

@@ -413,6 +413,12 @@ What this does not find on macOS: one of macOS's own programs, or a program that
 session of its own, and anything a program outside the sandbox started. Those may outlive the job, and the job's last line says so.
 With no sandbox, a command can also end its keeper; what was in that session is then found by the tag alone.
 
+The session is made by macOS's own perl, `/usr/bin/perl`, whatever perl comes first on your PATH. Where there is none, and the perl
+found was built without perl's `syscall` (as a package manager's may be), each command still runs in a session of its own, but the
+job's end can then find what is in it only by its process group: it ends what is still in that group, by the same rule of the
+keeper, and one of macOS's own programs that a command put in another process group may outlive the job too. The job's last line
+says that.
+
 On macOS a command has no terminal: one that asks the terminal for a password fails at once.
 
 ## Push, fetch and pull requests

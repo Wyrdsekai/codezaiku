@@ -135,7 +135,7 @@ class PagePolicyTest {
             HttpResponse<String> out = get(c, base + "/logout");
             assertEquals(200, out.statusCode());
             assertTrue(out.body().contains("<form method=\"post\" action=\"/logout\">") && out.headers().allValues("Set-Cookie").isEmpty(), "a GET signs nobody out");
-        } finally { web.stop(); }
+        } finally { WebChats.end(web); }
     }
 
     @Test
@@ -154,7 +154,7 @@ class PagePolicyTest {
                     .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
             assertEquals(303, own.statusCode());
             assertTrue(own.headers().firstValue("Set-Cookie").orElse("").contains("Max-Age=0"));
-        } finally { web.stop(); }
+        } finally { WebChats.end(web); }
     }
 
     @Test

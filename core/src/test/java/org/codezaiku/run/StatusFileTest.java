@@ -391,6 +391,7 @@ class StatusFileTest {
                     "--status-file", status.toString()));
             ProcessBuilder pb = new ProcessBuilder(cmd).directory(proj.toFile()).redirectError(tmp.resolve("stall-stderr.txt").toFile());
             pb.environment().put("CODEZAIKU_UPDATE", "off");
+            pb.environment().put("CODEZAIKU_RUN_KILL_BUDGET", "3");   // 3 seconds in place of the 8 a person gets: the same end, sooner
             Process p = pb.start();
             try {
                 long until = System.currentTimeMillis() + 90_000;
@@ -401,7 +402,7 @@ class StatusFileTest {
                 String out;
                 try (InputStream in = p.getInputStream()) { out = new String(in.readAllBytes(), StandardCharsets.UTF_8); }
                 assertTrue(p.waitFor(30, TimeUnit.SECONDS));
-                assertTrue(System.currentTimeMillis() - t0 < 10_000, "the document within the kill budget: " + (System.currentTimeMillis() - t0) + " ms");
+                assertTrue(System.currentTimeMillis() - t0 < 5_000, "the document within the kill budget (3 s) and 2 s: " + (System.currentTimeMillis() - t0) + " ms");
                 JsonNode doc = RecordingModel.J.readTree(out);
                 assertEquals("failed", doc.path("status").asText(), out);
                 assertTrue(doc.path("interrupted").asBoolean(), out);

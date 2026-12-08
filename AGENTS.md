@@ -26,7 +26,8 @@ Before you change anything:
 
 ```bash
 ./gradlew :core:build          # compile + test
-./gradlew :core:test           # tests only
+./gradlew :core:test           # every test
+./gradlew :core:test -Ptier=one   # the first tier, what the public CI runs
 ./gradlew :core:installDist    # runnable tree under core/build/install/codezaiku
 ./bin/codezaiku --version      # the launcher builds on first use
 ```
@@ -37,11 +38,22 @@ one makes a machine holding only a newer JDK unable to build at all.
 
 ## Test
 
-JUnit 5. The suite runs in seconds and is expected to be green before you submit anything.
+JUnit 5. The suite is expected to be green before you submit anything.
 
 ```bash
-./gradlew :core:test
+./gradlew :core:test -Ptier=one   # the first tier: the public CI's command
+./gradlew :core:test              # every test, as the maintainers run it before a release
 ```
+
+The tests run in two tiers. The first leaves out the test classes in `core/gates-only-tests.txt`: those
+that start a real program (git, a shell, Python), open a raw socket, sleep or wait on a real limit,
+which a shared CI runner fails now and then for no fault of the program. `TiersTest` reads each test
+class's source, with the classes it extends, and fails when it shows a program start, a raw socket or
+a sleep, or a call of CodeZaiku's that always starts a program (a whole job, the shell tool, a command
+in the sandbox), and the class is missing from that list. A program the code under test starts some
+other way does not show in a source, and the list holds those found by tracing a whole run.
+The test classes run in parallel JVMs, each with a home of its own: by default half the machine's
+processors, at least two and at most four; `-PtestForks=N` or `CZ_TEST_FORKS=N` sets the number.
 
 Read the **JUnit XML** under `core/build/test-results/test/`, not the console banner, when you want a
 count you can trust. A run that prints nothing and a run that skipped everything look identical from

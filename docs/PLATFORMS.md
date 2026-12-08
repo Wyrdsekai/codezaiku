@@ -240,7 +240,8 @@ A second run on the Mac (macOS 26.5) found these, all fixed:
   finds what its commands left running by a tag in their environment, missed them. Each command now
   runs in a session of its own, and the job's end ends what is still in it. A process that put itself
   in a session of its own may still outlive the job; the job's last line says so. A job that left
-  nothing running says nothing at its end.
+  nothing running says nothing at its end. The session is made by macOS's own perl, `/usr/bin/perl`,
+  where it is there, not by the first perl on the PATH.
 - the name of a process left running was read from a column `ps` cuts to 16 characters ("Xc" for
   Xcode's Python); it is now its program's own name.
 

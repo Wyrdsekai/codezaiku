@@ -34,15 +34,33 @@ dependencies {
     // HTTP client is java.net.http (JDK built-in) — no dependency.
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testImplementation("org.junit.platform:junit-platform-launcher")   // ForkHome: each test JVM's home, set when its launcher opens
 }
 
 // Until now `:core:test` was NO-SOURCE — there was no test source set at all, so "tests pass"
 // meant nothing. The first tests are the deterministic, security-relevant ones: path confinement
 // and diff-anchored comment positioning. Both are pure functions over inputs and need no model.
+// The tests' home (tasks.test below) emptied before every run of them: a run stopped in the middle of a test never reaches its
+// @AfterEach, and what that test had set in its fork's home (a setting, a job's record) would be found by the next run's fork of the same
+// number. Gradle's own delete: a link in that folder is removed as a link and never gone through (followSymlinks is false), so the
+// folder a test linked to from there, which may be the person's, keeps its files. Kotlin's File.deleteRecursively() goes through a link.
+val emptyTestHome = tasks.register<Delete>("emptyTestHome") { delete(layout.buildDirectory.dir("test-home")) }
+
 tasks.test {
     useJUnitPlatform()
     testLogging { events("failed") }
+    dependsOn(emptyTestHome)
+    // Two tiers, as ResearchZosho's suite has them. -Ptier=one, the public CI's command, leaves out the classes of gates-only-tests.txt:
+    // the tests that start a real program, open a raw socket, sleep or wait on a real limit, which a shared runner fails now and then for
+    // no fault of the program. With no option every test runs: the maintainers' machines before each release. TiersTest keeps the list.
+    if (providers.gradleProperty("tier").orNull == "one") {
+        val gatesOnly = file("gates-only-tests.txt").readLines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+        filter { gatesOnly.forEach { excludeTestsMatching(it) } }
+    }
+    // Classes in parallel JVMs, each with a home of its own under the suite's (ForkHome): -PtestForks=N or CZ_TEST_FORKS=N; by default
+    // half the machine's processors, at least two and at most four, as ResearchZosho's suite has it (GitHub's four-core runners take 2).
+    maxParallelForks = ((findProperty("testForks") ?: System.getenv("CZ_TEST_FORKS"))?.toString()?.toIntOrNull()
+        ?: Runtime.getRuntime().availableProcessors().let { if (it < 2) 1 else (it / 2).coerceIn(2, 4) })
 
     // Some tests assert the DOCS agree with the code (README examples dispatch, usage() matches the
     // arm chain). Gradle cannot see that from the classpath, so a doc-only edit left the task
@@ -72,7 +90,7 @@ tasks.test {
     // the suite (found 2026-11-10, when a setting made in the morning was gone by noon). A test that forgets now changes a file
     // under the build folder. SuiteHomeTest pins it.
     val testHome = layout.buildDirectory.dir("test-home").get().asFile
-    doFirst { testHome.mkdirs() }
+    doFirst { testHome.mkdirs() }   // emptied before the run by emptyTestHome (above)
     systemProperty("user.home", testHome.path)
     // The research pass before a plan would run inside every multi-step loop test; the test for it switches it on itself.
     environment("CODEZAIKU_RESEARCH_FIRST", "off")

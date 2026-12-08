@@ -284,9 +284,15 @@ class DescentTest {
         assumeTrue(Files.isExecutable(Path.of("/usr/bin/python3")), "no python3 for the flipper");
         Files.createSymbolicLink(root.resolve("sub/lnk"), personFile);
         Files.writeString(root.resolve("sub/ex.txt"), "the project's own\n");
-        Files.writeString(root.resolve("flip.py"), "import ctypes, os\nlibc = ctypes.CDLL('libc.so.6', use_errno=True)\nos.chdir('sub')\n"
-                + "while True: libc.renameat2(-100, b'ex.txt', -100, b'lnk', 2)\n");
+        // Linux: renameat2 with RENAME_EXCHANGE (2); macOS: renamex_np with RENAME_SWAP (2), the same swap
+        Files.writeString(root.resolve("flip.py"), "import ctypes, os, sys\nos.chdir('sub')\n"
+                + "if sys.platform == 'darwin':\n    libc = ctypes.CDLL(None, use_errno=True)\n    while True: libc.renamex_np(b'ex.txt', b'lnk', 2)\n"
+                + "else:\n    libc = ctypes.CDLL('libc.so.6', use_errno=True)\n    while True: libc.renameat2(-100, b'ex.txt', -100, b'lnk', 2)\n");
         long f = flipper("exec python3 flip.py");
+        // the swap is seen before the race begins: a flipper that never ran (no such call on this system) fails here, not passes
+        long seen = System.currentTimeMillis() + 15_000;
+        while (!Files.isSymbolicLink(root.resolve("sub/ex.txt")) && System.currentTimeMillis() < seen) Thread.onSpinWait();
+        assertTrue(Files.isSymbolicLink(root.resolve("sub/ex.txt")), "the flipper swaps the file and the link");
         WriteFileTool w = new WriteFileTool(new PathScope(root));
         ReadFileTool r = new ReadFileTool(new PathScope(root));
         int tries = 0, wrote = 0, read = 0;

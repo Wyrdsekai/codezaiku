@@ -11,6 +11,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -112,13 +113,25 @@ class WorkspaceFilesTest {
         assertTrue(env.lines().anyMatch(l -> l.equals("GIT_WORK_TREE=" + top)) && env.lines().anyMatch(l -> l.equals("GIT_DIR=" + top.resolve(".git"))), env);
     }
 
-    @Test void aGitThatHangsIsCutOffAtTheTimeout() throws Exception {
-        // `git -c alias.h='!sleep 60' h` is a git that never answers. Read with readAllBytes first, the timeout never began.
+    /** The file list's own call, with no limit of the caller's: a git that hangs is cut off at GIT_TIMEOUT_SECONDS (20 s). */
+    @Test void theFileListsOwnGitThatHangsIsCutOffAtItsTwentySeconds() throws Exception {
         long t0 = System.nanoTime();
         Thread t = new Thread(() -> WorkspaceFiles.git(repo, "-c", "alias.h=!sleep 60", "h"));
         t.start(); t.join((WorkspaceFiles.GIT_TIMEOUT_SECONDS + 8) * 1000L);
         assertFalse(t.isAlive(), "the call returned by itself");
         assertTrue((System.nanoTime() - t0) / 1_000_000_000L <= WorkspaceFiles.GIT_TIMEOUT_SECONDS + 6);
+    }
+
+    @Test void aGitThatHangsIsCutOffAtTheTimeout() throws Exception {
+        // `git -c alias.h='!sleep 60' h` is a git that never answers. Read with readAllBytes first, the timeout never began. The limit
+        // is the caller's (2 s here; the file list's own calls use GIT_TIMEOUT_SECONDS, 20 s, through the same call: the test above)
+        long t0 = System.nanoTime();
+        String[] got = {"not returned"};
+        Thread t = new Thread(() -> got[0] = WorkspaceFiles.git(repo, 2_000, "-c", "alias.h=!sleep 60", "h"));
+        t.start(); t.join(10_000);
+        assertFalse(t.isAlive(), "the call returned by itself");
+        assertNull(got[0], "cut off: no answer");
+        assertTrue((System.nanoTime() - t0) / 1_000_000L <= 2_000 + 4_000, "at its limit: " + (System.nanoTime() - t0) / 1_000_000L + " ms");
     }
 
     /**

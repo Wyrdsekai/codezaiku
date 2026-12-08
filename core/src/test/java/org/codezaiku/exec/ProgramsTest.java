@@ -448,6 +448,10 @@ class ProgramsTest {
         assertTrue(Sandbox.lines(home, false).contains("sandbox: the project folder is your home folder or holds it, so the sandbox leaves all of it open. "
                 + "Its commands can change your own programs and settings, and CodeZaiku cannot keep what it starts for you outside the sandbox apart "
                 + "from what they change. Run from the project's own folder."), "said at the job's start: " + Sandbox.lines(home, false));
+        // the record made before the job: its first making writes down every environment folder's name there, the home's too once the
+        // job has made one, when another project is written down meanwhile (a run failed so once in eight, with forks); with the record
+        // there, only the job in the home could write the home's name, which is what this test holds
+        Files.createDirectories(Programs.recordFolder());
         // during a job in the home
         RulePaths.jobBegins(home);
         RulePaths.of(home);

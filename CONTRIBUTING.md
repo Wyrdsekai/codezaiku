@@ -7,7 +7,8 @@ standard, so most of this document is about that.
 
 ```bash
 bin/codezaiku doctor     # tells you what is missing and how to fix it
-./gradlew :core:test     # unit tests
+./gradlew :core:test -Ptier=one   # the tests the public CI runs
+./gradlew :core:test     # every test, as before a release
 bin/codezaiku smoke      # confirms the model server answers and can call a tool
 ```
 

@@ -46,8 +46,10 @@ jobs:
           java-version: ${{ matrix.java }}
           cache: gradle
 
+      # the first tier: every test but those that start programs, open raw sockets or wait on real time
+      # (core/gates-only-tests.txt), which run on the maintainers' machines before each release
       - name: Test
-        run: ./gradlew --no-daemon :core:test
+        run: ./gradlew --no-daemon :core:test -Ptier=one
 
       # The console banner is not the test count — read the XML, which is what the project's own
       # measurement rules require of any number that gets reported.

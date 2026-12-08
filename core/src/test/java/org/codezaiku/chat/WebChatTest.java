@@ -85,7 +85,7 @@ class WebChatTest {
             assertTrue(home2.contains("ready") || home2.contains("asking you"), home2);
             assertEquals(303, post(port, "/chat/restart", "project=alpha").statusCode(), "a chat that ended can be started again from the page; a running one is left alone");
             assertEquals(404, H.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/chat/log?project=nope")).GET().build(), HttpResponse.BodyHandlers.ofString()).statusCode());
-        } finally { web.stop(); }
+        } finally { WebChats.end(web); }
     }
 
     @Test
@@ -101,7 +101,7 @@ class WebChatTest {
             assertTrue(get(web.port(), "/").contains("/projects/remove"), "the front page offers to take a project off the list");
             assertEquals(303, post(web.port(), "/projects/remove", "project=alpha").statusCode());
             assertFalse(get(web.port(), "/projects").contains("alpha")); assertEquals("", Files.readString(registry).strip());
-        } finally { web.stop(); }
+        } finally { WebChats.end(web); }
     }
 
     @Test
@@ -140,6 +140,6 @@ class WebChatTest {
             var out = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/logout")).header("Cookie", "cz=" + ada).POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
             assertTrue(out.headers().firstValue("Set-Cookie").orElse("").contains("Max-Age=0"));
             String kept = WebChat.tokenKept(tmp.resolve("home/.codezaiku/web/token")); assertEquals(kept, WebChat.tokenKept(tmp.resolve("home/.codezaiku/web/token")), "a kept token stays the same"); assertTrue(kept.matches("[a-z0-9-]{23}"), kept);
-        } finally { web.stop(); }
+        } finally { WebChats.end(web); }
     }
 }

@@ -8,7 +8,9 @@ import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -39,12 +41,28 @@ public final class StandInModelServer implements AutoCloseable {
     /** A llama.cpp server serving {@code model}, two slots, both free. */
     public static StandInModelServer serving(String model) throws IOException { return new StandInModelServer(model); }
 
-    /** An address where nothing answers: a port a server just gave back. */
+    /**
+     * An address where nothing listens: a port a socket just gave back, so a call is refused at once. (It was a port an HttpServer that
+     * never started had stopped, which stays open and takes a call without answering: what {@link #silentAt} gives.)
+     */
     public static String nothingAt() throws IOException {
-        HttpServer s = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        int port = s.getAddress().getPort();
-        s.stop(0);
+        int port;
+        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) { port = s.getLocalPort(); }
         return "http://127.0.0.1:" + port;
+    }
+
+    /** An address that takes a call and never answers it: a socket that listens and accepts nobody, until it is closed. */
+    public static Silent silentAt() throws IOException { return new Silent(); }
+
+    /** {@link #silentAt}'s socket. */
+    public static final class Silent implements AutoCloseable {
+        private final ServerSocket socket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+
+        private Silent() throws IOException { }
+
+        public String address() { return "http://127.0.0.1:" + socket.getLocalPort(); }
+
+        @Override public void close() throws IOException { socket.close(); }
     }
 
     /** {@code working} of {@code slots} calls in use. */

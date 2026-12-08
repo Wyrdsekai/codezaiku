@@ -38,7 +38,11 @@ Install the tarball on a machine that is not the build machine and run `codezaik
 package that installs. Try a runtime build on a machine with no Java (a `debian:bookworm-slim`
 container will do). The runtime's binaries carry Adoptium's Developer ID signature and notarization,
 and jlink copies them unchanged, so no signing of ours is involved. The tests are
-`./gradlew :core:test`, the same command CI runs.
+`./gradlew :core:test`, every test. The public CI runs the first tier, `./gradlew :core:test -Ptier=one`:
+every test class but those in `core/gates-only-tests.txt`, which start a real program, open a raw socket,
+sleep or wait on a real limit. Before each release the first tier also runs as the hosted runner takes it
+(an empty home, the plain PATH, two forks) under a trace of every program it starts
+(`strace -f -e trace=execve`), and a single program started fails the release.
 
 ## Publish
 

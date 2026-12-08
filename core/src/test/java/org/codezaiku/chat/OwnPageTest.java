@@ -77,7 +77,7 @@ class OwnPageTest {
             assertEquals(303, post(port, "/projects/remove", "project=beta", "Sec-Fetch-Site", "same-origin").statusCode());
             assertEquals(303, post(port, "/projects/add", "path=" + b, "Referer", own + "/").statusCode(), "no Origin, the chat's own page as the referrer");
             assertEquals(303, post(port, "/projects/remove", "project=beta").statusCode(), "a program's call that names no page goes on");
-        } finally { web.stop(); }
+        } finally { WebChats.end(web); }
     }
 
     @Test
@@ -92,12 +92,12 @@ class OwnPageTest {
             assertTrue(underName(port, "elsewhere.example:" + port, "/chat/log?project=alpha&since=0").startsWith("HTTP/1.1 403"), "no transcript read under another name");
             assertTrue(underName(port, "localhost:" + port, "/").startsWith("HTTP/1.1 200"), "this computer's own name");
             assertTrue(underName(port, "127.0.0.1:" + port, "/health").startsWith("HTTP/1.1 200"));
-        } finally { web.stop(); }
+        } finally { WebChats.end(web); }
         WebChat signed = new WebChat(List.of(a), "http://127.0.0.1:9", "local-model", null, ChatConsent.Mode.ASK, 5, tmp.resolve("projects2")).token("open-sesame");
         signed.start("127.0.0.1", 0);
         try {
             String any = underName(signed.port(), "chat.example:" + signed.port(), "/");
             assertFalse(any.startsWith("HTTP/1.1 403"), "with a token the name is free: the token is what signs a person in: " + any.lines().findFirst().orElse(""));
-        } finally { signed.stop(); }
+        } finally { WebChats.end(signed); }
     }
 }

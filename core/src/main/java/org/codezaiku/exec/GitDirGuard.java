@@ -927,9 +927,20 @@ public final class GitDirGuard {
 
     private static String hash(String s) { return HexFormat.of().formatHex(sha256(s.getBytes(StandardCharsets.UTF_8))).substring(0, 12); }
 
-    /** For tests: every job forgotten, its poller stopped. */
-    public static void forgetForTests() {
-        for (Job j : JOBS.values()) { j.active = false; if (j.poller != null) j.poller.interrupt(); }
+    /**
+     * For tests: every job forgotten, its poller stopped, nothing looked at or put back; how many pollers were still running. A job run
+     * inside a test's program (not a program of its own, whose end ends its guards) or a chat left waiting would otherwise go on looking,
+     * and start the guard's helper in a later class's time once the test's folder is gone.
+     */
+    public static int forgetForTests() {
+        int running = 0;
+        for (Job j : JOBS.values()) synchronized (j) {
+            Thread t = j.poller;
+            if (j.active && t != null && t.isAlive()) running++;
+            j.active = false;
+            if (t != null) t.interrupt();
+        }
         JOBS.clear();
+        return running;
     }
 }

@@ -78,9 +78,12 @@ public final class JobGroup {
 
     /**
      * What a job's end found still running and ended: how many, their names (a bounded list), and whether it had a group. What a command
-     * left running; on the kill path, the command it cut short as well.
+     * left running; on the kill path, the command it cut short as well. {@code groupsOnly}: on macOS, a launch of the job was taken by its
+     * process group ({@link #LEAD}: a perl without syscall, which cannot ask a session's members), so its end did not find what moved to
+     * another group.
      */
-    public record Ended(int count, List<String> names, boolean grouped, String noGroup, String failed) {
+    public record Ended(int count, List<String> names, boolean grouped, String noGroup, String failed, boolean groupsOnly) {
+        public Ended(int count, List<String> names, boolean grouped, String noGroup, String failed) { this(count, names, grouped, noGroup, failed, false); }
         public Ended(int count, List<String> names, boolean grouped, String noGroup) { this(count, names, grouped, noGroup, null); }
         public boolean any() { return count > 0; }
     }
@@ -411,9 +414,10 @@ public final class JobGroup {
         }
         // the keepers last, each by its number and start time, and only while in its launch; one gone is left alone
         List<Launch> recorded = launches(tag);   // none where no launch was led (Linux): no look
-        if (!recorded.isEmpty()) for (Map.Entry<Launch, String> k : living(recorded, launchKeys(psGroups())).entrySet()) signal(k.getKey().keeper(), k.getValue(), true);
+        if (!recorded.isEmpty()) for (Map.Entry<Launch, String> k : living(recorded, launchKeys(psGroups(), recorded)).entrySet()) signal(k.getKey().keeper(), k.getValue(), true);
         try { Files.deleteIfExists(launchesOf(tag)); } catch (IOException e) { /* gone with the home */ }
-        return new Ended(ended.size(), named(ended.values().stream().map(Seen::name).toList()), false, why, failed);
+        boolean groupsOnly = Sandbox.isMac() && recorded.stream().anyMatch(l -> !l.bySession());
+        return new Ended(ended.size(), named(ended.values().stream().map(Seen::name).toList()), false, why, failed, groupsOnly);
     }
 
     /** The processes whose environment holds {@code TAG=tag}, but this one: by /proc on Linux, by ps -E elsewhere. */
@@ -471,7 +475,7 @@ public final class JobGroup {
             // a launch's session is taken only when its keeper, known by its number and start time, was in it at the look and lives AFTER
             // the look: then it has been in the session's first group without a break since the launch, the system can have given that
             // number to no other process, nor so to a session, and every process in the session at the look is the launch's
-            Map<Long, Long> key = launchKeys(text);
+            Map<Long, Long> key = launchKeys(text, recorded);
             Map<Long, Long> launched = new LinkedHashMap<>();
             Set<Long> own = new HashSet<>(Set.of(me));
             for (Launch l : living(recorded, key).keySet()) { launched.put(l.leader(), l.began()); own.add(l.keeper()); }
@@ -549,25 +553,33 @@ public final class JobGroup {
     }
 
     /**
-     * Each process of {@code ps -o pid= -o pgid= …}'s output with the launch it is in: on macOS its session (a launch has a session of
-     * its own there, {@link #LEAD}), asked of the system by perl's getsid (system call 310), perl found where no job writes; elsewhere,
-     * where only this program's tests lead, its process group.
+     * Each process of {@code ps -o pid= -o pgid= …}'s output with the launch it is in, taken the way that launch's record says its lead
+     * took ({@link Launch#bySession}), as the lead's own keeper takes it: a session's processes by their session, asked of the system by
+     * perl's getsid (system call 310) on the lead's perl ({@link #leadPerl}); a group's by their process group, as ps gives it. A process
+     * in no recorded launch has none. Where it is not macOS, which only this program's tests lead, every process's group. A getsid that
+     * cannot be asked (a perl without syscall) gives a session's launch no process, so it is not living: nothing is ended by its number.
      */
-    static Map<Long, Long> launchKeys(String psText) {
+    static Map<Long, Long> launchKeys(String psText, List<Launch> recorded) {
         Map<Long, Long> pgid = pgids(psText);
         if (!Sandbox.isMac()) return pgid;
+        Set<Long> sessions = new HashSet<>(), groups = new HashSet<>();
+        for (Launch l : recorded) (l.bySession() ? sessions : groups).add(l.leader());
         Map<Long, Long> out = new LinkedHashMap<>();
-        Programs.Found perl = Programs.find(null, "perl");
-        if (!perl.found() || pgid.isEmpty()) return out;
-        List<String> cmd = new ArrayList<>(List.of(perl.path().toString(), "-e", "print \"$_ \" . syscall(310, $_ + 0) . \"\\n\" for @ARGV"));
+        for (Map.Entry<Long, Long> e : pgid.entrySet()) if (groups.contains(e.getValue())) out.put(e.getKey(), e.getValue());
+        Programs.Found perl = leadPerl();
+        if (sessions.isEmpty() || !perl.found() || pgid.isEmpty()) return out;
+        List<String> cmd = new ArrayList<>(List.of(perl.path().toString(), "-e", "for (@ARGV) { my $s = eval { syscall(310, $_ + 0) }; print \"$_ $s\\n\" if defined $s }"));
         for (Long p : pgid.keySet()) cmd.add(String.valueOf(p));
         try {
-            Process sid = Programs.builder(null, cmd).redirectErrorStream(true).start();
+            ProcessBuilder asked = Programs.builder(null, cmd).redirectErrorStream(true);
+            asked.environment().keySet().removeAll(PERL_VARS);   // the system's perl, not the person's: none of their perl's modules or switches
+            Process sid = asked.start();
             String text = new String(sid.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             sid.waitFor(10, TimeUnit.SECONDS);
             for (String line : text.split("\n")) {
                 String[] w = line.strip().split(" ");
-                try { if (w.length == 2 && !w[1].startsWith("-")) out.put(Long.parseLong(w[0]), Long.parseLong(w[1])); } catch (NumberFormatException e) { /* not a line of ours */ }
+                try { if (w.length == 2 && !w[1].startsWith("-") && sessions.contains(Long.parseLong(w[1]))) out.put(Long.parseLong(w[0]), Long.parseLong(w[1])); }
+                catch (NumberFormatException e) { /* not a line of ours */ }
             }
         } catch (IOException e) {
             // none: nothing is taken by its launch
@@ -612,17 +624,21 @@ public final class JobGroup {
 
     /**
      * A launch on macOS as recorded: its process id, which is its group's number; the second it began; its keeper's process id and the
-     * second the keeper took as it started ({@link #LEAD}).
+     * second the keeper took as it started; and whether it has a session of its own or a process group of its own ({@link #LEAD}: the
+     * way its perl could take). A record of four numbers, as leads wrote them before the way was written, is a session's.
      */
-    record Launch(long leader, long began, long keeper, long keeperSecond) { }
+    record Launch(long leader, long began, long keeper, long keeperSecond, boolean bySession) {
+        Launch(long leader, long began, long keeper, long keeperSecond) { this(leader, began, keeper, keeperSecond, true); }
+    }
 
-    /** The launches of the job tagged {@code tag} ({@link #launchesOf}); none where none was made. A line that is not four numbers is not a launch. */
+    /** The launches of the job tagged {@code tag} ({@link #launchesOf}); none where none was made. A line that is not four numbers and a way is not a launch. */
     static List<Launch> launches(String tag) {
         List<Launch> out = new ArrayList<>();
         try {
             for (String l : Files.readAllLines(launchesOf(tag))) {
                 String[] w = l.strip().split(" ");
-                try { if (w.length == 4) out.add(new Launch(Long.parseLong(w[0]), Long.parseLong(w[1]), Long.parseLong(w[2]), Long.parseLong(w[3]))); }
+                boolean way = w.length == 5 && (w[4].equals("session") || w[4].equals("group"));
+                try { if (w.length == 4 || way) out.add(new Launch(Long.parseLong(w[0]), Long.parseLong(w[1]), Long.parseLong(w[2]), Long.parseLong(w[3]), !way || w[4].equals("session"))); }
                 catch (NumberFormatException e) { /* not a line of ours */ }
             }
         } catch (IOException e) {
@@ -652,11 +668,18 @@ public final class JobGroup {
      * Perl's part of a launch on macOS, outside the sandbox: the variables taken from it put back for the command; a session of its own
      * (macOS's setsid, system call 147), so that everything the command starts stays in it, whatever process group it moves to, unless
      * it makes a session of its own, and so that it has no terminal: a command that asks the terminal for a password fails at once rather
-     * than stop in the background (where it is not macOS, which only this program's tests lead, a process group of its own). Then its
+     * than stop in the background (where it is not macOS, which only this program's tests lead, a process group of its own). On a perl
+     * without perl's syscall (one built without it dies of the call: "The syscall function is unimplemented") the call is made inside an
+     * eval, so it never ends the launch, and the session is made by POSIX's setsid, a library call every perl has (the module is loaded
+     * only then); as no getsid can be asked there, the launch's processes are taken by its process group, the session's first, and the
+     * way is "group". A setsid the system refuses gives the launch a process group of its own, also "group". The way taken ("session"
+     * or "group") is written in the launch's record, by which the keeper's looks and this program's ({@link #launchKeys}) both take the
+     * launch's processes. Then its
      * KEEPER, a process of CodeZaiku's in the session's first group, outside the sandbox (which lets a command signal only what is inside
      * it), its standard streams on /dev/null and its folder "/", so it holds none of the command's output and no folder of the project.
-     * The launch is recorded (its number, its second, its keeper's number and second) before the launch runs in perl's place. The keeper
-     * looks four times a second: once the launch has ended it looks at the session once (by getsid, system call 310), and when nobody
+     * The launch is recorded (its number, its second, its keeper's number and second, its way) before the launch runs in perl's place. The
+     * keeper looks four times a second: once the launch has ended it looks at the launch once (a session by getsid, system call 310; a
+     * group by ps's pgid), and when nobody
      * else is in it, it writes "ended" under its number and ends; when somebody is, it stays, and the job's end ends them and it. When
      * this program is gone (killed outright), the keeper writes "program-gone" and ends the session's processes: TERM, then KILL two
      * seconds later, itself last; each process is taken with its start time in the look that finds it, and signalled only if that
@@ -668,11 +691,11 @@ public final class JobGroup {
             my $f = shift @ARGV; my $j = shift @ARGV;
             while (@ARGV && $ARGV[0] ne "--") { my ($k, $v) = split /=/, shift(@ARGV), 2; $ENV{$k} = $v }
             shift @ARGV;
-            my $mac = $^O eq "darwin";
-            if ($mac) { syscall(147) >= 0 or setpgrp(0, 0) } else { setpgrp(0, 0) }
+            my $mac = $^O eq "darwin"; my $way = "group";
+            if ($mac) { my $s = eval { syscall(147) }; if (defined $s && $s >= 0) { $way = "session" } elsif (!defined $s && eval { require POSIX; defined POSIX::setsid() }) { } else { setpgrp(0, 0) } } else { setpgrp(0, 0) }
             my $g = $$; my $b = time();
             sub mark { if (-e $f && open(my $h, ">>", $f)) { print $h "$$ $_[0]\\n"; close $h } }
-            sub members { my %m; local $ENV{LC_ALL} = "C"; local $ENV{TZ} = "UTC0"; my $s = open(my $p, "-|", "/bin/ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "lstart="); if ($s) { while (<$p>) { my ($c, $q, $st) = /^\\s*(\\d+)\\s+(\\d+)\\s+(.*?)\\s*$/ or next; next if $c == $$ || $c == $s; $m{$c} = $st if ($mac ? syscall(310, $c + 0) == $g : $q == $g) } close $p } %m }
+            sub members { my %m; local $ENV{LC_ALL} = "C"; local $ENV{TZ} = "UTC0"; my $s = open(my $p, "-|", "/bin/ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "lstart="); if ($s) { while (<$p>) { my ($c, $q, $st) = /^\\s*(\\d+)\\s+(\\d+)\\s+(.*?)\\s*$/ or next; next if $c == $$ || $c == $s; $m{$c} = $st if ($way eq "session" ? (eval { syscall(310, $c + 0) } // -1) == $g : $q == $g) } close $p } %m }
             sub hit { my ($sig, %m) = @_; return unless %m; my %now; local $ENV{LC_ALL} = "C"; local $ENV{TZ} = "UTC0"; if (open(my $p, "-|", "/bin/ps", "-o", "pid=", "-o", "lstart=", "-p", join(",", keys %m))) { while (<$p>) { $now{$1} = $2 if /^\\s*(\\d+)\\s+(.*?)\\s*$/ } close $p } kill $sig, grep { defined $now{$_} && $now{$_} eq $m{$_} } keys %m }
             if (pipe(my $r, my $w)) {
               my $a = fork;
@@ -699,13 +722,34 @@ public final class JobGroup {
               close $w;
               my $l = <$r>; close $r;
               waitpid $a, 0 if $a;
-              if (defined $l && $l =~ /^(\\d+) (\\d+)$/ && open(my $h, ">>", $f)) { print $h "$g $b $1 $2\\n"; close $h }
+              if (defined $l && $l =~ /^(\\d+) (\\d+)$/ && open(my $h, ">>", $f)) { print $h "$g $b $1 $2 $way\\n"; close $h }
             }
             exec { $ARGV[0] } @ARGV or exit 127;
             """;
 
+    /** macOS's own perl: a folder of the system's, which no job writes, and a perl whose syscall answers (round 9). */
+    static final Path SYSTEM_PERL = Path.of("/usr/bin/perl");
+
+    private static volatile Path leadPerlForTests;
+
+    /** For tests: the perl a launch's lead and the reading of its sessions run on, in place of {@link #leadPerl}'s; null forgets it. */
+    public static void leadPerlForTests(Path perl) { leadPerlForTests = perl; }
+
+    /**
+     * The perl a launch's lead ({@link #LEAD}) and the reading of its sessions ({@link #launchKeys}) run on, one for both: on macOS the
+     * system's own, {@link #SYSTEM_PERL}, where it is there; otherwise the first on the person's PATH where no job writes ({@link
+     * Programs#find}), which may be a perl built without syscall (a package manager's, before /usr/bin on the PATH: the lead then takes a
+     * process group, {@link #LEAD}). The timeout CodeZaiku places for a job's commands on a machine with none runs on it too.
+     */
+    public static Programs.Found leadPerl() {
+        Path t = leadPerlForTests;
+        if (t != null) return new Programs.Found("perl", t, null);
+        if (Sandbox.isMac() && Files.isExecutable(SYSTEM_PERL)) return new Programs.Found("perl", SYSTEM_PERL, null);
+        return Programs.find(null, "perl");
+    }
+
     /** What perl itself would read of the environment (an option string, a library path), taken away for perl and given back to the command. */
-    static final List<String> PERL_VARS = List.of("PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB");
+    public static final List<String> PERL_VARS = List.of("PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB");
 
     /**
      * macOS: a launch of the job tagged {@code tag} as the leader of a process group of its own with a keeper in it ({@link #LEAD}),
@@ -714,7 +758,7 @@ public final class JobGroup {
      * by its tag alone.
      */
     static List<String> leading(String tag, List<String> launch, Map<String, String> env) {
-        Programs.Found perl = Programs.find(null, "perl");
+        Programs.Found perl = leadPerl();
         if (!perl.found()) return launch;
         Path f = launchesOf(tag);
         try { Files.createDirectories(f.getParent()); } catch (IOException e) { return launch; }
@@ -784,7 +828,7 @@ public final class JobGroup {
     /** Where the job had no group: why, and what that leaves, as a sentence; null where it had one. */
     public static String note(Ended e) {
         if (e == null || e.grouped()) return null;
-        if (Sandbox.isMac()) return MAC_NOTE;
+        if (Sandbox.isMac()) return e.groupsOnly() ? MAC_GROUP_NOTE : MAC_NOTE;
         return "This machine gives the job no group of its own (" + e.noGroup() + "), so a process a command left running that clears its environment, "
                 + "or that a program started outside the sandbox, may outlive the job; those found by the job's tag were ended with it.";
     }
@@ -797,6 +841,14 @@ public final class JobGroup {
      */
     static final String MAC_NOTE = "On macOS a process that put itself in a session of its own, or that a program outside the sandbox started, "
             + "may still be running.";
+
+    /**
+     * macOS, where a launch of the job was taken by its process group (the perl found has no syscall to ask a session's members, {@link
+     * #LEAD}): what is in a launch's process group is found and ended as before; one of macOS's own programs that moved to another
+     * group is not.
+     */
+    static final String MAC_GROUP_NOTE = "On macOS a process that put itself in a process group or a session of its own, or that a program outside "
+            + "the sandbox started, may still be running.";
 
     private static boolean anyAlive(Collection<Seen> seen) {
         for (Seen p : seen) if (same(p.pid(), p.start())) return true;

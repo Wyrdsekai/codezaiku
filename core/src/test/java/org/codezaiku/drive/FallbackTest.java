@@ -43,10 +43,11 @@ class FallbackTest {
     /** The job's choice of the saved model {@code name}, as a command line makes it. */
     static SavedModels.Choice chose(String name) { return SavedModels.choose(null, name); }
 
+    /** The chosen server takes the call and never answers (the other tests' servers refuse it): the fallback's question waits its 3 seconds. */
     @Test
     void theChosenServerDownSendsTheJobToTheFallbackAndSaysSo() throws Exception {
-        try (StandInModelServer near = StandInModelServer.serving("near-model")) {
-            SavedModels.put("far", StandInModelServer.nothingAt(), "far-model", null, null, null, null);
+        try (StandInModelServer near = StandInModelServer.serving("near-model"); StandInModelServer.Silent silent = StandInModelServer.silentAt()) {
+            SavedModels.put("far", silent.address(), "far-model", null, null, null, null);
             SavedModels.put("near", near.address(), "near-model", null, null, null, null);
             Fallback.NAMED_FOR_TESTS = "near";
             SavedModels.Choice c = chose("far");

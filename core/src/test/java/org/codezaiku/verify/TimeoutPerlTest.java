@@ -40,11 +40,11 @@ class TimeoutPerlTest {
     @Test
     void thePerlBoundAnswersAsGnuTimeoutDoes() throws Exception {
         assumeTrue(Files.isExecutable(Path.of("/usr/bin/perl")) && Files.isExecutable(Path.of("/bin/bash")), "skipped: no /usr/bin/perl or /bin/bash");
-        int[] out = run(Timeout.perlWrap(2, "sleep 30"), 20);
+        int[] out = run(Timeout.perlWrap(1, "sleep 30"), 20);
         assertEquals(124, out[0], "past its limit: 124, as GNU timeout");
         assertTrue(out[1] < 10, "at its limit: " + out[1] + " s");
         // a shell that forks for its command (macOS's bash 3.2 does for this one): its child, which holds the output, ends at the limit too
-        int[] forked = run(Timeout.perlWrap(2, "sleep 30 2>&1; echo after"), 20);
+        int[] forked = run(Timeout.perlWrap(1, "sleep 30 2>&1; echo after"), 20);
         assertEquals(124, forked[0]);
         assertTrue(forked[1] < 10, "the output closed at the limit: " + forked[1] + " s");
         assertEquals(3, run(Timeout.perlWrap(10, "exit 3"), 20)[0], "its own exit");

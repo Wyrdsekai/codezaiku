@@ -367,4 +367,22 @@ class GitDirGuardTest {
         List<String> end = GitDirGuard.ended(project, 0, true);
         assertTrue(end.get(0).startsWith("git settings: commands of this job changed"), end.toString());
     }
+
+    /**
+     * The job's end stops its guard's poller, as the program's own end would: a change made after it is the next job's to see, never put
+     * back by this one's poller (inside a long-lived program, an MCP server or the web app, a poller left running would go on acting).
+     */
+    @Test
+    void theJobsEndStopsItsPoller() throws Exception {
+        GitDirGuard.pollMillis = 200;
+        Sandbox.model(project, false);
+        git(project, "config", "core.fsmonitor", "/bin/true");   // while the job runs: the poller puts it back
+        long until = System.currentTimeMillis() + 6000;
+        while (System.currentTimeMillis() < until && !git(project, "config", "core.fsmonitor").isBlank()) Thread.sleep(100);
+        assertEquals("", git(project, "config", "core.fsmonitor").strip(), "the poller was at work while the job ran");
+        GitDirGuard.ended(project, 0, true);
+        git(project, "config", "core.fsmonitor", "/bin/true");   // after the job's end
+        Thread.sleep(6 * GitDirGuard.pollMillis);
+        assertEquals("/bin/true", git(project, "config", "core.fsmonitor").strip(), "the poller ended with the job: what changed after it is left");
+    }
 }

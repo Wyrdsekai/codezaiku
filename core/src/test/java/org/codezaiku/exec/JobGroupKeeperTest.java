@@ -439,4 +439,60 @@ class JobGroupKeeperTest {
         assertEquals(0, JobGroup.lastEnded(project).count(), "nothing was left: " + JobGroup.lastEnded(project));
         assertTrue(inGroup(l.leader()).isEmpty());
     }
+
+    // ── round 9: a perl without perl's syscall (shown on both systems: the stand-in says it is darwin) ─────────────────────────────
+
+    /**
+     * A perl that says it is macOS's and whose syscall dies as one built without it does ("The syscall function is unimplemented"): the
+     * system's perl with one small module of the test's, started by a script as a person's PATH would give it.
+     */
+    static Path darwinWithoutSyscall(Path dir) throws IOException {
+        Path lib = Files.createDirectories(dir.resolve("lib"));
+        Files.writeString(lib.resolve("DarwinWithoutSyscall.pm"), "package DarwinWithoutSyscall;\n"
+                + "BEGIN { $^O = \"darwin\"; *CORE::GLOBAL::syscall = sub { my (undef, $file, $line) = caller; "
+                + "die \"The syscall function is unimplemented at $file line $line.\\n\" } }\n1;\n");
+        Path perl = dir.resolve("perl");
+        Files.writeString(perl, "#!/bin/sh\nexec /usr/bin/perl -I'" + lib + "' -MDarwinWithoutSyscall \"$@\"\n");
+        assertTrue(perl.toFile().setExecutable(true));
+        return perl;
+    }
+
+    /**
+     * Round 9: macOS's lead on a perl without syscall (a package manager's, first on the PATH, where /usr/bin has none) runs its command
+     * all the same, in a session of its own made by POSIX's setsid, and records the launch as taken by its process group. The variables
+     * perl reads for itself (here another perl's module, which dies as it loads) are not the lead's; the command gets them back.
+     */
+    @Test void aLeadOnAPerlWithoutSyscallRunsItsCommandInASessionAndRecordsTheGroupWay() throws Exception {
+        assumeTrue(Files.isExecutable(Path.of("/usr/bin/perl")), "skipped: no /usr/bin/perl for the stand-in to wrap");
+        Path perl = darwinWithoutSyscall(tmp.resolve("perl-first"));
+        Process check = new ProcessBuilder(perl.toString(), "-e", "print \"$^O \"; syscall(147)").redirectErrorStream(true).start();
+        String said = ChildOutput.all(check, 30_000);
+        assertTrue(said.contains("darwin") && said.contains("The syscall function is unimplemented at -e line 1."), "the stand-in: " + said);
+        Path other = Files.createDirectories(tmp.resolve("other-perl-lib"));
+        Files.writeString(other.resolve("DiesOnLoad.pm"), "die \"a module of another perl\\n\";\n");
+        JobGroup.leadPerlForTests(perl);
+        try {
+            String tag = "lead-without-syscall";
+            Map<String, String> env = new LinkedHashMap<>(System.getenv());
+            env.put(JobGroup.TAG, tag);
+            env.put("PERL5LIB", other.toString());
+            env.put("PERL5OPT", "-MDiesOnLoad");
+            List<String> cmd = new ArrayList<>(JobGroup.leading(tag, List.of("/bin/sh", "-c",
+                    "echo ran; echo \"$PERL5OPT|$PERL5LIB\"; python3 -c 'import os; print(os.getsid(0))'"), env));
+            assertEquals(perl.toString(), cmd.get(0), "led on the stand-in");
+            ProcessBuilder pb = new ProcessBuilder(cmd).directory(project.toFile()).redirectErrorStream(true);
+            pb.environment().clear();
+            pb.environment().putAll(env);
+            Process p = pb.start();
+            started.add(p);
+            String out = read(p, 30_000);
+            assertTrue(p.waitFor(30, TimeUnit.SECONDS));
+            assertEquals("ran\n-MDiesOnLoad|" + other + "\n" + p.pid() + "\n", out, "the command ran, with its variables, in a session of its own");
+            JobGroup.Launch l = of(tag, p);
+            assertFalse(l.bySession(), "recorded as taken by its process group: " + l);
+            assertTrue(until(() -> ProcessHandle.of(l.keeper()).map(h -> !h.isAlive()).orElse(true), 5000), "its keeper ended with the launch");
+        } finally {
+            JobGroup.leadPerlForTests(null);
+        }
+    }
 }

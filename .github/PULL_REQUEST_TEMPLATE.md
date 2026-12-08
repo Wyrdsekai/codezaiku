@@ -20,7 +20,7 @@ configuration was 8, 5, 7. If you are claiming an improvement, say how many runs
 and what the comparison arm was.
 -->
 
-- [ ] `./gradlew :core:test` passes
+- [ ] `./gradlew :core:test -Ptier=one` passes (what the public CI runs), and `./gradlew :core:test` (every test) where you can run it
 - [ ] Added or updated tests, and confirmed they fail without the change
 - [ ] Docs updated if behaviour or a command changed
 
