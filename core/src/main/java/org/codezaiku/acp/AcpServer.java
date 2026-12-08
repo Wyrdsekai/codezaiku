@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.Config;
 import org.codezaiku.FamiliarMain;
 import org.codezaiku.exec.GitOutside;
+import org.codezaiku.exec.JobGroup;
 import org.codezaiku.exec.RulePaths;
 import org.codezaiku.run.ResultDocument;
 import org.codezaiku.run.WorkspaceFiles;
@@ -106,6 +107,12 @@ public final class AcpServer {
     static AcpServer forTest(PrintStream wire) { return new AcpServer(wire); }
     ObjectNode newSessionForTest(JsonNode params) { return newSession(params); }
     ObjectNode setConfigOptionForTest(String sessionId, JsonNode params) { return setConfigOption(sessions.get(sessionId), params); }
+    /** For tests: a prompt of the session begins (its slot taken, its job begun), as a session/prompt begins one. */
+    void beginForTest(String sessionId) { Session s = sessions.get(sessionId); s.claimPromptSlot(); s.begin(); RulePaths.jobBegins(s.cwd); }
+    /** For tests: the session's prompt is cancelled, as session/cancel cancels it. */
+    void cancelForTest(String sessionId) { sessions.get(sessionId).cancel(); }
+    /** For tests: the session's prompt ends, as a prompt's end ends its job. */
+    void finishForTest(String sessionId) { Session s = sessions.get(sessionId); s.finish(); RulePaths.jobEnds(s.cwd); }
 
     public static void main(String[] args) throws Exception {
         HttpSettings.apply();
@@ -761,15 +768,19 @@ public final class AcpServer {
         }
 
         /**
-         * Cancellation is cooperative: the loop checks between turns. Child processes are killed
-         * outright because a cancel that leaves a 10-minute build running has not cancelled anything.
+         * Cancellation is cooperative: the loop checks between turns. This session's running command is ended outright, with what
+         * it started, because a cancel that leaves a 10-minute build running has not cancelled anything; and, when no other prompt
+         * of the same project runs here, what its commands left in the job's group (or, with no group, what carries the job's tag)
+         * ends with the group, through JobGroup. Nothing of another session's is touched. Until 0.3.23 a cancel sent every process
+         * this server had started a SIGTERM: every session's commands, every session's MCP servers, and every job group's holder,
+         * whose namespace's number could then come round to another program's processes, which the job's next look ended.
          */
         void cancel() {
             if (!running.get()) return;
             cancelled.set(true);
             try {
-                List<ProcessHandle> kids = ProcessHandle.current().descendants().toList();
-                kids.forEach(ProcessHandle::destroy);
+                ShellTool.stopRunning(cwd);
+                if (!RulePaths.othersRunning(cwd)) JobGroup.stop(cwd);
             } catch (RuntimeException ignored) { }
         }
     }

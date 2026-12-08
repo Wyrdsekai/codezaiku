@@ -15,11 +15,13 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -213,12 +215,36 @@ class JobGroupTest {
         return p;
     }
 
-    static int inNamespace(long pidIno) {
+    static int inNamespace(long pidIno) { return inNamespace(pidIno, Long.MAX_VALUE, 0); }
+
+    /** Clock ticks since the machine started (/proc/uptime, in Linux's USER_HZ of 100 a second, as /proc's start times are). */
+    static long ticksSinceBoot() throws IOException {
+        return (long) (Double.parseDouble(Files.readString(Path.of("/proc/uptime")).split(" ")[0]) * 100) + 1;
+    }
+
+    /**
+     * The processes in the PID namespace {@code pidIno} that started no later than {@code ticks} after the machine started, and are not
+     * the first process of a namespace whose first process is not {@code init}: a namespace whose number the kernel gave again, after
+     * the group's had ended, holds only processes started after it, under a first process of its own.
+     */
+    static int inNamespace(long pidIno, long ticks, long init) {
         int n = 0;
         try (var s = Files.newDirectoryStream(Path.of("/proc"))) {
             for (Path p : s) {
                 if (!p.getFileName().toString().chars().allMatch(Character::isDigit)) continue;
-                try { if (Files.readSymbolicLink(p.resolve("ns/pid")).toString().equals("pid:[" + pidIno + "]")) n++; } catch (IOException ignored) { }
+                try {
+                    if (!Files.readSymbolicLink(p.resolve("ns/pid")).toString().equals("pid:[" + pidIno + "]")) continue;
+                    if (ticks != Long.MAX_VALUE) {
+                        String st = Files.readString(p.resolve("stat"));
+                        String[] f = st.substring(st.lastIndexOf(')') + 2).split(" ");
+                        if (Long.parseLong(f[19]) > ticks) continue;   // field 22, its start time
+                    }
+                    if (init != 0 && !p.getFileName().toString().equals(String.valueOf(init))) {
+                        for (String l : Files.readString(p.resolve("status")).split("\n"))
+                            if (l.startsWith("NSpid:") && l.trim().endsWith(" 1") || l.startsWith("NSpid:") && l.trim().endsWith("\t1")) throw new IOException("another namespace's first");
+                    }
+                    n++;
+                } catch (IOException | RuntimeException ignored) { }
             }
         } catch (IOException ignored) { }
         return n;
@@ -233,13 +259,27 @@ class JobGroupTest {
             Process p = child(proj, !outright, ready);
             long pidIno = Long.parseLong(ready[1]);
             assertTrue(inNamespace(pidIno) >= 6, "the init and the leftovers: " + inNamespace(pidIno));
+            long init = Long.parseLong(ready[0]);
+            Optional<Instant> initStart = ProcessHandle.of(init).flatMap(h -> h.info().startInstant());
             long t0 = System.currentTimeMillis();
             if (outright) p.destroyForcibly(); else p.destroy();
             assertTrue(p.waitFor(30, TimeUnit.SECONDS));
             long until = t0 + (outright ? 2000 : 8000);
-            while (inNamespace(pidIno) > 0 && System.currentTimeMillis() < until) Thread.sleep(20);
+            // once the group's init is gone no process can join its namespace, and the kernel may give the namespace's number to a new one
+            // (a sandboxed program of another test running beside this one): what started after that is not the group's
+            long bound = Long.MAX_VALUE;
+            while (System.currentTimeMillis() < until) {
+                if (bound == Long.MAX_VALUE && !ProcessHandle.of(init).filter(h -> h.info().startInstant().equals(initStart)).map(ProcessHandle::isAlive).orElse(false))
+                    bound = ticksSinceBoot();
+                if (inNamespace(pidIno, bound, init) == 0) break;
+                Thread.sleep(20);
+            }
             long took = System.currentTimeMillis() - t0;
-            assertEquals(0, inNamespace(pidIno), (outright ? "SIGKILL" : "SIGTERM") + ": nothing of the group left after " + took + " ms");
+            int all = inNamespace(pidIno), ours = inNamespace(pidIno, bound, init);
+            if (all > ours)
+                System.out.println("a namespace given the group's number after its init was gone, by another program, was not counted: " + (all - ours)
+                        + " process(es)");
+            assertEquals(0, ours, (outright ? "SIGKILL" : "SIGTERM") + ": nothing of the group left after " + took + " ms");
             System.out.println((outright ? "killed outright" : "SIGTERM") + ": the group gone " + took + " ms after the signal");
             noBeats(proj);
         }

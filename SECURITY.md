@@ -391,6 +391,13 @@ The names in the `sandbox:` line, the log and `leftRunning` are what each proces
 anything that is not printable text in them is shown as `?`. When the job ends, a process is signalled only while its number still
 has the start time it was seen with, so a number the system has since given to another process is left alone.
 
+CodeZaiku takes a process as the job's by the group's namespace only while it holds that namespace open itself, so the system cannot
+give the namespace's number to another program; a group that was ended from outside CodeZaiku (a person's `kill`, the system running
+out of memory) is not looked in at all, and the job's `sandbox:` line and `leftRunning` say so. Before 0.3.23 a job's end or its
+next command after such an end, or after an ACP client's cancel, which then ended every group's holder, could end every process of
+another program of your account that the system had given that number to, such as another job's group, another CodeZaiku, a
+rootless container or a sandboxed application.
+
 As before, it runs with no capabilities and under no-new-privileges, so `sudo` refuses to run and a debugger cannot attach to
 another process, and its limits (`nproc`, `ulimit`) are what they were. A namespace a command makes of its own lies inside the
 group, and what runs there ends with it.
@@ -618,6 +625,43 @@ job's and are never put back.
 - Nothing of those places is pushed: a push carries commits.
 - Reading and putting back are done inside the sandbox, so a job's links (a hooks folder that is a link to a folder of
   yours) cannot make CodeZaiku read or write anything outside what the job's commands could.
+- Nothing a command puts at one of those names can hold the reading: a named pipe, a socket or a device there is seen without
+  being opened, and one swapped in while the reading runs ends that look, which is made again at the next. A look that has not
+  ended within a minute is ended, so the guard keeps a job's end waiting two minutes at most. One look carries at most 16 MB
+  of those files together; past that it is not made. The hooks' samples and `info/refs`, which git never runs, are told by
+  their size and times and not carried.
+- A job's first look and its last are made again, up to three times a third of a second apart, when they met a name swapped
+  as they read it: your own git rewriting a file at that moment does that.
+- Everything the guard writes into a repository's git folder is written relative to a folder it holds open, reached one folder
+  at a time without following a link: a new file of its own renamed over the name. For the settings files that new file is
+  git's own lock, `config.lock`, taken as git takes it, so your git and the guard wait on each other. A lock that still stands
+  after a second is not obeyed (a job could leave one to keep its settings): the settings are put back, and once the lock is let
+  go they are looked at again and what came back with it is put back again. One still standing five seconds later is said:
+  the job's settings may come back when the git holding it lets it go, and a `config.lock` no git of yours is using can be
+  deleted.
+- When the last look at a job's end cannot be made, CodeZaiku puts back everything it kept from the job's start without opening
+  anything that stands at those names. Each name is asked what it is: one that is still the very file the job began with is left
+  alone, and anything else there (a changed file, a folder or a named pipe put in its place, a hook the job added) is moved into
+  a folder `codezaiku-put-aside-<time>-<random>` in the repository's `.git`, and the kept version is put in its place. CodeZaiku
+  makes that folder itself, with a name that must be new (a link or a folder a job left at that name is never used), and moves
+  everything into it by its open folder. A settings file moved is then read there, and the lines say which of its settings
+  differ from the job's start. A linked worktree's own folder made during the job stays. The job's last lines and `gitGuardEnd`
+  in `run`'s document say what was put back and where the rest went. This puts back a change git itself made during the job
+  too (a branch's upstream), and any change of yours made while the job ran: the moved files hold both, so copy back only what
+  you wrote yourself, never a whole file.
+- At a job's start and at its end every folder of the project is searched for `.git` names, at any depth, `node_modules` and
+  `build` too: only names are listed and nothing is opened (55,000 folders take about a fifth of a second). A repository the
+  job made anywhere in the project is put back as one made in its top folders is: its hooks and the settings git does not write
+  itself are put back to what `git init` writes, and said. At an end that cannot look it is named, with the folder you run git
+  in and, where its `.git` is a file, the git folder that file names; the next job puts it back.
+- When the end cannot put everything back (a folder the job made unwritable, a repository the job made), the job's last lines
+  say what to look at before you run git here, and the settings are recorded as not checked. The next job here does not take
+  what it finds as yours: it puts back what the last job began with, keeps the versions it found in
+  `~/.codezaiku/git-put-back/`, and says so in its first lines. To keep one, copy it back after that job.
+- A job whose first look cannot be made runs its commands unguarded and says so; the next job here puts back what CodeZaiku
+  last left. Where CodeZaiku has never left anything here, there is nothing to put back to, and nothing is taken away: the
+  job's end and the next job's first lines list every setting and hook there that makes git run a program, with when git runs
+  it, and say that CodeZaiku cannot tell which of them are yours. The next job takes them as they stand and says so.
 
 What this leaves:
 
@@ -626,8 +670,9 @@ What this leaves:
 - Between two runs of CodeZaiku nothing watches. On Linux nothing a job's commands left running outlives the job (see
   "What a job's commands leave running"); where no group can be made, a program a job left running (a build daemon) is
   still sandboxed but can write then. The next job's first lines say what changed since CodeZaiku last worked here.
-- A repository a job makes more than four folders deep, or under `node_modules`, `.venv`, `build`, `target` and the like,
-  is not looked for.
+- The search for repositories lists 200,000 folders at most. In a project larger than that, and in a folder a job's command
+  made unreadable, a repository the job made may not be looked at; the job's last lines say so. git, or a prompt that shows
+  git's state, in such a folder may run a program the job put there.
 - `refs/replace/` changes what `git log` shows for a commit. It is a ref, so it is the job's like any branch.
 - The project's remotes and your identity are read when the job begins; nothing of CodeZaiku's reads the changed state
   outside the sandbox.

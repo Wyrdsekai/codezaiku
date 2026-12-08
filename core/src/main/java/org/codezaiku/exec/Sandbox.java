@@ -929,6 +929,7 @@ public final class Sandbox {
                 refuseIfHosted();
                 // the job's own command, with no sandbox: the person's environment as it is (Programs.jobShell), the shell found
                 JobGroup.launched(project, List.of("sh", "-c", script));
+                if (!fixed) GitDirGuard.launched(project);   // a job's command ran: its end knows the guard had something to guard
                 ProcessBuilder pb = Programs.jobShell(project, script).directory(project.toFile());
                 Timeout.onPath(pb.environment());   // a timeout of CodeZaiku's own first, on a machine that has none
                 String tag = JobGroup.launchTag(project);   // no sandbox, no group: the job's tag finds what it leaves (JobGroup)
@@ -946,6 +947,7 @@ public final class Sandbox {
             if (!f.on()) {
                 refuseIfHosted();
                 JobGroup.launched(project, argv);
+                if (!fixed) GitDirGuard.launched(project);
                 ProcessBuilder pb = new ProcessBuilder(new ArrayList<>(argv)).directory(project.toFile());
                 String tag = JobGroup.launchTag(project);
                 if (tag != null) pb.environment().put(JobGroup.TAG, tag);
@@ -991,6 +993,7 @@ public final class Sandbox {
 
         private ProcessBuilder sandboxed(Found f, List<String> argv, String text) throws IOException {
             JobGroup.launched(project, argv);   // after the job's end, CodeZaiku's own git alone (a test records anything else)
+            if (!fixed) GitDirGuard.launched(project);   // a job's command ran: its end knows the guard had something to guard
             Folders at = folders(project);
             if (!readOnlyProject(project)) gitIdentity(project, at.home());   // a reading job commits nothing, and writes nothing in its home
             // the job's group, made at its first command: what a command leaves running ends with the job (JobGroup); none here: its tag
@@ -1187,24 +1190,41 @@ public final class Sandbox {
             // written by commands in the sandbox, with the job's own rules: the commands' home is the job's to change, and a link a
             // command left on the way (.config to the person's own) leads nowhere it may write
             List<List<String>> writes = new ArrayList<>();
-            writes.add(List.of("mkdir", "-p", "--", file.getParent().toString()));
+            // first, what an earlier job's command may have left in this home, which is kept between jobs: anything but a real folder at
+            // .config or .config/git, or anything but a plain file at git's file (a pipe, a socket, a link, a folder), taken away without
+            // being opened, so the git below is never held by it
+            writes.add(List.of("sh", "-c", identityTidyForTests != null ? identityTidyForTests : TIDY, "sh", runHome.toString()));
             writes.add(List.of("git", "config", "--file", file.toString(), "--replace-all", "credential.helper", ""));
             if (id != null) for (String[] kv : new String[][]{{"user.name", id[0]}, {"user.email", id[1]}})
                 if (!kv[1].isEmpty()) writes.add(List.of("git", "config", "--file", file.toString(), kv[0], kv[1]));
             for (List<String> cmd : writes) {
                 Process p = in(project).fixed().named("git config (CodeZaiku, the commands' identity)").command(cmd)
                         .redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null"))).start();
-                p.getInputStream().transferTo(OutputStream.nullOutputStream());
-                if (!p.waitFor(10, TimeUnit.SECONDS)) { p.destroyForcibly(); IDENTITY_WRITTEN.remove(done); return; }
-                if (p.exitValue() != 0) { IDENTITY_WRITTEN.remove(done); return; }
+                ProgramOutput.Read r = ProgramOutput.within(p, identityMillis);   // ten seconds from its start, it and what it started ended past them
+                // one that ran out of time is not tried again in this program: every later command of every later job would wait the same
+                // ten seconds; a write that failed quickly is tried again at the next command
+                if (r.cutOff()) return;
+                if (r.exit() != 0) { IDENTITY_WRITTEN.remove(done); return; }
             }
         } catch (IOException | RuntimeException e) {
             IDENTITY_WRITTEN.remove(done);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            IDENTITY_WRITTEN.remove(done);
         }
     }
+
+    /** How long each write of {@link #gitIdentity} may take from its start; a test's is shorter. */
+    static volatile long identityMillis = 10_000;
+
+    /** For tests: a first step in place of {@link #TIDY} (one that never ends, say); null for TIDY. */
+    static volatile String identityTidyForTests;
+
+    /**
+     * What {@link #gitIdentity} runs first, in the sandbox, given the run's home: {@code .config} and {@code .config/git} real folders,
+     * git's file a plain file or nothing; anything else at those names is taken away (a link as a link, a folder at the file's name
+     * with what is in it, nothing followed or opened), and the folders made.
+     */
+    static final String TIDY = "h=$1; for d in \"$h/.config\" \"$h/.config/git\"; do "
+            + "if [ -L \"$d\" ] || { [ -e \"$d\" ] && [ ! -d \"$d\" ]; }; then rm -f -- \"$d\" || exit 1; fi; [ -d \"$d\" ] || mkdir -- \"$d\" || exit 1; done; "
+            + "f=\"$h/.config/git/config\"; if [ -L \"$f\" ] || { [ -e \"$f\" ] && [ ! -f \"$f\" ]; }; then rm -rf -- \"$f\" || exit 1; fi";
 
     /** The person's name and address for the project, as git reads them outside ({@link #gitIdentity}); null when neither is set. Read once per project and home. */
     static String[] identity(Path project) {
@@ -1262,7 +1282,7 @@ public final class Sandbox {
     }
 
     /** For tests: the identity is read again. */
-    static void gitIdentityForTests() { IDENTITY.clear(); IDENTITY_WRITTEN.clear(); }
+    static void gitIdentityForTests() { IDENTITY.clear(); IDENTITY_WRITTEN.clear(); identityMillis = 10_000; identityTidyForTests = null; }
 
     /** The folder CodeZaiku is installed in, when it runs from an install: its launcher and jars. */
     private static Path installDir() {

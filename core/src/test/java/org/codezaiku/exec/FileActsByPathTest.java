@@ -103,8 +103,10 @@ class FileActsByPathTest {
                 "a dump folder the person names in CODEZAIKU_BEDROCK_DUMP, for debugging");
         may("org.codezaiku.exec.Descent", 38,
                 "it is Descent itself: a settled folder held, a link's text read, a copy's file in CodeZaiku's own folder written or read as a stream (and its identity, to tell a copy onto the same file), and the same acts on the path where acts do not go by descent (no sandbox, or Windows: a copy onto the same file told by the path, a rename by the path)");
-        may("org.codezaiku.exec.GitDirGuard", 33,
-                "its copies and helpers in ~/.codezaiku; on the project's git places only looks with no link followed at the name, whose answer only decides whether its own link-refusing look runs again");
+        may("org.codezaiku.exec.GitDirGuard", 42,
+                "its copies and helpers in ~/.codezaiku, and its records in ~/.codezaiku/git-guard (what it left in each project, and the mark of settings it could not check), each written beside its name and moved into place; on the project's git places only looks with no link followed at the name, whose answer only decides whether its own link-refusing look runs again, and whether git's lock beside the settings still stands while it waits for it to be let go");
+        may("org.codezaiku.exec.ProgramOutput", 4,
+                "/proc only, as links: which pipes a program it waits for holds at its output, and, once that program has ended with its output still held, which processes hold them, to end them");
         may("org.codezaiku.exec.GitFolders", 15,
                 "the project's .git and the git folders it names, looked at with no link followed as the job's folders are settled; their small files read by descent from their own folder held open");
         may("org.codezaiku.exec.GitOutside", 25,
@@ -115,8 +117,8 @@ class FileActsByPathTest {
                 "its staging folder in ~/.codezaiku/sandbox/staging, removed whatever happens, from which a sandboxed command places Gradle; in the job's cache only a look whether Gradle is in place, which only decides a fetch");
         may("org.codezaiku.exec.NetProxy", 12,
                 "~/.codezaiku/sandbox (the proxy's socket and its record), or a temporary socket folder of its own, checked to be its own");
-        may("org.codezaiku.exec.JobGroup", 11,
-                "reads /proc only, never a project's file, every file of it as bytes (procText): which processes are in a job's PID namespace (their ns/pid link, their stat for their name, parent and start time), and, where a job has no group, which carry its tag (their stat, then their environ); a process's start time again before it is signalled, and whether it is a zombie (its stat); and whether this system has /proc. On macOS the record of a job's launches in ~/.codezaiku/sandbox/groups, which no job writes: its folder made, read at the job's end, removed; and whether macOS's own perl, /usr/bin/perl, a system folder no job writes, is there to lead a launch");
+        may("org.codezaiku.exec.JobGroup", 17,
+                "reads /proc only, never a project's file, every file of it as bytes (procText): which processes are in a job's PID namespace (their ns/pid link, or its device and inode compared with the namespace this program holds, their stat for their name, parent and start time); the group's PID namespace held open from its first process's /proc entry (ns/pid), that entry's link and identity read before and after the open; the first process's ns/pid link read before and after a look where the namespace could not be held, and, where a job has no group, which carry its tag (their stat, then their environ); a process's start time again before it is signalled, and whether it is a zombie (its stat); and whether this system has /proc. On macOS the record of a job's launches in ~/.codezaiku/sandbox/groups, which no job writes: its folder made, read at the job's end, removed; and whether macOS's own perl, /usr/bin/perl, a system folder no job writes, is there to lead a launch");
         may("org.codezaiku.exec.Programs", 18,
                 "the finder: looks at the programs on the person's PATH and their real paths, every folder a job writes left out before the look (so no job steers which one runs), and the entries of a PATH folder to see a link that leads into such a folder; the record of the projects jobs have run in, ~/.codezaiku/jobs-ran-in, which no job writes (made, written by rename, read); the names of the folders in ~/.codezaiku/envs, once, to start that record");
         may("org.codezaiku.exec.RulePaths", 11,

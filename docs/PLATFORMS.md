@@ -27,6 +27,40 @@ server, all runs the same day:
 The macOS run reached the model server through an ssh tunnel to `127.0.0.1`. The Debian package was
 installed and run on a second Linux machine before publishing.
 
+### Acceptance run for 0.3.22 (2026-12-07)
+
+The same 28-check pass, run on the 0.3.22 tarballs the day they were built:
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 28 | 0 | 0 | a 27B on another machine on the LAN |
+| macOS arm64 | 28 | 0 | 0 | the one `codezaiku model serve install` set up on the Mac itself: a 9B on Metal |
+| Windows 11 native | 13 | 0 | 0 | its own PowerShell pass, with fewer checks, on the release installed by `install.ps1` |
+| WSL2 | not re-run | | | |
+
+The Debian package installed, ran, and was removed and purged cleanly in a fresh Ubuntu 24.04 container.
+The Linux build with its own Java runtime ran in that container, which has no Java, and the tarball checked
+against its `SHA256SUMS` and ran on a second Linux machine. The whole suite of the exported tree (1,624 tests)
+passed on Java 25 and Java 21 on Linux and on the Mac, and the npm launcher's tests passed against the built
+release. The release build's `codezaiku model serve check` found each model file at its pinned revision.
+
+New in this release's checks:
+
+- macOS, the whole suite twice on a Mac: once with the system's perl, and once with a perl that has no
+  `syscall` placed first on the PATH, as a package manager's perl stands on some Macs (SECURITY.md says what
+  CodeZaiku does there).
+- macOS, real jobs with a local model: a coding job in a typed project, and a job whose commands leave a server
+  running, which the job's end ended and named.
+- The ops verbs on a real second machine over `ssh://`, against a small stack made for the check: a stopped
+  cache was found and a fix proposed but not applied; a cache that refused its service's password was fixed at
+  the guarded level, with the restart of the cache applied, a restart of the service refused as outside the
+  fault's scope, and the result verified.
+- The tests the public CI runs (`./gradlew :core:test -Ptier=one`) under a trace of every program they start:
+  none.
+
+Not run for this release: WSL2, a hosted model on any platform, and stopping a chat turn with an interrupt on
+the Mac, on Windows or with a hosted model.
+
 ### Acceptance run for 0.3.21 (2026-11-26)
 
 The same 28-check pass, run on the 0.3.21 tarballs the day they were built:

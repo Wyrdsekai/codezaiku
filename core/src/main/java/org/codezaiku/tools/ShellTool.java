@@ -278,11 +278,12 @@ public final class ShellTool implements Tool {
         long startedAt = System.currentTimeMillis();
         if (!ContainerExec.active()) GitDirGuard.commandStarted(scope.root());
         Process proc = pb.start();
-        RUNNING.add(proc);
+        RUNNING.put(proc, scope.root());
         try {
             return waitFor(proc, cmd, lc, scope, startedAt);
         } finally {
             RUNNING.remove(proc);
+            CANCELLED.remove(proc);
         }
     }
 
@@ -295,8 +296,8 @@ public final class ShellTool implements Tool {
         return ProjectEnv.jobLine(root, cmd, true);
     }
 
-    /** The commands running now, which {@link #stopRunning} ends when a person stops the turn or the program is ended. */
-    private static final Set<Process> RUNNING = ConcurrentHashMap.newKeySet();
+    /** The commands running now, each with its project, which {@link #stopRunning} ends when a person stops the turn or the program is ended. */
+    private static final Map<Process, Path> RUNNING = new ConcurrentHashMap<>();
 
     /**
      * Ends every command the shell tool is running, with everything each started, at once: a stopped turn leaves nothing running.
@@ -304,9 +305,32 @@ public final class ShellTool implements Tool {
      * ended left it running.
      */
     public static void stopRunning() {
-        for (Process p : List.copyOf(RUNNING)) {
-            try { p.descendants().forEach(ProcessHandle::destroyForcibly); p.destroyForcibly(); } catch (RuntimeException ignored) { }
+        for (Process p : List.copyOf(RUNNING.keySet())) end(p);
+    }
+
+    /**
+     * Ends the commands the shell tool is running in {@code project}, each with what it started and is still its descendant, and no
+     * other: an ACP cancel stops its own session's command, and leaves another session's running. A job's group's holder is never a
+     * command's descendant (this program starts it), so none is ended here; what a command left in the group ends with the group.
+     */
+    public static void stopRunning(Path project) {
+        Path root = new PathScope(project).root();   // as a command's scope has it: its real path
+        for (Map.Entry<Process, Path> e : List.copyOf(RUNNING.entrySet())) {
+            if (!e.getValue().equals(root)) continue;
+            CANCELLED.add(e.getKey());   // its result says why it ended (another session's prompt in the folder may be the one cancelled)
+            end(e.getKey());
         }
+    }
+
+    /** The commands {@link #stopRunning(Path)} ended for a cancel: their result says so. */
+    private static final Set<Process> CANCELLED = ConcurrentHashMap.newKeySet();
+
+    /** What a command ended by a cancel says, for the model and the person. */
+    static final String CANCELLED_NOTE = "\n[note: this command was ended because a prompt working in this folder was cancelled, this one or another "
+            + "session's; run it again if it is still needed.]";
+
+    private static void end(Process p) {
+        try { p.descendants().forEach(ProcessHandle::destroyForcibly); p.destroyForcibly(); } catch (RuntimeException ignored) { }
     }
 
     private String waitFor(Process proc, String cmd, String lc, PathScope scope, long startedAt) throws Exception {
@@ -373,7 +397,7 @@ public final class ShellTool implements Tool {
                     ? "  [ran in " + ContainerExec.workdir() + " inside the container — every command starts there; cd does not persist]\n"
                     : "  [ran in project root " + scope.root() + " — every command starts there; cd does not persist]\n";
             return "exit=" + proc.exitValue() + cwdNote
-                    + out + wrapperFallbackHint(cmd, proc.exitValue(), out)
+                    + out + (CANCELLED.contains(proc) ? CANCELLED_NOTE : "") + wrapperFallbackHint(cmd, proc.exitValue(), out)
                     + sandboxNote(!ContainerExec.active() && Sandbox.found().on(), proc.exitValue(), out)
                     + (ContainerExec.active() ? "" : Sandbox.refusedNote(scope.root(), startedAt))
                     + (ContainerExec.active() ? "" : RulePaths.noteFor(scope.root(), out))   // a path refused under a link: once, with what opens it

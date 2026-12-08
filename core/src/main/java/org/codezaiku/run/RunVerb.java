@@ -699,10 +699,15 @@ public final class RunVerb {
                 l.put("count", left.count());
                 l.set("names", J.valueToTree(left.names()));
                 l.put("grouped", left.grouped());
-                if (!left.grouped()) l.put("note", JobGroup.note(left));
+                String note = JobGroup.note(left);   // where it had no group; or where its group was ended from outside (round 12)
+                if (note != null) l.put("note", note);
                 if (left.failed() != null) l.put("failed", left.failed());   // round 8c: a look that could read none of what it found, said
                 doc.add("leftRunning", l);
             }
+            // round 10's, after every field before it: present only when the git guard could not make its last look at the job's end (or
+            // its first, the job's commands running unguarded): what it put back without reading, what it could not, what the next job does
+            ObjectNode guardEnd = soFar ? null : GitDirGuard.endField(workspace);
+            if (guardEnd != null) doc.add("gitGuardEnd", guardEnd);
             doc.add("web", webField());   // every job's, after every other field: what it asked of the web, zeros when nothing
             return doc.build();
         }

@@ -1,7 +1,7 @@
 {
   "name": "codezaiku",
   "description": "Hand a coding task, a plan or a review to CodeZaiku on the command line, and read the one document it returns.",
-  "version": "0.3.22",
+  "version": "0.3.23",
   "author": {
     "name": "Wyrdsekai"
   },

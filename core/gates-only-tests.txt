@@ -42,6 +42,7 @@ org.codezaiku.exec.JobEnvPinTest
 org.codezaiku.exec.JobGroupKeeperTest
 org.codezaiku.exec.JobGroupNamesTest
 org.codezaiku.exec.JobGroupTest
+org.codezaiku.exec.ProgramOutputTest
 org.codezaiku.exec.ProgramsTest
 org.codezaiku.exec.PullRequestsTest
 org.codezaiku.exec.RulePathsTest
@@ -84,6 +85,7 @@ org.codezaiku.run.ReviewNoOptionPinTest
 org.codezaiku.run.RunCeilingTest
 org.codezaiku.run.RunCheckTest
 org.codezaiku.run.RunContinueTest
+org.codezaiku.run.RunGuardEndTest
 org.codezaiku.run.RunJobGroupTest
 org.codezaiku.run.RunKillTest
 org.codezaiku.run.RunLeadPerlTest
@@ -137,3 +139,6 @@ org.codezaiku.HostDefaultContractTest
 org.codezaiku.chat.OwnPageTest
 org.codezaiku.chat.WebQuietMomentTest
 org.codezaiku.drive.DriveStaleConnectionTest
+org.codezaiku.acp.AcpCancelTest
+org.codezaiku.exec.GroupHeldTest
+org.codezaiku.exec.StaleGroupTest

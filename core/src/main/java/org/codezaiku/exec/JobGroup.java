@@ -6,10 +6,12 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -28,6 +30,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongFunction;
 import java.util.regex.Matcher;
@@ -67,11 +70,22 @@ public final class JobGroup {
     /** The variable a command of a job with no group carries: the job's tag, by which its end finds what it left. */
     public static final String TAG = "CODEZAIKU_JOB";
 
-    /** A group: its holder (this program holds its standard input), its init's number as seen here, its namespaces' inodes. */
-    record Group(Path project, Process holder, long init, String initStart, long userIno, long pidIno, long made) {
+    /**
+     * A group: its holder (this program holds its standard input), its init's number as seen here, its namespaces' inodes; and
+     * {@code held}, the group's PID namespace held open by this program from the group's making to its end (null where it could not be
+     * held), so that the system cannot give the namespace's number to another while CodeZaiku may take a process as the job's by it.
+     */
+    record Group(Path project, Process holder, long init, String initStart, long userIno, long pidIno, long made, Held held) {
         String spec() { return init + ":" + userIno + ":" + pidIno; }
+        /** Its holder runs, and its first process, known by number and start time, runs and is no zombie. */
         boolean alive() { return holder.isAlive() && same(init, initStart); }
     }
+
+    /**
+     * The group's PID namespace as this program holds it: an open descriptor on it, and its identity read from that descriptor (the
+     * device and inode of what it is open on), against which a look compares each process's namespace.
+     */
+    record Held(FileChannel channel, long dev, long ino) { }
 
     /** A process seen at a look: its number here, its start time then (so that a later signal reaches it and no other), its name, cleaned. */
     record Seen(long pid, String start, String name) { }
@@ -80,9 +94,13 @@ public final class JobGroup {
      * What a job's end found still running and ended: how many, their names (a bounded list), and whether it had a group. What a command
      * left running; on the kill path, the command it cut short as well. {@code groupsOnly}: on macOS, a launch of the job was taken by its
      * process group ({@link #LEAD}: a perl without syscall, which cannot ask a session's members), so its end did not find what moved to
-     * another group.
+     * another group. {@code gone}: a sentence when a group of the job was ended from outside CodeZaiku before its end, so that nothing
+     * was looked for in it; null otherwise.
      */
-    public record Ended(int count, List<String> names, boolean grouped, String noGroup, String failed, boolean groupsOnly) {
+    public record Ended(int count, List<String> names, boolean grouped, String noGroup, String failed, boolean groupsOnly, String gone) {
+        public Ended(int count, List<String> names, boolean grouped, String noGroup, String failed, boolean groupsOnly) {
+            this(count, names, grouped, noGroup, failed, groupsOnly, null);
+        }
         public Ended(int count, List<String> names, boolean grouped, String noGroup, String failed) { this(count, names, grouped, noGroup, failed, false); }
         public Ended(int count, List<String> names, boolean grouped, String noGroup) { this(count, names, grouped, noGroup, null); }
         public boolean any() { return count > 0; }
@@ -110,6 +128,10 @@ public final class JobGroup {
     private static final Map<String, String> TAGS = new ConcurrentHashMap<>();
     private static final Map<String, String> NONE = new ConcurrentHashMap<>();
     private static final Map<String, Ended> LAST = new ConcurrentHashMap<>();
+    /** What an ACP cancel ended of each job ({@link #stop}): said at the job's end, with what that end ends. */
+    private static final Map<String, Ended> STOPPED = new ConcurrentHashMap<>();
+    /** The jobs one of whose groups was ended from outside before their end ({@link #of}): their end says so. */
+    private static final Map<String, Boolean> DIED = new ConcurrentHashMap<>();
     /** The jobs whose end has ended their group: what CodeZaiku still runs for that end (its git) runs in none, and makes none. */
     private static final Set<String> ENDED = ConcurrentHashMap.newKeySet();
 
@@ -127,7 +149,13 @@ public final class JobGroup {
         if (ENDED.contains(k)) return null;   // the job's end: its own git runs after the group is gone, and makes no other
         Group g = GROUPS.get(k);
         if (g != null && g.alive()) return g;
-        if (g != null) { GROUPS.remove(k); endGroup(g, k); }
+        if (g != null) {
+            // its holder or its first process was ended from outside (a person's kill, the system's out-of-memory killer): the system has
+            // ended or is ending everything in it, and it is not looked for; the job's end says so, and this command gets a new group
+            GROUPS.remove(k);
+            endDead(g);
+            DIED.put(k, true);
+        }
         if (NONE.containsKey(k)) return null;
         String why = refuseForTests ? "refused for this test, as on a machine that gives no user namespace"
                 : f.kind() == Sandbox.Kind.SEATBELT ? "macOS's sandbox makes none" : f.kind() != Sandbox.Kind.LANDLOCK ? "the sandbox here makes none" : null;
@@ -157,14 +185,60 @@ public final class JobGroup {
             log.info("the sandbox's helper made no group: {}", line == null || line.isBlank() ? "it said nothing" : line.strip());
             throw new IOException(whyNone(line));
         }
-        try {
-            long init = Long.parseLong(w[1]);
-            return new Group(project, h, init, startOf(init), Long.parseLong(w[2]), Long.parseLong(w[3]), System.currentTimeMillis());
+        long init, userIno, pidIno;
+        try {   // everything the helper said, read before anything is opened
+            init = Long.parseLong(w[1]);
+            userIno = Long.parseLong(w[2]);
+            pidIno = Long.parseLong(w[3]);
         } catch (NumberFormatException e) {
             h.destroyForcibly();
             log.info("the sandbox's helper's answer could not be read: {}", line.strip());
             throw new IOException("the sandbox's helper made none");
         }
+        String start = startOf(init);
+        Held held = hold(init, start, pidIno, h);
+        if (held == null) log.info("the PID namespace of the job's group in {} could not be held: its processes are taken only between two looks that "
+                + "find the group's first process in it", project);
+        return new Group(project, h, init, start, userIno, pidIno, System.currentTimeMillis(), held);
+    }
+
+    /** For tests: false stands for a system where the group's namespace cannot be held (then the two looks of {@link #seen} decide). */
+    static volatile boolean holdForTests = true;
+
+    /** For tests: how many looks by a group's namespace were taken ({@link #seen}). */
+    static final AtomicInteger LOOKS = new AtomicInteger();
+
+    /**
+     * The group's PID namespace held: opened by this program from its first process, {@code init}, known by its number and its start time
+     * {@code start}. The open lies between two readings that find that process, by its number and start time, in the namespace the
+     * holder reported ({@code pidIno}), so what was opened is that namespace; its device and inode are read from the process then, and
+     * the holder, which pinned the group's namespaces from their making, must still live after it. While the descriptor is open the system
+     * cannot give that namespace's number to another. Null where it cannot be had (no /proc, the first process or the holder already
+     * gone, a namespace that is not the reported one); then nothing is open.
+     */
+    static Held hold(long init, String start, long pidIno, Process holder) {
+        if (!holdForTests || start == null) return null;
+        Path ns = Path.of("/proc/" + init + "/ns/pid");
+        String want = "pid:[" + pidIno + "]";
+        FileChannel ch = null;
+        try {
+            if (!start.equals(startOf(init)) || !Files.readSymbolicLink(ns).toString().equals(want)) return null;
+            ch = FileChannel.open(ns, StandardOpenOption.READ);
+            Map<String, Object> id = Files.readAttributes(ns, "unix:dev,ino");
+            long dev = ((Number) id.get("dev")).longValue(), ino = ((Number) id.get("ino")).longValue();
+            if (ino != pidIno || !Files.readSymbolicLink(ns).toString().equals(want) || !start.equals(startOf(init)))
+                throw new IOException("the group's first process is not the one it was, or not in the namespace the holder reported");
+            if (holder == null || !holder.isAlive()) throw new IOException("the group's holder is gone");
+            return new Held(ch, dev, ino);
+        } catch (IOException | RuntimeException e) {
+            if (ch != null) try { ch.close(); } catch (IOException ignored) { /* closed */ }
+            return null;
+        }
+    }
+
+    /** The group's namespace let go: the descriptor closed, on every path that ends a group. */
+    static void release(Group g) {
+        if (g.held() != null) try { g.held().channel().close(); } catch (IOException ignored) { /* closed */ }
     }
 
     private static volatile boolean recordAfterEnd;
@@ -200,7 +274,12 @@ public final class JobGroup {
     }
 
     /** A job begins in {@code project} when none of it runs in this program ({@link RulePaths#jobBegins}): it gets a group of its own. */
-    static void jobBegins(Path project) { ENDED.remove(key(project)); }
+    static void jobBegins(Path project) {
+        String k = key(project);
+        ENDED.remove(k);
+        LAST.remove(k);      // a new job has ended nothing yet: its end never says an earlier job's
+        STOPPED.remove(k);
+    }
 
     /** Why the job in {@code project} has no group, in words; null when it has one or has run no command. */
     public static String noGroup(Path project) { return NONE.get(key(project)); }
@@ -228,13 +307,23 @@ public final class JobGroup {
         String k = key(project);
         ENDED.add(k);
         Group g = GROUPS.remove(k);
+        boolean died = DIED.remove(k) != null;
+        Ended stopped = STOPPED.remove(k);
         Ended e;
         if (g != null) e = endGroup(g, k);
         else {
             String tag = TAGS.remove(k);
-            if (tag == null) return LAST.get(k);
-            e = endTagged(tag, NONE.getOrDefault(k, NO_SANDBOX));   // no NONE: the tag came from a launch with no sandbox
+            if (tag == null) {
+                if (!died && stopped == null) return LAST.get(k);   // this job's end said already (a second call), or nothing to say
+                // its group ended from outside, or by a cancel, and no other made since
+                e = died ? new Ended(0, List.of(), true, null, null, false, GONE) : stopped;
+                stopped = died ? stopped : null;
+            } else {
+                e = endTagged(tag, NONE.getOrDefault(k, NO_SANDBOX));   // no NONE: the tag came from a launch with no sandbox
+            }
         }
+        if (stopped != null) e = merged(stopped, e);   // what a cancel of the job ended, with what its end ended
+        if (died && e.gone() == null) e = new Ended(e.count(), e.names(), e.grouped(), e.noGroup(), e.failed(), e.groupsOnly(), GONE);
         LAST.put(k, e);
         if (e.any()) log.info("the job in {} ended {} process(es) still running at its end: {}", project, e.count(), String.join(", ", e.names()));
         return e;
@@ -251,18 +340,92 @@ public final class JobGroup {
     /** What the last end of the job in {@code project} found and ended; null when none ended yet. */
     public static Ended lastEnded(Path project) { return project == null ? null : LAST.get(key(project)); }
 
+    /**
+     * The sentence a job's end says when a group of the job was ended from outside CodeZaiku before it (a person's kill of its holder,
+     * the system's out-of-memory killer): nothing was looked for in that group.
+     */
+    static final String GONE = "the job's group was ended from outside CodeZaiku before the job's end, so the end did not look in it for what the "
+            + "job's commands left running; the system ends every process of a group when the group's first process goes.";
+
+    /**
+     * A group ended: when it is alive, what is in it is looked at (by the namespace this program holds), the group's first process is
+     * ended, which ends everything in it, and what that look saw and is still there is ended by number and start time; when its holder
+     * or its first process is gone, nothing is looked for ({@link #endDead}). The namespace is let go on every path.
+     */
     private static Ended endGroup(Group g, String k) {
-        Map<Long, Seen> inside = seen(g);
-        try { g.holder.getOutputStream().close(); } catch (IOException ignored) { /* closed: the holder ends the init */ }
-        signal(g.init, g.initStart, true);
-        long until = System.currentTimeMillis() + 3000;
-        while (System.currentTimeMillis() < until && (anyAlive(inside.values()) || same(g.init, g.initStart))) sleep(20);
-        try { if (!g.holder.waitFor(2, TimeUnit.SECONDS)) g.holder.destroyForcibly(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-        NetProxy.groupEnded(g.project, g.spec());
-        int left = 0;
-        for (Seen p : inside.values()) if (same(p.pid(), p.start()) && signal(p.pid(), p.start(), true)) left++;
-        if (left > 0) log.warn("{} process(es) of the job's group in {} were still there after its end, and were ended by their numbers", left, g.project);
-        return new Ended(inside.size(), named(inside.values().stream().map(Seen::name).toList()), true, null);
+        try {
+            if (!g.alive()) {
+                endDead(g);
+                return new Ended(0, List.of(), true, null, null, false, GONE);
+            }
+            Map<Long, Seen> inside = seen(g);
+            try { g.holder.getOutputStream().close(); } catch (IOException ignored) { /* closed: the holder ends the init */ }
+            signal(g.init, g.initStart, true);
+            long until = System.currentTimeMillis() + 3000;
+            while (System.currentTimeMillis() < until && (anyAlive(inside.values()) || same(g.init, g.initStart))) sleep(20);
+            try { if (!g.holder.waitFor(2, TimeUnit.SECONDS)) g.holder.destroyForcibly(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            NetProxy.groupEnded(g.project, g.spec());
+            int left = 0;
+            for (Seen p : inside.values()) if (same(p.pid(), p.start()) && signal(p.pid(), p.start(), true)) left++;
+            if (left > 0) log.warn("{} process(es) of the job's group in {} were still there after its end, and were ended by their numbers", left, g.project);
+            return new Ended(inside.size(), named(inside.values().stream().map(Seen::name).toList()), true, null);
+        } finally {
+            release(g);
+        }
+    }
+
+    /**
+     * A group whose holder or first process is gone: no look by its namespace. Its first process, if it still runs (known by number and
+     * start time), is ended, which ends everything in its namespace; the holder's input is closed and the holder ended; the namespace let go.
+     */
+    private static void endDead(Group g) {
+        try {
+            try { g.holder.getOutputStream().close(); } catch (IOException ignored) { /* closed */ }
+            signal(g.init, g.initStart, true);
+            try { if (!g.holder.waitFor(2, TimeUnit.SECONDS)) g.holder.destroyForcibly(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            NetProxy.groupEnded(g.project, g.spec());
+            log.info("the job's group in {} was ended from outside CodeZaiku (its holder or its first process was gone); nothing was looked for in it", g.project);
+        } finally {
+            release(g);
+        }
+    }
+
+    /**
+     * An ACP cancel: what the job in {@code project} runs in its group ends now (the group's first process ended, which ends everything
+     * in it), or, where it has no group, what carries its tag; the job goes on, and its next command makes a new group. Nothing of
+     * another job's is touched. What was ended; null when nothing was there.
+     */
+    public static synchronized Ended stop(Path project) {
+        String k = key(project);
+        Group g = GROUPS.remove(k);
+        String tag = TAGS.get(k);
+        Ended e = g != null ? endGroup(g, k) : tag == null ? null : endTagged(tag, NONE.getOrDefault(k, NO_SANDBOX));
+        if (e != null) STOPPED.merge(k, e, JobGroup::merged);   // said at the job's end
+        return e;
+    }
+
+    /** Two ends of one job said as one: how many and what, together; the later one's other words. */
+    static Ended merged(Ended earlier, Ended later) {
+        List<String> all = new ArrayList<>();
+        for (Ended x : List.of(earlier, later)) {
+            for (String n : x.names()) {
+                if (n.equals("…")) continue;
+                Matcher m = NAMED.matcher(n);
+                if (m.matches()) for (int i = Integer.parseInt(m.group(2)); i > 0; i--) all.add(m.group(1));
+                else all.add(n);
+            }
+        }
+        return new Ended(earlier.count() + later.count(), named(all), earlier.grouped() || later.grouped(), later.noGroup(),
+                later.failed() != null ? later.failed() : earlier.failed(), later.groupsOnly(), later.gone() != null ? later.gone() : earlier.gone());
+    }
+
+    /** A name as {@link #named} writes one seen more than once: "sleep (3)". */
+    private static final Pattern NAMED = Pattern.compile("^(.*) \\((\\d+)\\)$");
+
+    /** For tests: whether the job in {@code project} has a group now that is alive. */
+    public static boolean liveGroup(Path project) {
+        Group g = GROUPS.get(key(project));
+        return g != null && g.alive();
     }
 
     /**
@@ -276,12 +439,42 @@ public final class JobGroup {
         return out;
     }
 
-    /** As {@link #members}, each with its start time as the look saw it. */
+    /**
+     * As {@link #members}, each with its start time as the look saw it. A process is taken as the group's by its PID namespace only while
+     * this program holds that namespace ({@link Held}): each process's namespace compared with the held one's identity, never with a
+     * number remembered. Where it is not held, only between two readings that find the group's first process in that namespace, by its
+     * number and start time (a zombie counts: it still holds the namespace); otherwise the look is empty.
+     */
     static Map<Long, Seen> seen(Group g) {
+        LOOKS.incrementAndGet();
+        if (g.held() == null && !firstThere(g)) return new TreeMap<>();
+        Map<Long, Seen> out = look(g);
+        if (g.held() == null && !firstThere(g)) return new TreeMap<>();
+        return out;
+    }
+
+    /** Whether the group's first process, by its number and start time (a zombie too), is in the group's PID namespace now. */
+    static boolean firstThere(Group g) {
+        try {
+            return g.initStart != null && g.initStart.equals(startOf(g.init))
+                    && Files.readSymbolicLink(Path.of("/proc/" + g.init + "/ns/pid")).toString().equals("pid:[" + g.pidIno + "]")
+                    && g.initStart.equals(startOf(g.init));
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Whether the process {@code p} (its /proc folder) is in the group's PID namespace: by what is held, or by the number between two readings. */
+    private static boolean inGroup(Group g, Path p) throws IOException {
+        if (g.held() == null) return Files.readSymbolicLink(p.resolve("ns/pid")).toString().equals("pid:[" + g.pidIno + "]");
+        Map<String, Object> id = Files.readAttributes(p.resolve("ns/pid"), "unix:dev,ino");
+        return ((Number) id.get("dev")).longValue() == g.held().dev() && ((Number) id.get("ino")).longValue() == g.held().ino();
+    }
+
+    private static Map<Long, Seen> look(Group g) {
         Map<Long, Seen> out = new TreeMap<>();
         Map<Long, Long> parents = new LinkedHashMap<>();
         Map<Long, Seen> others = new LinkedHashMap<>();
-        String want = "pid:[" + g.pidIno + "]";
         try (DirectoryStream<Path> s = Files.newDirectoryStream(Path.of("/proc"))) {
             for (Path p : s) {
                 String n = p.getFileName().toString();
@@ -292,7 +485,7 @@ public final class JobGroup {
                 try {
                     String text = procText(p.resolve("stat"));
                     Seen one = seenOf(pid, text);
-                    if (Files.readSymbolicLink(p.resolve("ns/pid")).toString().equals(want)) out.put(pid, one);
+                    if (inGroup(g, p)) out.put(pid, one);
                     else { parents.put(pid, Long.parseLong(stat(text)[1])); others.put(pid, one); }
                 } catch (IOException | RuntimeException e) {
                     // gone, or not this account's
@@ -815,6 +1008,11 @@ public final class JobGroup {
     public static String line(Ended e) {
         if (e == null) return null;
         if (e.failed() != null) return "sandbox: " + e.failed();   // a look that failed is said, never a silent nothing
+        if (e.gone() != null) {   // a group ended from outside: what was ended since (a later group), then the sentence
+            String said = e.any() ? "sandbox: " + e.count() + " process" + (e.count() == 1 ? "" : "es") + " still running at the job's end "
+                    + (e.count() == 1 ? "was" : "were") + " ended with it: " + String.join(", ", e.names()) + ". " : "sandbox: ";
+            return said + (e.any() ? "T" : "t") + e.gone().substring(1);
+        }
         if (!e.grouped() && Sandbox.isMac() && !e.any()) return null;   // macOS: nothing ended, nothing said
         String said = e.any() ? "sandbox: " + e.count() + " process" + (e.count() == 1 ? "" : "es") + " still running at the job's end " + (e.count() == 1 ? "was" : "were")
                 + " ended with it: " + String.join(", ", e.names()) + "." : null;
@@ -827,6 +1025,7 @@ public final class JobGroup {
 
     /** Where the job had no group: why, and what that leaves, as a sentence; null where it had one. */
     public static String note(Ended e) {
+        if (e != null && e.gone() != null) return Character.toUpperCase(e.gone().charAt(0)) + e.gone().substring(1);
         if (e == null || e.grouped()) return null;
         if (Sandbox.isMac()) return e.groupsOnly() ? MAC_GROUP_NOTE : MAC_NOTE;
         return "This machine gives the job no group of its own (" + e.noGroup() + "), so a process a command left running that clears its environment, "
@@ -887,6 +1086,6 @@ public final class JobGroup {
     /** For tests: every group ended, every tag and refusal forgotten. */
     public static synchronized void forgetForTests() {
         endAll();
-        GROUPS.clear(); TAGS.clear(); NONE.clear(); LAST.clear(); ENDED.clear();
+        GROUPS.clear(); TAGS.clear(); NONE.clear(); LAST.clear(); ENDED.clear(); DIED.clear(); STOPPED.clear();
     }
 }

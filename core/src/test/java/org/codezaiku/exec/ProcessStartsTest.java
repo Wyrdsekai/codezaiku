@@ -59,8 +59,8 @@ class ProcessStartsTest {
                 "git config on the committer's file in ~/.codezaiku/sandbox and the person's global name and email: git found where no job writes, nothing of a project's read");
         outside("org.codezaiku.drive.aws.AwsCredentials", 1,
                 "the AWS command line for the person's profile's credentials (CODEZAIKU_AWS_CLI or aws), found where no job writes");
-        outside("org.codezaiku.exec.GitDirGuard", 5,
-                "git config on its own copies of the git settings, and its helper: python -I -S (no PYTHON* variable, no folder of the script's or the working folder's, no site) from a system path or found where no job writes, the helper CodeZaiku's own in ~/.codezaiku/sandbox");
+        outside("org.codezaiku.exec.GitDirGuard", 6,
+                "git config on its own copies of the git settings, and its helper: python -I -S (no PYTHON* variable, no folder of the script's or the working folder's, no site) from a system path or found where no job writes, the helper CodeZaiku's own in ~/.codezaiku/sandbox; the same helper's search for .git names at any depth, which opens nothing but folders");
         outside("org.codezaiku.exec.GitHubCli", 1,
                 "gh, found for the job where no job writes, in CodeZaiku's own empty folder, its prompts, pager, browser and update notices off");
         outside("org.codezaiku.exec.GitOutside", 10,

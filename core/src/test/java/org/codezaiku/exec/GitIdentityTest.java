@@ -1,5 +1,6 @@
 package org.codezaiku.exec;
 
+import org.codezaiku.ChildOutput;
 import org.codezaiku.Config;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -9,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -90,6 +92,53 @@ class GitIdentityTest {
         String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assertTrue(p.waitFor(60, TimeUnit.SECONDS));
         return out;
+    }
+
+    /**
+     * Round 10: a job's command leaves a named pipe at its home's {@code .config/git/config} (the home is kept between jobs), or makes
+     * {@code .config} itself a pipe. The next job's first command (a new program: what was written is forgotten) runs at once, in well
+     * under the ten seconds each of the identity's writes may take, with the person's identity: what stood there was taken away unopened.
+     */
+    @Test
+    void aPipeAnEarlierJobLeftInItsHomeHoldsNoLaterJobsFirstCommand() throws Exception {
+        setUp("[user]\n\tname = Test Person\n\temail = test@example.invalid\n");
+        Path runHome = Sandbox.folders(project).home();
+        for (String left : List.of(".config/git/config", ".config")) {
+            String made = sh("rm -rf -- \"$HOME/.config\"; mkdir -p -- \"$(dirname \"$HOME/" + left + "\")\"; mkfifo \"$HOME/" + left + "\" && echo left");
+            assertTrue(made.contains("left"), "the earlier job's command left a pipe at " + left + ": " + made);
+            assertFalse(Files.isRegularFile(runHome.resolve(left), LinkOption.NOFOLLOW_LINKS) || Files.isDirectory(runHome.resolve(left), LinkOption.NOFOLLOW_LINKS));
+            Sandbox.gitIdentityForTests();                                   // the next job: another program, nothing written yet
+            long t0 = System.nanoTime();
+            String next = ChildOutput.within(20_000, () -> sh("echo ran; echo name=$(git config user.name)"));
+            long took = (System.nanoTime() - t0) / 1_000_000;
+            assertTrue(took < 10_000, "the next job's first command, with a pipe left at " + left + ": " + took + " ms");
+            assertTrue(next.contains("ran") && next.contains("name=Test Person"), "it ran, with the person's identity: " + next);
+            assertTrue(Files.isRegularFile(runHome.resolve(".config/git/config"), LinkOption.NOFOLLOW_LINKS), "git's file is a plain file again");
+        }
+    }
+
+    /**
+     * A write of the identity that runs out of its time is not tried again in this program: every later command of every later job would
+     * wait the same time again. The first step here is a stand-in that never ends, held to one second.
+     */
+    @Test
+    void aWriteThatRunsOutOfTimeIsNotTriedAgainInThisProgram() throws Exception {
+        setUp("[user]\n\tname = Test Person\n\temail = test@example.invalid\n");
+        Sandbox.identityMillis = 1_000;
+        Sandbox.identityTidyForTests = "sleep 6174";
+        Path runHome = Sandbox.folders(project).home();
+        long t0 = System.nanoTime();
+        Sandbox.gitIdentity(project, runHome);
+        long first = (System.nanoTime() - t0) / 1_000_000;
+        assertTrue(first >= 900 && first < 5_000, "cut at its limit: " + first + " ms");
+        t0 = System.nanoTime();
+        Sandbox.gitIdentity(project, runHome);
+        long second = (System.nanoTime() - t0) / 1_000_000;
+        assertTrue(second < 300, "not tried again in this program: " + second + " ms");
+        Thread.sleep(300);
+        List<Long> left = new ArrayList<>();
+        ProcessHandle.allProcesses().forEach(h -> { if (h.info().commandLine().orElse("").endsWith("sleep 6174")) left.add(h.pid()); });
+        assertEquals(List.of(), left, "what it started was ended");
     }
 
     @Test

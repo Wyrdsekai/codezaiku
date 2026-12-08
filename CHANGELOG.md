@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.23
+
+What's new: a fix for a fault in 0.3.22 on Linux, where the end of a job could stop the processes of another program, and fixes to the check of a project's git settings. If you use 0.3.22 on Linux, update.
+
+### New
+
+- `run`'s document says when the check of a repository's git settings could not be made at a job's end, and what was done about it (`gitGuardEnd`).
+
+### Bug fixes
+
+- On Linux, when a job's group of processes was stopped from outside before the job ended (a cancel in an ACP client, a `pkill`, the system running out of memory), the job's next command or its end could stop the processes of another program of your account, such as another job's commands, another CodeZaiku or a rootless container, and count them as the job's. It no longer does. This fault was new in 0.3.22.
+- A cancel in an ACP client stopped every session's commands. It now stops only that session's, and a command that was stopped that way says why.
+- Sandbox: a named pipe a job's command left in the repository's `.git` folder, or in its own home, could stop that job's end or the next job's first command for good. Nothing left there holds CodeZaiku now.
+- Sandbox: when CodeZaiku could not check the repository's own git settings at a job's end, the job ended without saying so. It now puts back what they were when the job began and says so. If part cannot be put back, the next job does it and tells you.
+- Sandbox: a repository a job made deep in the project, or under `node_modules` or `build`, was not checked. It is now checked as one made at the top is.
+
 ## 0.3.22
 
 What's new: options on `run` for handing coding work over from another agent, `review` and `ask` as jobs, MCP tools that return a job as a task, a stronger sandbox, and bug fixes. If you use the sandbox of 0.3.20 or 0.3.21, update.

@@ -222,7 +222,9 @@ and the ones let through, are in `~/.codezaiku/sandbox/network/`.
 it back, after every other field, `git` included: a list of `{"path", "change", "copy"}`, such as `{"path": ".git/config",
 "change": "core.hookspath = .githooks (added): git will run the hooks in .githooks …", "copy": "<the changed version, kept
 under ~/.codezaiku/git-put-back/>"}`. The run went on; nothing of the run's commits, branches or tags is touched. A host that
-wants such a change kept applies it itself; see "What a job can leave in a repository" in SECURITY.md.
+wants such a change kept applies it itself; see "What a job can leave in a repository" in SECURITY.md. An entry with
+`"lastJob": true` was put back at the run's start, because the job before it here could not check its own end; the change
+may be that job's.
 
 **`gitFolder`** is present only when commands run in a sandbox and the workspace's `.git` is a file that names a folder outside
 the workspace which git's own structure does not show to be the workspace's: a linked worktree's folder whose `gitdir` names the
@@ -244,10 +246,32 @@ the tests, a watcher, a build daemon) and, when the job was stopped by a signal,
 project's tests run before the job ends, so a server a command left running for them is still there. `names` says what they were, each name once with how
 many, ten names at most. `grouped` is true when the job had a group of processes of its own, which
 ends everything in it; where it had none (macOS, a Linux that gives no user namespace, no sandbox), `grouped` is false and `note`
-says why and what that leaves. See "What a job's commands leave running" in SECURITY.md.
+says why and what that leaves. Where the job's group was ended from outside CodeZaiku before the job's end (a person's kill, the
+system running out of memory), `grouped` is true and `note` says that its end did not look in that group. See "What a job's
+commands leave running" in SECURITY.md.
 
 ```json
 "leftRunning": { "count": 2, "names": ["python3", "sleep"], "grouped": true }
+```
+
+**`gitGuardEnd`** is present only when the guard of the repository's own git settings could not make its last look at the run's
+end, or its search for repositories made during the run could not be whole, after `leftRunning`: `{"why", "putBack", "changed",
+"movedAside", "aside", "differs"}`. `putBack` is `"whole"` when everything the run began with was put back without reading what
+stood there, and `"part"` when some of it could not be (or a repository made during the run was found and not looked at, or the
+search stopped at its bound or met a folder it could not list); then `notPutBack` (`[{"path", "why"}]`, with `gitFolder` where a
+repository's `.git` is a file naming a folder elsewhere), `kept` (a folder holding what the run began with, or null) and `next`
+(what the next job here does) say what is left. `changed` lists what was put back,
+`movedAside` what was moved into the folder `aside`, which CodeZaiku made for it; `differs`, for each settings file put back,
+the settings in the moved version that differ from the run's start. A run whose first look could not be made ran its commands
+unguarded: then `putBack` is `"none"`, with `why` and `next`, and, where CodeZaiku had nothing from before to put back to,
+`runsPrograms`: every setting and hook there that makes git run a program. See "What a job can leave in a repository" in
+SECURITY.md.
+
+```json
+"gitGuardEnd": { "why": ".git/config was no longer the file it had looked at when it was opened (something was swapped in)",
+  "putBack": "whole", "changed": [".git/config"], "movedAside": [".git/hooks/pre-commit", ".git/config"],
+  "aside": "/home/user/proj/.git/codezaiku-put-aside-20261207-140212-5b9c0487",
+  "differs": { ".git/config": ["core.fsmonitor = /home/user/proj/.git/fsm.sh (added): git will run /home/user/proj/.git/fsm.sh whenever you run git status, git diff, git commit and most other git commands here"] } }
 ```
 
 **`git`** is present only when CodeZaiku pushed a branch or opened a pull request for the run, after `networkRefused` and
