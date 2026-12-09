@@ -240,25 +240,16 @@ public final class GitRemotes {
                     try (var o = p.getOutputStream()) { o.write(stdin.getBytes(StandardCharsets.UTF_8)); } catch (IOException e) { /* ended */ }
                 });
             }
-            StringBuilder err = new StringBuilder();
-            Thread e = Thread.ofVirtual().start(() -> {
-                try (InputStream in = p.getErrorStream()) { err.append(new String(in.readAllBytes(), StandardCharsets.UTF_8)); } catch (IOException x) { /* ended */ }
-            });
-            String out;
-            try (InputStream in = p.getInputStream()) { out = new String(in.readAllBytes(), StandardCharsets.UTF_8); }
-            if (!p.waitFor(seconds, TimeUnit.SECONDS)) {
-                p.descendants().forEach(ProcessHandle::destroyForcibly);
-                p.destroyForcibly();
-                e.join(2000);
-                return new Ran(-1, out, err + "\n(stopped after " + seconds + " s)");
+            // the limit from its start, both streams read on threads, what holds its output ended at the limit (ProgramOutput): a git
+            // that waits on a named pipe a job left in a repository it reads never holds this program past it
+            ProgramOutput.Read r = ProgramOutput.within(p, seconds * 1000L);
+            if (r.cutOff() && r.exit() < 0) {
+                if (Thread.currentThread().isInterrupted()) return new Ran(-1, r.text(), "interrupted");
+                return new Ran(-1, r.text(), r.err() + "\n(it did not answer within " + seconds + " s, and was ended)");
             }
-            e.join(5000);
-            return new Ran(p.exitValue(), out, err.toString());
+            return new Ran(r.exit(), r.text(), r.err());
         } catch (IOException x) {
             return new Ran(-1, "", x.getMessage() == null ? "could not start " + cmd.get(0) : x.getMessage());
-        } catch (InterruptedException x) {
-            Thread.currentThread().interrupt();
-            return new Ran(-1, "", "interrupted");
         }
     }
 

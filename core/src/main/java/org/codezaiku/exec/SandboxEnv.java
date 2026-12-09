@@ -4,6 +4,7 @@ import org.codezaiku.redact.Redactor;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.charset.StandardCharsets;
@@ -210,7 +211,10 @@ public final class SandboxEnv {
                 + "<nonProxyHosts>localhost|127.0.0.1</nonProxyHosts></proxy>\n"
                 + "  </proxies>\n</settings>\n";
         try {
-            if (Files.exists(f)) {
+            if (Files.exists(f, LinkOption.NOFOLLOW_LINKS)) {
+                // the commands' home is theirs to change: anything but a plain file there (a named pipe a command left, which a read would wait
+                // on for ever) is not read, and not written over
+                if (!Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS)) return;
                 String had = Files.readString(f);
                 if (!had.startsWith(MAVEN_MARK) || had.equals(text)) return;
             }

@@ -1,5 +1,6 @@
 package org.codezaiku.tools;
 
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,16 +57,12 @@ public final class SyntaxCheck {
 
         try {
             Process p = Sandbox.in(root).command(cmd).redirectErrorStream(true).start();
-            String out;
-            try (var in = p.getInputStream()) {
-                out = new String(in.readAllBytes());
-            }
-            if (!p.waitFor(15, TimeUnit.SECONDS)) {
-                p.destroyForcibly();
-                return "";
-            }
-            if (p.exitValue() == 0) return "";
-            String err = out.strip();
+            // fifteen seconds from its start, what holds its output ended past it (ProgramOutput): a checker that waits (on a file swapped
+            // for a named pipe after it was looked at, or a project's interpreter that hangs) is said, and the edit stands
+            ProgramOutput.Read r = ProgramOutput.within(p, 15_000);
+            if (r.cutOff()) return "\n(the syntax check of this file did not end within 15 seconds and was stopped, so it was not checked)";
+            if (r.exit() == 0) return "";
+            String err = r.text().strip();
             if (err.length() > 1500) err = err.substring(err.length() - 1500);
             return "\n⚠ SYNTAX ERROR — fix this before continuing:\n" + err;
         } catch (Exception e) {

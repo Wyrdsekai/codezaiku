@@ -50,6 +50,25 @@ class AcpCancelTest {
         assertEquals("true", r.get("bSaysWhy"), out);
     }
 
+    /**
+     * A second session's end in the folder, after the first session's cancel ended what the first had left: the second's own process is
+     * said as still running at the job's end, the first's as ended before it by a cancel. Until 0.3.24 both were said as "still running
+     * at the job's end", the second session's end naming a process it never ran and that had ended earlier.
+     */
+    @Test void aLaterSessionsEndSaysWhatACancelHadEndedApartFromItsOwn() throws Exception {
+        Map<String, String> r = System.getProperty("os.name").toLowerCase().contains("mac") ? onMac("laterSession") : Inside.run(tmp, AcpCancelInside.class, "laterSession");
+        String out = r.get("_out");
+        assertEquals("1", r.get("xLeftBeforeCancel"), out);
+        assertEquals("0", r.get("xLeftAfterCancel"), "the cancel ended what the cancelled prompt had left: " + out);
+        assertEquals("none", r.get("xEnd"), "the first prompt's end says nothing while another prompt of the folder runs: " + out);
+        assertEquals("1 [sleep]", r.get("yEnd"), "the later prompt's end ended its own process, and counts only that: " + out);
+        assertEquals("1 [sleep]", r.get("yByCancel"), "what the cancel had ended is kept apart: " + out);
+        // the two sentences, each in its own words (macOS puts its note on what an end cannot find between them)
+        assertTrue(r.get("yLine").startsWith("sandbox: 1 process still running at the job's end was ended with it: sleep."), out);
+        assertTrue(r.get("yLine").endsWith(" 1 process was ended before the job's end, when a prompt working in this folder was cancelled: sleep."), out);
+        assertEquals("0", r.get("left"), out);
+    }
+
     /** macOS: the program as it is, in a process of its own (no namespaces there, so nothing to keep it from). */
     Map<String, String> onMac(String which) throws Exception {
         Path home = Files.createDirectories(tmp.resolve("home-" + which)), work = Files.createDirectories(tmp.resolve("work-" + which));

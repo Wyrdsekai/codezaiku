@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.24
+
+What's new: after a job, CodeZaiku lists the git hook and settings files the job changed, and bug fixes.
+
+### New
+
+- After a job, CodeZaiku lists the files it changed that git runs or reads for you, such as a hook, the config of pre-commit or husky, or a script an alias runs. Read them before you run git. `run` gives the list as `gitTold`.
+
+### Bug fixes
+
+- Sandbox: a job could leave a program in a repository outside the project that a link in the project leads to, and your git then ran it.
+- `git pull` failed in a repository a job had cloned.
+- The check at a job's end could take up to a minute in a project on a slow or network disk.
+- A pipe a job left in `.git` could hang `ask`, `review`, the chat's diff, and push or fetch.
+- After a cancel in an ACP client, the job's end reported the processes the cancel had stopped as still running.
+
 ## 0.3.23
 
 What's new: a fix for a fault in 0.3.22 on Linux, where the end of a job could stop the processes of another program, and fixes to the check of a project's git settings. If you use 0.3.22 on Linux, update.

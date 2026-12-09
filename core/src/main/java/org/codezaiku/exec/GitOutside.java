@@ -235,16 +235,9 @@ public final class GitOutside {
     private static String gitInProject(Path project, List<String> cmd) throws IOException {
         ProcessBuilder pb = GitFolders.pinned(Sandbox.in(project).named("git (CodeZaiku, reading the project)"), project, cmd);
         pb.redirectError(ProcessBuilder.Redirect.DISCARD).redirectInput(ProcessBuilder.Redirect.from(new File(GitRemotes.nullFile())));
-        Process p = pb.start();
-        try {
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            if (!p.waitFor(60, TimeUnit.SECONDS)) { p.destroyForcibly(); return null; }
-            return p.exitValue() == 0 ? out : null;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            p.destroyForcibly();
-            return null;
-        }
+        // a minute from its start, what holds its output ended past it (ProgramOutput): a named pipe left at .git/HEAD holds no push
+        ProgramOutput.Read r = ProgramOutput.within(pb.start(), 60_000);
+        return !r.cutOff() && r.exit() == 0 ? r.text() : null;
     }
 
     // ── CodeZaiku's own repository ──────────────────────────────────────────────────────────────────────────────────
@@ -344,6 +337,12 @@ public final class GitOutside {
      * The commits the project's remote-tracking branches point at, read when the job begins through the sandboxed upload-pack: what
      * a push's question counts its commits against, out of the job's reach later. Empty when it cannot be read.
      */
+    /**
+     * How long the job's start may read the project's branches through the sandboxed upload-pack: a minute, which an ls-remote of a
+     * project ends well within; past it (a named pipe a job left in .git holds git) nothing is recorded, and a push says so. Tests shorten it.
+     */
+    static volatile int TRACKING_SECONDS = 60;
+
     static Map<String, String> trackingAtStart(Path project, Path gitDir) {
         Map<String, String> out = new LinkedHashMap<>();
         if (!Sandbox.commandsRun(project)) return out;
@@ -352,7 +351,7 @@ public final class GitOutside {
             try {
                 List<String> cmd = new ArrayList<>(List.of(GitRemotes.git(), "-c", "protocol.file.allow=always", "ls-remote", "--upload-pack=" + script,
                         "--end-of-options", GitRemotes.neutralDir().toString(), "refs/remotes/*", "refs/heads/*"));
-                GitRemotes.Ran r = GitRemotes.run(cmd, GitRemotes.neutralDir(), GitRemotes.quietEnv(), 60);
+                GitRemotes.Ran r = GitRemotes.run(cmd, GitRemotes.neutralDir(), GitRemotes.quietEnv(), TRACKING_SECONDS);
                 if (r.exit() != 0) return out;
                 for (String line : r.out().split("\n")) {
                     String[] w = line.strip().split("\t");
@@ -648,7 +647,10 @@ public final class GitOutside {
      * and nothing more of CodeZaiku's: the project's hooks and settings act there as on any of the job's commands. Null when it failed.
      */
     /** What the last fetch into a project printed when it failed: said to the model with the failure. */
-    private static volatile String lastInside = "";
+    static volatile String lastInside = "";   // read by a test
+
+    /** How long the fetch into the project may take from its start; tests shorten it. */
+    static volatile long INTO_MILLIS = 300_000;
 
     static String intoProject(Path project, GitRemotes.Record rec, Path bare, List<String> refspecs) {
         try {
@@ -658,15 +660,16 @@ public final class GitOutside {
             // on the git folders read at the start, with no hook of the project's (a reference-transaction hook included) and no file monitor
             ProcessBuilder pb = GitFolders.pinned(Sandbox.in(project).read(bare).named("git fetch (CodeZaiku, into the project)"), project, cmd).redirectErrorStream(true);
             pb.redirectInput(ProcessBuilder.Redirect.from(new File(GitRemotes.nullFile())));
-            Process p = pb.start();
-            String said = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            if (!p.waitFor(300, TimeUnit.SECONDS)) { p.destroyForcibly(); return null; }
-            if (p.exitValue() != 0) { lastInside = GitRemotes.clean(said, 1500); return null; }
+            // five minutes from its start, as the fetch out of the project has (fromProject); what holds its output ended past it (ProgramOutput)
+            ProgramOutput.Read r = ProgramOutput.within(pb.start(), INTO_MILLIS);
+            if (r.cutOff() && r.exit() < 0) {
+                lastInside = "git did not answer within " + INTO_MILLIS / 1000 + " seconds in the project, so its remote-tracking branch was not updated (something git reads "
+                        + "there, a named pipe left in .git perhaps, holds it)";
+                return null;
+            }
+            if (r.exit() != 0) { lastInside = GitRemotes.clean(r.text(), 1500); return null; }
             return "The project's remote-tracking branch is updated.";
         } catch (IOException e) {
-            return null;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
             return null;
         }
     }

@@ -5,6 +5,7 @@ import org.codezaiku.exec.Without;
 import org.codezaiku.Config;
 import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.RulePaths;
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.exec.Shell;
 import org.slf4j.Logger;
@@ -111,12 +112,11 @@ public final class ProjectEnv {
             try {
                 Process p = Sandbox.in(projectRoot).shell("python3 -m venv --system-site-packages " + quote(py.toString()) + " >/dev/null 2>&1 || python -m venv --system-site-packages "
                         + quote(py.toString()) + " >/dev/null 2>&1").redirectErrorStream(true).start();
-                p.getInputStream().readAllBytes();
-                if (!p.waitFor(180, TimeUnit.SECONDS)) p.destroyForcibly();
+                // three minutes from its start, what holds its output ended past it (ProgramOutput): a venv that waits is said, not waited for
+                if (ProgramOutput.within(p, 180_000).cutOff())
+                    log.warn("the Python virtual environment for {} was not made: python -m venv did not end within 180 seconds and was stopped", dir);
             } catch (IOException e) {
                 log.info("no Python virtual environment for {}: {}", dir, e.toString());
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
             }
             pyBin = pythonBin(py);
             log.info(pyBin != null ? "project environment for installs: {}" : "project environment {} has no Python part (no python3 with venv here)", dir);

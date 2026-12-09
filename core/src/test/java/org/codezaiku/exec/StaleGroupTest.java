@@ -94,15 +94,23 @@ class StaleGroupTest {
         }
     }
 
-    /** Round 12, B5 and D3: a prompt's end says what its own end or its own cancel ended, never an earlier prompt's. */
+    /**
+     * Round 12, B5 and D3: a prompt's end says what its own end ended and what its own cancel had ended, never an earlier prompt's. What
+     * the cancel ended is said in its own words: it was not "still running at the job's end".
+     */
     @Test void aJobsEndSaysWhatItsOwnEndAndItsCancelEndedAndNeverAnEarlierJobs() throws Exception {
         Map<String, String> r = inside(tmp, "stopLast");
         String out = r.get("_out");
         assertEquals("2 [sleep (2)]", r.get("first"), out);
         assertEquals("1 [sleep]", r.get("cancel"), out);
-        assertEquals("1 [sleep]", r.get("second"), "the cancelled prompt's end says what its cancel ended: " + out);
-        assertEquals("sandbox: 1 process still running at the job's end was ended with it: sleep.", r.get("secondLine"), out);
+        assertEquals("0 []", r.get("second"), "the cancelled prompt's end itself ended nothing: " + out);
+        assertEquals("1 [sleep]", r.get("secondByCancel"), "and says what its cancel had ended: " + out);
+        assertEquals("sandbox: 1 process was ended before the job's end, when a prompt working in this folder was cancelled: sleep.",
+                r.get("secondLine"), out);
         assertEquals("none", r.get("third"), "a prompt that ran nothing says nothing, not an earlier prompt's: " + out);
-        assertEquals("2 [sleep (2)]", r.get("fourth"), "what the cancel ended and what the end ended, together: " + out);
+        assertEquals("1 [sleep]", r.get("fourth"), "what the end ended: " + out);
+        assertEquals("1 [sleep]", r.get("fourthByCancel"), "and, apart from it, what the cancel had ended: " + out);
+        assertEquals("sandbox: 1 process still running at the job's end was ended with it: sleep. 1 process was ended before the job's end, "
+                + "when a prompt working in this folder was cancelled: sleep.", r.get("fourthLine"), out);
     }
 }

@@ -142,3 +142,5 @@ org.codezaiku.drive.DriveStaleConnectionTest
 org.codezaiku.acp.AcpCancelTest
 org.codezaiku.exec.GroupHeldTest
 org.codezaiku.exec.StaleGroupTest
+org.codezaiku.ProjectReadsTest
+org.codezaiku.exec.GitReadsTest

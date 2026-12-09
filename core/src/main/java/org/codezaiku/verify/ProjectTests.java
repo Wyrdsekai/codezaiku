@@ -8,6 +8,7 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import org.codezaiku.shape.ProjectFacts;
 import org.codezaiku.exec.Descent;
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.tools.ProjectEnv;
 
@@ -247,10 +248,11 @@ public final class ProjectTests {
             Process p = Sandbox.in(project).shell(prelude + "( " + command + " )")
                     .directory(new File(cwd))
                     .redirectErrorStream(true).start();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            boolean done = p.waitFor(waitMs, TimeUnit.MILLISECONDS);
-            if (!done) { p.descendants().forEach(ProcessHandle::destroyForcibly); p.destroyForcibly(); return new Sh(124, out); }
-            return new Sh(p.exitValue(), out);
+            // the limit from its start, its output read on a thread, what holds its output ended past it (ProgramOutput): a test that left
+            // a process holding the output (a server, a watcher) after `timeout` ended the command no longer holds the run
+            ProgramOutput.Read r = ProgramOutput.within(p, waitMs);
+            if (r.cutOff() && r.exit() < 0) return new Sh(124, r.text());
+            return new Sh(r.exit(), r.text());
         } catch (Exception e) {
             return new Sh(-1, "");
         }

@@ -95,15 +95,22 @@ public final class JobGroup {
      * left running; on the kill path, the command it cut short as well. {@code groupsOnly}: on macOS, a launch of the job was taken by its
      * process group ({@link #LEAD}: a perl without syscall, which cannot ask a session's members), so its end did not find what moved to
      * another group. {@code gone}: a sentence when a group of the job was ended from outside CodeZaiku before its end, so that nothing
-     * was looked for in it; null otherwise.
+     * was looked for in it; null otherwise. {@code byCancel}: what a cancel of a prompt in the folder had ended before the job's end
+     * ({@link #stop}), its count and names, and its own failed look if it had one; null when no cancel ended or met anything. It is not in {@code count} and {@code names},
+     * which hold what was still running at the end: a process a cancel ended earlier was not.
      */
-    public record Ended(int count, List<String> names, boolean grouped, String noGroup, String failed, boolean groupsOnly, String gone) {
+    public record Ended(int count, List<String> names, boolean grouped, String noGroup, String failed, boolean groupsOnly, String gone, Ended byCancel) {
+        public Ended(int count, List<String> names, boolean grouped, String noGroup, String failed, boolean groupsOnly, String gone) {
+            this(count, names, grouped, noGroup, failed, groupsOnly, gone, null);
+        }
         public Ended(int count, List<String> names, boolean grouped, String noGroup, String failed, boolean groupsOnly) {
             this(count, names, grouped, noGroup, failed, groupsOnly, null);
         }
         public Ended(int count, List<String> names, boolean grouped, String noGroup, String failed) { this(count, names, grouped, noGroup, failed, false); }
         public Ended(int count, List<String> names, boolean grouped, String noGroup) { this(count, names, grouped, noGroup, null); }
         public boolean any() { return count > 0; }
+        /** A cancel of a prompt in the folder ended something before the job's end. */
+        public boolean anyByCancel() { return byCancel != null && byCancel.count() > 0; }
     }
 
     /**
@@ -120,15 +127,22 @@ public final class JobGroup {
 
     /** What the job's end says when its look found the job's processes but could match the start of none of them. */
     static String unreadSentence(int n) {
-        return "the job's end found " + n + " process" + (n == 1 ? "" : "es") + " of its commands still running but could not read "
+        return END_FOUND + n + " process" + (n == 1 ? "" : "es") + OF_ITS + " but could not read "
                 + (n == 1 ? "its start time" : "their start times") + ", so it ended none of them; " + (n == 1 ? "it" : "they") + " may still be running.";
+    }
+
+    private static final String END_FOUND = "the job's end found ", OF_ITS = " of its commands still running";
+
+    /** {@link #unreadSentence} said of a cancel's look, which is not the job's end: for what a cancel could not end ({@link #withCancel}). */
+    static String ofACancel(String failed) {
+        return failed == null ? null : failed.replace(END_FOUND, "a cancel of a prompt in this folder found ").replace(OF_ITS, " of the job's commands still running");
     }
 
     private static final Map<String, Group> GROUPS = new ConcurrentHashMap<>();
     private static final Map<String, String> TAGS = new ConcurrentHashMap<>();
     private static final Map<String, String> NONE = new ConcurrentHashMap<>();
     private static final Map<String, Ended> LAST = new ConcurrentHashMap<>();
-    /** What an ACP cancel ended of each job ({@link #stop}): said at the job's end, with what that end ends. */
+    /** What an ACP cancel ended of each job ({@link #stop}): said at the job's end in its own words, beside what that end ends. */
     private static final Map<String, Ended> STOPPED = new ConcurrentHashMap<>();
     /** The jobs one of whose groups was ended from outside before their end ({@link #of}): their end says so. */
     private static final Map<String, Boolean> DIED = new ConcurrentHashMap<>();
@@ -315,17 +329,19 @@ public final class JobGroup {
             String tag = TAGS.remove(k);
             if (tag == null) {
                 if (!died && stopped == null) return LAST.get(k);   // this job's end said already (a second call), or nothing to say
-                // its group ended from outside, or by a cancel, and no other made since
-                e = died ? new Ended(0, List.of(), true, null, null, false, GONE) : stopped;
-                stopped = died ? stopped : null;
+                // its group ended from outside, or by a cancel, and no other made since: the end itself ended nothing
+                e = died ? new Ended(0, List.of(), true, null, null, false, GONE)
+                        : new Ended(0, List.of(), stopped.grouped(), stopped.noGroup(), null, stopped.groupsOnly());
             } else {
                 e = endTagged(tag, NONE.getOrDefault(k, NO_SANDBOX));   // no NONE: the tag came from a launch with no sandbox
             }
         }
-        if (stopped != null) e = merged(stopped, e);   // what a cancel of the job ended, with what its end ended
-        if (died && e.gone() == null) e = new Ended(e.count(), e.names(), e.grouped(), e.noGroup(), e.failed(), e.groupsOnly(), GONE);
+        if (stopped != null) e = withCancel(e, stopped);   // what a cancel of the job ended, beside what its end ended
+        if (died && e.gone() == null) e = new Ended(e.count(), e.names(), e.grouped(), e.noGroup(), e.failed(), e.groupsOnly(), GONE, e.byCancel());
         LAST.put(k, e);
         if (e.any()) log.info("the job in {} ended {} process(es) still running at its end: {}", project, e.count(), String.join(", ", e.names()));
+        if (e.anyByCancel()) log.info("a cancel of a prompt in {} had ended {} process(es) before the job's end: {}", project,
+                e.byCancel().count(), String.join(", ", e.byCancel().names()));
         return e;
     }
 
@@ -400,11 +416,23 @@ public final class JobGroup {
         Group g = GROUPS.remove(k);
         String tag = TAGS.get(k);
         Ended e = g != null ? endGroup(g, k) : tag == null ? null : endTagged(tag, NONE.getOrDefault(k, NO_SANDBOX));
-        if (e != null) STOPPED.merge(k, e, JobGroup::merged);   // said at the job's end
+        if (e != null) STOPPED.merge(k, e, JobGroup::merged);   // two cancels of one job are said as one, at the job's end
         return e;
     }
 
-    /** Two ends of one job said as one: how many and what, together; the later one's other words. */
+    /**
+     * A job's end with what a cancel had ended before it: the end's count, names and failed look stay its own (what was still running
+     * at the end), the cancel's count and names are kept beside them with the cancel's own failed look, said as the cancel's, and a
+     * group ended from outside that only the cancel met is still said.
+     */
+    static Ended withCancel(Ended end, Ended cancel) {
+        boolean said = cancel.any() || cancel.failed() != null;
+        return new Ended(end.count(), end.names(), end.grouped() || cancel.grouped(), end.noGroup(), end.failed(), end.groupsOnly(),
+                end.gone() != null ? end.gone() : cancel.gone(),
+                said ? new Ended(cancel.count(), cancel.names(), cancel.grouped(), cancel.noGroup(), ofACancel(cancel.failed())) : null);
+    }
+
+    /** Two cancels of one job said as one: how many and what, together; the later one's other words. */
     static Ended merged(Ended earlier, Ended later) {
         List<String> all = new ArrayList<>();
         for (Ended x : List.of(earlier, later)) {
@@ -1007,6 +1035,27 @@ public final class JobGroup {
      */
     public static String line(Ended e) {
         if (e == null) return null;
+        String end = endLine(e), cancelled = cancelled(e);
+        if (cancelled == null) return end;
+        return end == null ? "sandbox: " + cancelled : end + " " + capital(cancelled);
+    }
+
+    private static String capital(String sentence) { return Character.toUpperCase(sentence.charAt(0)) + sentence.substring(1); }
+
+    /**
+     * What a cancel of a prompt in the folder had ended before the job's end, as a sentence; null when it ended nothing. Said apart
+     * from what the end ended: a process a cancel ended was not "still running at the job's end".
+     */
+    static String cancelled(Ended e) {
+        if (e == null || e.byCancel() == null) return null;
+        Ended c = e.byCancel();
+        String ended = c.count() == 0 ? null : c.count() + " process" + (c.count() == 1 ? " was" : "es were")
+                + " ended before the job's end, when a prompt working in this folder was cancelled: " + String.join(", ", c.names()) + ".";
+        if (c.failed() == null) return ended;   // a cancel's look that failed is said as the cancel's, never as the end's
+        return ended == null ? c.failed() : ended + " " + capital(c.failed());
+    }
+
+    private static String endLine(Ended e) {
         if (e.failed() != null) return "sandbox: " + e.failed();   // a look that failed is said, never a silent nothing
         if (e.gone() != null) {   // a group ended from outside: what was ended since (a later group), then the sentence
             String said = e.any() ? "sandbox: " + e.count() + " process" + (e.count() == 1 ? "" : "es") + " still running at the job's end "

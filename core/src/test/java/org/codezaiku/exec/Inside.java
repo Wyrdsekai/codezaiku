@@ -58,7 +58,10 @@ public final class Inside {
      * {@code main}'s case {@code which}, run inside: its "RESULT name=value" lines by name, and its whole output as "_out". The program
      * is given the case, a home of its own, a folder of its own, and the test's own PID namespace, which it checks it is not in.
      */
-    public static Map<String, String> run(Path tmp, Class<?> main, String which) throws Exception {
+    public static Map<String, String> run(Path tmp, Class<?> main, String which) throws Exception { return run(tmp, main, which, 180); }
+
+    /** As {@link #run}, the program held to {@code seconds}. */
+    public static Map<String, String> run(Path tmp, Class<?> main, String which, int seconds) throws Exception {
         assumeTrue(canBeMade(), "skipped: no user and PID namespace of the test's own can be made here (unshare --user --pid), and this case frees a "
                 + "namespace's number, which must not be done where the machine's other programs could be given it");
         Path home = Files.createDirectories(tmp.resolve("home-" + which)), work = Files.createDirectories(tmp.resolve("work-" + which));
@@ -70,14 +73,58 @@ public final class Inside {
         ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
         pb.environment().put("CODEZAIKU_SANDBOX", "on");
         Process p = pb.start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertTrue(p.waitFor(180, TimeUnit.SECONDS), out);
+        String out = bounded(p, seconds);
         Map<String, String> r = new LinkedHashMap<>();
         for (String l : out.split("\n")) if (l.startsWith("RESULT ") && l.contains("=")) r.put(l.substring(7, l.indexOf('=')), l.substring(l.indexOf('=') + 1));
         assertTrue(out.contains("\nDONE") || out.startsWith("DONE"), "the inside program did not finish: " + out);
         assumeTrue(!r.containsKey("skip"), r.get("skip"));
         r.put("_out", out);
         return r;
+    }
+
+    /**
+     * {@code main}'s case {@code which}: inside a namespace of the test's own on Linux ({@link #run}); on macOS, which has none, as a program
+     * of its own (its {@code outer} "none"), the same lines read back.
+     */
+    public static Map<String, String> runHere(Path tmp, Class<?> main, String which) throws Exception { return runHere(tmp, main, which, 180); }
+
+    /** As {@link #runHere}, the program held to {@code seconds}. */
+    public static Map<String, String> runHere(Path tmp, Class<?> main, String which, int seconds) throws Exception {
+        if (!System.getProperty("os.name", "").toLowerCase().contains("mac")) return run(tmp, main, which, seconds);
+        Path home = Files.createDirectories(tmp.resolve("home-" + which)), work = Files.createDirectories(tmp.resolve("work-" + which));
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        List<String> cmd = new ArrayList<>(List.of(java, "-XX:-UsePerfData", "-Duser.home=" + home, "-cp", System.getProperty("java.class.path"), main.getName(),
+                which, home.toString(), work.toString(), "none"));
+        ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+        pb.environment().put("CODEZAIKU_SANDBOX", "on");
+        String out = bounded(pb.start(), seconds);
+        Map<String, String> r = new LinkedHashMap<>();
+        for (String l : out.split("\n")) if (l.startsWith("RESULT ") && l.contains("=")) r.put(l.substring(7, l.indexOf('=')), l.substring(l.indexOf('=') + 1));
+        assertTrue(out.contains("\nDONE") || out.startsWith("DONE"), "the program did not finish: " + out);
+        assumeTrue(!r.containsKey("skip"), r.get("skip"));
+        r.put("_out", out);
+        return r;
+    }
+
+    /**
+     * The output of a program a test started, read on a thread while it is waited for {@code seconds}: a case that hangs fails the test at
+     * that bound, not for good. Past it the program's own children are ended (the namespace's first process: with it, everything in the
+     * namespace), then the program, both by the test's own handles.
+     */
+    public static String bounded(Process p, int seconds) throws Exception {
+        StringBuffer out = new StringBuffer();
+        Thread reader = Thread.ofVirtual().start(() -> {
+            try (var in = p.getInputStream()) { out.append(new String(in.readAllBytes(), StandardCharsets.UTF_8)); } catch (Exception ignored) { /* ended */ }
+        });
+        if (!p.waitFor(seconds, TimeUnit.SECONDS)) {
+            p.children().forEach(ProcessHandle::destroyForcibly);
+            p.destroyForcibly();
+            p.waitFor(10, TimeUnit.SECONDS);
+            reader.join(5_000);
+            throw new AssertionError("the inside program did not end within " + seconds + " seconds, and was ended: " + out);
+        }
+        reader.join(10_000);
+        return out.toString();
     }
 
     /**

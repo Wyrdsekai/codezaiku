@@ -103,8 +103,8 @@ class FileActsByPathTest {
                 "a dump folder the person names in CODEZAIKU_BEDROCK_DUMP, for debugging");
         may("org.codezaiku.exec.Descent", 38,
                 "it is Descent itself: a settled folder held, a link's text read, a copy's file in CodeZaiku's own folder written or read as a stream (and its identity, to tell a copy onto the same file), and the same acts on the path where acts do not go by descent (no sandbox, or Windows: a copy onto the same file told by the path, a rename by the path)");
-        may("org.codezaiku.exec.GitDirGuard", 42,
-                "its copies and helpers in ~/.codezaiku, and its records in ~/.codezaiku/git-guard (what it left in each project, and the mark of settings it could not check), each written beside its name and moved into place; on the project's git places only looks with no link followed at the name, whose answer only decides whether its own link-refusing look runs again, and whether git's lock beside the settings still stands while it waits for it to be let go");
+        may("org.codezaiku.exec.GitDirGuard", 48,
+                "its copies and helpers in ~/.codezaiku, and its records in ~/.codezaiku/git-guard (what it left in each project, and the mark of settings it could not check, with the places its search could not reach), each written beside its name and moved into place; on the project's git places only looks with no link followed at the name, whose answer only decides whether its own link-refusing look runs again, whether git's lock beside the settings still stands while it waits for it to be let go, and, for a git folder in the project that a link leads to, whether its folder was there when the job began (its inode), which decides whether the end's look reads it as one made during the job; and, on the way along a path a person's git setting names, whether each step is a link, which decides only whether the line names the link (what is read is read by the helper, with no link followed)");
         may("org.codezaiku.exec.ProgramOutput", 4,
                 "/proc only, as links: which pipes a program it waits for holds at its output, and, once that program has ended with its output still held, which processes hold them, to end them");
         may("org.codezaiku.exec.GitFolders", 15,
@@ -125,8 +125,8 @@ class FileActsByPathTest {
                 "the walk that refuses a link inside a folder jobs write (no link followed), writeOwnFile (a new name renamed into place), and looks at /dev/shm and the person's sandbox.write folders");
         may("org.codezaiku.exec.Sandbox", 52,
                 "the job's own folders under ~/.codezaiku/envs and its temporary folder: looked at with no link followed, made, removed as themselves or written by rename; system programs, /proc, the jar, ~/.codezaiku/sandbox; a sandboxed command's working folder; whether the login shell's working folder was CodeZaiku's own empty one, and where on the PATH the profile made a shell finds the program that printed it (its name as the shell gives it; nothing is run or read there); whether the store of the Pythons uv installed for jobs, ~/.codezaiku/uv-python, is there, to give it for reading");
-        may("org.codezaiku.exec.SandboxEnv", 6,
-                "the person's toolchain homes looked at; the run's Maven link read as text; settings.xml only where acts do not go by descent, behind RulePaths.noLinkOnTheWay and writeOwnFile");
+        may("org.codezaiku.exec.SandboxEnv", 7,
+                "the person's toolchain homes looked at; the run's Maven link read as text; settings.xml only where acts do not go by descent, behind RulePaths.noLinkOnTheWay and writeOwnFile, and read only when it is a plain file (a named pipe a command left there is not opened)");
         may("org.codezaiku.exec.SandboxRules", 16,
                 "looks for the rules only: every path a rule names passes RulePaths.walk, which refuses a link inside a folder jobs write; the real paths of the roots");
         may("org.codezaiku.exec.Shell", 1,

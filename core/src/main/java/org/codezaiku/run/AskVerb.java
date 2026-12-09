@@ -162,9 +162,13 @@ public final class AskVerb {
         if (run != null && run.priced()) d.put("cost", Math.round(run.cost() * 10000) / 10000.0);
         var base = soFar ? null : s.before;
         List<String> changed = base == null || !base.available() ? null : WorkspaceFiles.changedSinceOrNull(s.workspace, base);
+        String why = changed == null && base != null && base.available() ? WorkspaceFiles.notRead() : null;
         ArrayNode files = d.putArray("files");
         if (changed != null) changed.forEach(files::add);
+        // git that did not answer within its limit (a named pipe a job left where git reads, perhaps) is said, never taken for no repository
         d.put("filesSource", soFar ? "so far: git's reading of the workspace is taken when the ask ends"
+                : base != null && base.unread() != null ? "no git reading of the workspace: " + base.unread() + " when the ask began"
+                : why != null ? "no git reading of the workspace: " + why + " when the ask ended"
                 : changed == null ? "no git reading of the workspace" : "git's reading of the workspace before and after");
         d.put("readOnly", s.readOnly != null ? s.readOnly : Sandbox.noneForAReadingJob("ask"));
         ObjectNode rules = s.rulesField();

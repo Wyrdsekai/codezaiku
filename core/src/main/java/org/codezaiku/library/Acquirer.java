@@ -15,6 +15,7 @@ import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 
 /**
@@ -169,9 +170,10 @@ public final class Acquirer {
     private static String sh(Path projectRoot, String command) {
         try {
             Process p = Sandbox.in(projectRoot).fixed().named("read a dependency's source (CodeZaiku's library)").shell(command).redirectErrorStream(true).start();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            p.waitFor(30, TimeUnit.SECONDS);
-            return out;
+            // half a minute from its start, what holds its output ended past it (ProgramOutput): an import that waits on a file of the
+            // project (a named pipe a job left) gives no source, as a dependency that cannot be found gives none
+            ProgramOutput.Read r = ProgramOutput.within(p, 30_000);
+            return r.cutOff() ? "" : r.text();
         } catch (Exception e) {
             return "";
         }

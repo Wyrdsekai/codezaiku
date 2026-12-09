@@ -223,8 +223,9 @@ it back, after every other field, `git` included: a list of `{"path", "change", 
 "change": "core.hookspath = .githooks (added): git will run the hooks in .githooks …", "copy": "<the changed version, kept
 under ~/.codezaiku/git-put-back/>"}`. The run went on; nothing of the run's commits, branches or tags is touched. A host that
 wants such a change kept applies it itself; see "What a job can leave in a repository" in SECURITY.md. An entry with
-`"lastJob": true` was put back at the run's start, because the job before it here could not check its own end; the change
-may be that job's.
+`"lastJob": true` was put back at the run's start, because the job before it here could not check its own end, or its search
+for repositories could not reach all of the workspace; the change may be that job's. An entry whose `path` is absolute lies
+outside the workspace, in a repository that a link or a `.git` file in the workspace leads git to.
 
 **`gitFolder`** is present only when commands run in a sandbox and the workspace's `.git` is a file that names a folder outside
 the workspace which git's own structure does not show to be the workspace's: a linked worktree's folder whose `gitdir` names the
@@ -255,11 +256,13 @@ commands leave running" in SECURITY.md.
 ```
 
 **`gitGuardEnd`** is present only when the guard of the repository's own git settings could not make its last look at the run's
-end, or its search for repositories made during the run could not be whole, after `leftRunning`: `{"why", "putBack", "changed",
+end, or its search for repositories made during the run could not be whole, or a link or a `.git` file in the workspace leads git
+to a repository outside it that was named and not put back, after `leftRunning`: `{"why", "putBack", "changed",
 "movedAside", "aside", "differs"}`. `putBack` is `"whole"` when everything the run began with was put back without reading what
 stood there, and `"part"` when some of it could not be (or a repository made during the run was found and not looked at, or the
 search stopped at its bound or met a folder it could not list); then `notPutBack` (`[{"path", "why"}]`, with `gitFolder` where a
-repository's `.git` is a file naming a folder elsewhere), `kept` (a folder holding what the run began with, or null) and `next`
+repository's `.git` is a file naming a folder elsewhere, and an entry for each link or `.git` file that leads git to a repository
+outside the workspace that was named and not put back), `kept` (a folder holding what the run began with, or null) and `next`
 (what the next job here does) say what is left. `changed` lists what was put back,
 `movedAside` what was moved into the folder `aside`, which CodeZaiku made for it; `differs`, for each settings file put back,
 the settings in the moved version that differ from the run's start. A run whose first look could not be made ran its commands
@@ -272,6 +275,47 @@ SECURITY.md.
   "putBack": "whole", "changed": [".git/config"], "movedAside": [".git/hooks/pre-commit", ".git/config"],
   "aside": "/home/user/proj/.git/codezaiku-put-aside-20261207-140212-5b9c0487",
   "differs": { ".git/config": ["core.fsmonitor = /home/user/proj/.git/fsm.sh (added): git will run /home/user/proj/.git/fsm.sh whenever you run git status, git diff, git commit and most other git commands here"] } }
+```
+
+**`gitTold`** is present only when the run's commands changed a file of the workspace (or of a folder they could write) that the
+repository's own git settings, or the person's, send git to: a hook in the folder git runs hooks from (the one `core.hooksPath`
+names, as husky's `.husky/_`, or a `.git/hooks` that is a link), a hook or the settings file `init.templateDir` gives each new
+repository, a settings file an `include.path` or `includeIf` names, a program a setting runs by its path (or the script a setting
+gives to a shell or an interpreter), and the files and folders of six hook frameworks (pre-commit, lefthook, husky 4, lint-staged,
+simple-git-hooks, overcommit) by the names each one's current version reads. These are the person's own files, so nothing was put
+back. It comes after `gitGuardEnd`, a list of entries with these fields:
+
+- `path`: the file, from the workspace's top, or its absolute path outside the workspace; by its real path when a link led there.
+- `kind`: one of `hook`, `hooks-file`, `hooks-folder`, `template-hook`, `template-settings`, `settings`, `program`,
+  `framework-config`, `framework-file`, `framework-folder`.
+- `change`: one of `changed`, `made`, `removed`, `made-executable`, `made-not-executable`, `now-a-link`, `now-a-folder`,
+  `now-a-file`, `now-something-else`, `now-used`, `cut`, `more`, `unread`. `now-used` is a file that a setting the run changed sends
+  git to only now. `cut` is a folder too large to compare whole. `more` stands for the files of a folder past the first 20 named.
+  `unread` is a place CodeZaiku could not read at the run's end (or its start), so what the run changed there is not known.
+- `target`: the link's target, for `made` and `now-a-link` when the file is a link.
+- `cutAt`: for `cut`, the entry where the comparison stopped; a change past it was not looked at.
+- `more`: for `more`, how many files of the folder the run changed, made or took away beyond the first 20.
+- `key`, `value`, `in`: what sends git there and the file it stands in: a setting's key as `git config --list` prints it (section and
+  name in lower case: `core.hookspath`, `include.path`, `init.templatedir`) and its value; `link` and the link's target for a
+  `.git/hooks` that is a link; `framework` and the framework's name for a framework's file (names joined with ", " when several
+  frameworks read one file), `in` then being the hook script that names it.
+- `tracked`: one of `tracked`, `untracked`, `ignored`, `git-folder`, `outside`.
+  How git stands to the file: `tracked` (in the repository's index), `ignored` (left out by the repository's own ignore rules, its
+  `.gitignore` files and `.git/info/exclude`), `untracked` (neither), in a git folder, or outside the workspace. Absent when git could
+  not be asked; the run's last lines then say why.
+- `active`: whether git uses the file now: a hook git runs (a regular file, executable, in the folder git runs hooks from), a
+  settings file git reads, a template's file git copies, a program that is there to be run, a framework's file that is there to be
+  read. Present on every entry where the question has an answer (not for a link, nor for a file a hook may run).
+- `what`: what git does with it now, in the words of the run's last lines ("your pre-commit hook: git will run it whenever you
+  commit here", "your pre-push hook: git no longer runs it whenever you push from here, because it is gone").
+- `settings`: for a settings file, each setting added, changed or removed, in the words of `gitPutBack`.
+
+See "What a job can leave in a repository" in SECURITY.md.
+
+```json
+"gitTold": [ { "path": ".githooks/pre-commit", "kind": "hook", "change": "changed", "key": "core.hookspath", "value": ".githooks",
+  "in": ".git/config", "tracked": "tracked", "active": true,
+  "what": "your pre-commit hook: git will run it whenever you commit here" } ]
 ```
 
 **`git`** is present only when CodeZaiku pushed a branch or opened a pull request for the run, after `networkRefused` and
@@ -748,6 +792,7 @@ them. A cited path is named by the file's own spelling (on a file system that fo
 found nowhere in the named file, in a file that is not there, outside the project, not a plain file, not text, too large, not read in
 time, or not placed in time, is no citation: it is in `unplaced` with `why` saying which, and the answer's number for it reads "(not
 found)".
+A citation's `tracked` says whether git tracks the file: `true`, `false`, or `null` when git did not answer within 30 seconds.
 `--rules`, `--without`, `--max-usd`, `--model`, `--task-id`, `--max-turns`, `--status-file`, `-C` hold as they do for `run`.
 
 Its `status` is `answered` (exit `0`: an answer was given; it is not verified), `incomplete` (exit `2`: none was, out of turns, at the

@@ -611,8 +611,10 @@ folder under `.git/modules/` and in a repository a job makes in a folder of the 
 After every command of a job, and every few seconds while one runs, CodeZaiku compares those places with what they were
 when the job began and puts back what changed. It keeps what git itself writes in ordinary work: a branch's upstream
 (`branch.<name>.remote` naming one of the repository's remotes, and `.merge`), `info/refs`, a new worktree's own folder,
-and in a repository the job makes, what `git init` writes. Commits, branches, tags, the index and the logs are the
-job's and are never put back.
+and in a repository the job makes, what `git init`, `git clone`, `git submodule add` and `git worktree add` write there:
+its remote and fetch line, its branch's upstream, a submodule's working folder. So a repository a job was asked to clone
+keeps its origin, and `git pull` works in it. Commits, branches, tags, the index and the logs are the job's and are never
+put back.
 
 - Nothing put back is lost. CodeZaiku cannot tell who changed a file, so the changed version is kept in
   `~/.codezaiku/git-put-back/` and named: in the command's result, in the job's last lines and in `gitPutBack` in the
@@ -652,12 +654,53 @@ job's and are never put back.
 - At a job's start and at its end every folder of the project is searched for `.git` names, at any depth, `node_modules` and
   `build` too: only names are listed and nothing is opened (55,000 folders take about a fifth of a second). A repository the
   job made anywhere in the project is put back as one made in its top folders is: its hooks and the settings git does not write
-  itself are put back to what `git init` writes, and said. At an end that cannot look it is named, with the folder you run git
-  in and, where its `.git` is a file, the git folder that file names; the next job puts it back.
+  itself are put back to what `git init` writes, and said. Where something was put back from it, the lines say it is a
+  repository the job made and give the one command that puts the job's version back. At an end that cannot look it is named,
+  with the folder you run git in and, where its `.git` is a file, the git folder that file names; the next job puts it back.
+- The search stops after 200,000 folders or 5 seconds, whichever comes first (a slow file system, a network share or WSL's
+  `/mnt/c`, reaches the time first), and the lines say where it stopped. The end searches every folder that was there when
+  the job began before any the job made, so a job that makes folders in bulk cannot keep it from a repository made where the
+  project already was. Where the end stops in folders the job made, the lines say the job made the difference, and under
+  which folders.
+- The search also notes every link in the project, without following it (a link is read, never opened). The end then works
+  out where your git ends up when you stand in each link and at each `.git` file: git goes by the real path, so the
+  repository is the one found from the link's target upward. A repository outside the project found that way is handled by
+  where it lies:
+  - in a folder the job's commands could write, reached already at the job's start (a link you made into a cache): it is
+    read at the start, and what the job changed in it is put back at the end and said;
+  - in a folder that is the job's own (its temporary folder, and the project's folder under `~/.codezaiku/envs`, which holds
+    the job's home and cache), reached only at the end: it is a repository the job made, and what in it differs from what git
+    itself writes is put back and said, with its versions kept;
+  - in another folder the job's commands could write (`sandbox.write`, a cache you chose), reached only at the end:
+    CodeZaiku cannot tell what the job changed there, so it takes nothing away and lists each of its settings and hooks that
+    makes git run a program;
+  - anywhere else, reached through a link or `.git` file made or changed during the job: named, with its hooks. The job's
+    commands could not write it, so git there runs what its owner put there.
+
+  Working out where the links lead stops after 20,000 of them or 5 seconds, and says where.
 - When the end cannot put everything back (a folder the job made unwritable, a repository the job made), the job's last lines
   say what to look at before you run git here, and the settings are recorded as not checked. The next job here does not take
   what it finds as yours: it puts back what the last job began with, keeps the versions it found in
   `~/.codezaiku/git-put-back/`, and says so in its first lines. To keep one, copy it back after that job.
+- When the end's search could not reach part of the project (a folder the job made unreadable, folders past the search's
+  bound), the places are recorded with the repositories CodeZaiku had seen. The next job takes no other repository it finds
+  as yours: it puts back what in it differs from what git itself writes, and says so in its first lines.
+- Files your own git settings send git to are your files, so a job's changes to them stay. CodeZaiku tells of the files git
+  itself runs or reads by its settings: the hooks git runs (from the folder `core.hooksPath` names, as husky's `.husky/_`, or from
+  a `.git/hooks` that is a link), the hooks and the settings file `init.templateDir` gives each repository you make, a settings file
+  an `include.path` names, and a program a setting runs by its path or the script it gives to a shell or an interpreter. It tells
+  of the configuration files of six hook frameworks, by the names each one's current version reads, when a hook script is the
+  framework's own or names its command: pre-commit's `.pre-commit-config.yaml` (or the file its own hook names with
+  `--config`); lefthook's `lefthook`, `.lefthook` and `.config/lefthook` files and their `-local` forms, in each of their five
+  formats, and its script folders `.lefthook/<hook>` and `.lefthook-local/<hook>`; husky 4's `package.json` section, `.huskyrc`
+  and `husky.config` files, from the package folder its hook changes into up to the repository's top; lint-staged's
+  `package.json` and `package.yaml` sections, `.lintstagedrc` and `lint-staged.config` files, at any depth; simple-git-hooks'
+  `package.json` section and `simple-git-hooks` files; overcommit's `.overcommit.yml`, `.local-overcommit.yml` and its plugin
+  folder `.git-hooks`. The job's last lines name each one it changed, with what git does with it now and whether git tracks it,
+  and `run`'s document lists them in `gitTold`: read them before you run git here.
+- When your own git held git's lock on the settings at the job's end and writes a setting of yours under it (`user.name`),
+  that setting is kept: it is not what the job wrote, and it arrived after the job's commands had ended. A setting that makes
+  git run a program is put back whoever wrote it.
 - A job whose first look cannot be made runs its commands unguarded and says so; the next job here puts back what CodeZaiku
   last left. Where CodeZaiku has never left anything here, there is nothing to put back to, and nothing is taken away: the
   job's end and the next job's first lines list every setting and hook there that makes git run a program, with when git runs
@@ -670,9 +713,33 @@ What this leaves:
 - Between two runs of CodeZaiku nothing watches. On Linux nothing a job's commands left running outlives the job (see
   "What a job's commands leave running"); where no group can be made, a program a job left running (a build daemon) is
   still sandboxed but can write then. The next job's first lines say what changed since CodeZaiku last worked here.
-- The search for repositories lists 200,000 folders at most. In a project larger than that, and in a folder a job's command
-  made unreadable, a repository the job made may not be looked at; the job's last lines say so. git, or a prompt that shows
-  git's state, in such a folder may run a program the job put there.
+- The search for repositories stops at 200,000 folders or 5 seconds. In a project larger than that, a repository a job made
+  past where the search stops is not looked at; in a folder a job's command made unreadable, not until a later job can list
+  it. The job's last lines say so and where. Until then git, or a prompt that shows git's state, in such a folder may run a
+  program the job put there.
+- A bare repository (a git folder with no `.git` name) that a job makes in a folder a look's walk leaves out (`build`,
+  `node_modules`) is not looked at, unless a link in the project leads to it: then one the job made is put back as any
+  repository it made, and one that was there before the job is named. git uses a bare repository only when you push or fetch
+  into it, or work inside it.
+- Outside the project, CodeZaiku looks only at the repositories a link or a `.git` file in the project leads to, and only at
+  the job's end, not after each command. A repository a job makes in its own folders that nothing in the project leads to is
+  not looked at: git reaches it only if you go there.
+- The files your settings send git to are followed to three levels of included settings files, and through a link to where
+  it leads when that is in the project or a folder the job's commands could write. A folder is compared up to 1,000 entries and 8
+  folders deep, and the job's last lines say where a larger one was cut; they name the first 20 files a job changed in one folder
+  and count the rest. What a hook script or a shell command runs beyond the files above is the project's own code, which the job
+  was asked to change: read it in the job's changes. That is what a hook script itself runs (a script beside it, a tool on PATH),
+  a file an option names in a hand-written hook (`pre-commit run --config x`), the text of a shell command a setting runs
+  (`sh -c '…'`, an alias's shell function), lefthook's `extends`, `remotes` and `LEFTHOOK_CONFIG`, lefthook's script folders and
+  overcommit's plugin folder when a setting renames them (`source_dir`, `plugin_directory`), and a framework not in the list
+  above. `core.attributesFile` and `core.excludesFile` are not followed: an excludes file runs nothing, and an attributes file can
+  only name a filter, diff or merge driver, which runs only if your settings define it, and those settings are followed.
+- Finding the repository above a link's target, CodeZaiku stays on the target's file system, as git does by default. If your
+  environment sets `GIT_DISCOVERY_ACROSS_FILESYSTEM`, your git may find a repository above a mount point that CodeZaiku did
+  not look at.
+- In your own repository, `git submodule add` and `git remote add` run by a job write the submodule's and the remote's
+  address into the settings. Those are put back and said, with their versions kept; the submodule's own folder and
+  `.gitmodules` stay, and `git submodule init` sets the submodule up again.
 - `refs/replace/` changes what `git log` shows for a commit. It is a ref, so it is the job's like any branch.
 - The project's remotes and your identity are read when the job begins; nothing of CodeZaiku's reads the changed state
   outside the sandbox.

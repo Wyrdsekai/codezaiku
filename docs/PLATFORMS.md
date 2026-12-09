@@ -27,6 +27,42 @@ server, all runs the same day:
 The macOS run reached the model server through an ssh tunnel to `127.0.0.1`. The Debian package was
 installed and run on a second Linux machine before publishing.
 
+### Acceptance run for 0.3.23 (2026-12-08)
+
+The same 28-check pass, run on the 0.3.23 tarballs the day they were built:
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 28 | 0 | 0 | a 27B on another machine on the LAN |
+| macOS arm64 | 28 | 0 | 0 | the one `codezaiku model serve install` set up on the Mac itself: a 9B on Metal |
+| Windows 11 native | 13 | 0 | 0 | its own PowerShell pass, with fewer checks, on the release installed by `install.ps1` |
+| WSL2 | not re-run | | | |
+
+The Debian package installed, ran, and was removed and purged cleanly in a fresh Ubuntu 24.04 container.
+The Linux build with its own Java runtime ran in a Debian container that has no Java, and the tarball checked
+against its `SHA256SUMS` and ran on a second Linux machine. The whole suite of the exported tree (1,671 tests)
+passed on Java 25 and Java 21 on Linux and on the Mac, and the npm launcher's tests passed against the built
+release. The release build's `codezaiku model serve check` found each model file at its pinned revision.
+The tests the public CI runs (`./gradlew :core:test -Ptier=one`) ran under a trace of every program they
+start: none. After the release, the install one-liner in a fresh Ubuntu 24.04 container with no Java
+installed 0.3.23.
+
+As for 0.3.22, the ops verbs ran on a real second machine over `ssh://`, against a small stack made for the
+check: a stopped cache was found and a fix proposed but not applied; a cache that refused its service's
+password was fixed at the guarded level, with the restart of the cache applied, a restart of the service
+refused as outside the fault's scope, and the result verified.
+
+New in this release's checks:
+
+- Linux, the fault this release fixes: a job's group of processes is ended from outside (as a cancel in an
+  ACP client or a kill does), and a second job or another program of the same account starts right after;
+  and an ACP server with two sessions, of which one is cancelled. Each case runs inside a user and PID
+  namespace of the test's own, so that it can reach nothing else on the machine.
+
+Not run for this release: WSL2, a hosted model on any platform, the Mac's suite with a perl that has no
+`syscall` first on the PATH, real jobs with a local model on the Mac, and stopping a chat turn with an
+interrupt on the Mac, on Windows or with a hosted model.
+
 ### Acceptance run for 0.3.22 (2026-12-07)
 
 The same 28-check pass, run on the 0.3.22 tarballs the day they were built:

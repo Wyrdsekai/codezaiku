@@ -3,6 +3,7 @@ package org.codezaiku.review;
 import org.codezaiku.Config;
 import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.GitFolders;
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.redact.Redactor;
 
@@ -52,6 +53,23 @@ public final class WorkingTreeChange {
 
     /** The diff to send, and what was left out of it. */
     public record Collected(String diff, List<LeftOut> leftOut) { }
+
+    /**
+     * How long each git command of a collection may take from its start: a minute, which the diff of a large working tree on a slow
+     * disk ends well within, and which a git waiting on a named pipe a job left where git reads (.git/HEAD, .gitignore) never ends.
+     */
+    public static volatile long GIT_MILLIS = 60_000;   // tests shorten it
+
+    /** The change could not be read: git did not answer within {@link #GIT_MILLIS}. The message is the sentence a person reads. */
+    public static final class NotRead extends RuntimeException {
+        NotRead(String message) { super(message); }
+    }
+
+    /** The sentence of a change that could not be read. */
+    private static NotRead notRead() {
+        return new NotRead("the change in the working tree could not be read: git did not answer within " + GIT_MILLIS / 1000 + " seconds (something git "
+                + "reads there, a named pipe a job left in .git perhaps, holds it), so nothing was reviewed");
+    }
 
     /**
      * The limits, in bytes of one file, files, and characters of the whole diff. The shipped figures and why:
@@ -207,24 +225,22 @@ public final class WorkingTreeChange {
         try {
             Process proc = GitFolders.pinned(Sandbox.in(base), base, prefixed(cmd)).redirectErrorStream(false).start();
             proc.getOutputStream().close();
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) {
-                    if (line.startsWith("diff --git ")) {
-                        flush.run();
-                        name[0] = headerName(line);
-                    }
-                    open[0] = true;
-                    if (dropped[0]) continue;
-                    section.append(line).append('\n');
-                    // a part larger than one file's may be (a file that grew after its size was read): not kept, and named
-                    if (section.length() > 2 * limits.fileBytes() + 4096) { dropped[0] = true; section.setLength(0); }
+            // read a line at a time as it comes, within the limit from its start (ProgramOutput): no line is handed on after it returns
+            ProgramOutput.Read r = ProgramOutput.lines(proc, GIT_MILLIS, line -> {
+                if (line.startsWith("diff --git ")) {
+                    flush.run();
+                    name[0] = headerName(line);
                 }
-            }
+                open[0] = true;
+                if (dropped[0]) return;
+                section.append(line).append('\n');
+                // a part larger than one file's may be (a file that grew after its size was read): not kept, and named
+                if (section.length() > 2 * limits.fileBytes() + 4096) { dropped[0] = true; section.setLength(0); }
+            });
+            if (r.cutOff()) throw notRead();
             flush.run();
-            proc.waitFor();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        } catch (NotRead e) {
+            throw e;
         } catch (Exception e) {
             // as a git command that gives nothing: the tracked part is empty
         }
@@ -254,18 +270,17 @@ public final class WorkingTreeChange {
             }, "review-blob-sizes");
             feed.setDaemon(true);
             feed.start();
-            String text;
-            try (InputStream o = proc.getInputStream()) { text = new String(o.readAllBytes(), StandardCharsets.UTF_8); }
-            proc.waitFor();
-            String[] lines = text.split("\n");
+            ProgramOutput.Read r = ProgramOutput.within(proc, GIT_MILLIS);   // the limit from its start (ProgramOutput)
+            if (r.cutOff()) throw notRead();
+            String[] lines = r.text().split("\n");
             for (int i = 0; i < lines.length && i < order.size(); i++) {
                 String[] w = lines[i].strip().split(" ");
                 if (w.length == 3) {
                     try { out.put(order.get(i), Long.parseLong(w[2])); } catch (NumberFormatException ignored) { }
                 }
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        } catch (NotRead e) {
+            throw e;
         } catch (Exception ignored) { }
         return out;
     }
@@ -419,17 +434,16 @@ public final class WorkingTreeChange {
             }, "review-check-attr");
             feed.setDaemon(true);
             feed.start();
-            String text;
-            try (InputStream o = proc.getInputStream()) { text = new String(o.readAllBytes(), StandardCharsets.UTF_8); }
-            proc.waitFor();
-            List<String> f = split0(text);
+            ProgramOutput.Read r = ProgramOutput.within(proc, GIT_MILLIS);   // the limit from its start (ProgramOutput)
+            if (r.cutOff()) throw notRead();
+            List<String> f = split0(r.text());
             // <path> NUL <attribute> NUL <value> NUL, for each path and attribute
             for (int i = 0; i + 2 < f.size(); i += 3) {
                 String attr = f.get(i + 1), value = f.get(i + 2);
                 if (attr.equals("diff") && value.equals("unset") || attr.equals("binary") && value.equals("set")) out.add(f.get(i));
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        } catch (NotRead e) {
+            throw e;
         } catch (Exception ignored) {
             // no attributes read: every file is judged by its bytes, as before
         }
@@ -493,17 +507,16 @@ public final class WorkingTreeChange {
         return cmd;
     }
 
-    /** A git command's output in {@code base}, sandboxed; empty when it gives none. */
+    /** A git command's output in {@code base}, sandboxed; empty when it gives none; {@link NotRead} when it did not answer in time. */
     private static String git(Path base, String... args) {
         try {
             Process p = GitFolders.pinned(Sandbox.in(base), base, prefixed(List.of(args))).redirectErrorStream(false).start();
             p.getOutputStream().close();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            p.waitFor();
-            return out;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return "";
+            ProgramOutput.Read r = ProgramOutput.within(p, GIT_MILLIS);   // the limit from its start (ProgramOutput)
+            if (r.cutOff()) throw notRead();
+            return r.text();
+        } catch (NotRead e) {
+            throw e;
         } catch (Exception e) {
             return "";
         }

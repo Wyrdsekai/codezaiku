@@ -38,7 +38,8 @@ public final class AnswerTool implements Tool {
     public static final String NAME = "answer";
 
     /** A citation placed: its number, the file, the lines it was found at, the code as the file has it there (redacted), whether git tracks the file. */
-    public record Citation(int n, String file, int startLine, int endLine, String snippet, boolean tracked, List<Integer> alsoAt) { }
+    /** {@code tracked}: whether git tracks the file; null when git could not say within its limit. */
+    public record Citation(int n, String file, int startLine, int endLine, String snippet, Boolean tracked, List<Integer> alsoAt) { }
 
     /** A citation that could not be placed, and why. */
     public record Unplaced(int n, String file, String quote, String why) { }
@@ -170,7 +171,7 @@ public final class AnswerTool implements Tool {
         }
         Set<String> files = new LinkedHashSet<>();
         for (int n : chosen.keySet()) files.add(given.get(n - 1)[0]);
-        Set<String> isTracked = files.isEmpty() ? Set.of() : tracked.apply(files);
+        Set<String> isTracked = files.isEmpty() ? Set.of() : tracked.apply(files);   // null: git could not say within its limit
 
         List<Citation> citations = new ArrayList<>();
         List<Unplaced> unplaced = new ArrayList<>();
@@ -181,7 +182,7 @@ public final class AnswerTool implements Tool {
             List<Integer> also = new ArrayList<>();
             for (QuoteInFile.Place other : places.get(n)) if (!other.equals(p)) also.add(other.startLine());
             // placed on, and cut from, the one redacted text that keeps the file's lines
-            citations.add(new Citation(n, file, p.startLine(), p.endLine(), lines(contents.get(n), p), isTracked.contains(file), also));
+            citations.add(new Citation(n, file, p.startLine(), p.endLine(), lines(contents.get(n), p), isTracked == null ? null : isTracked.contains(file), also));
         }
         Answer a = new Answer(marked(text, citations, unplaced), List.copyOf(citations), List.copyOf(unplaced));
         answer = a;

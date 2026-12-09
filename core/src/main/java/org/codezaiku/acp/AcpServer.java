@@ -384,7 +384,12 @@ public final class AcpServer {
             sessionUpdate(s.id, u);
         }
 
-        List<String> fromGit = WorkspaceFiles.changedSince(s.cwd, before);
+        List<String> fromGit = WorkspaceFiles.changedSinceOrNull(s.cwd, before);
+        String why = WorkspaceFiles.notRead();   // git that did not answer within its limit, at the start or now: said, never "no change"
+        String unread = before.unread() != null ? before.unread() + " when the prompt began, so its files are the ones its own tools wrote"
+                : before.available() && fromGit == null ? (why != null ? why : "git could not be read") + " at the end of the prompt, so its files are the ones its own tools wrote"
+                : null;
+        if (fromGit == null) fromGit = List.of();
         List<String> files = WorkspaceFiles.merge(t == null ? List.of() : t.files(), fromGit);
         // Same oracle as the CLI, on the same final state, so both surfaces report one truth.
         var verdict = ProjectTests.verdict(s.cwd);
@@ -392,6 +397,7 @@ public final class AcpServer {
                 .files(files)
                 .filesExcluded(WorkspaceFiles.lastExcludedCount())
                 .fileProvenance(t != null && t.filesComplete(), before.available())
+                .filesUnread(unread, t != null && t.filesComplete())
                 .turns(t == null ? null : t.result().turns())
                 .summary(summary)
                 .interrupted(cancelled)

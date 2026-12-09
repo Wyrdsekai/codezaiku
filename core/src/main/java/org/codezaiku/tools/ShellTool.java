@@ -317,7 +317,9 @@ public final class ShellTool implements Tool {
         Path root = new PathScope(project).root();   // as a command's scope has it: its real path
         for (Map.Entry<Process, Path> e : List.copyOf(RUNNING.entrySet())) {
             if (!e.getValue().equals(root)) continue;
-            CANCELLED.add(e.getKey());   // its result says why it ended (another session's prompt in the folder may be the one cancelled)
+            // its result says why it ended (another session's prompt in the folder may be the one cancelled); one that has ended by
+            // itself already, with its result not yet written, was not ended by the cancel and is not marked
+            if (e.getKey().isAlive()) CANCELLED.add(e.getKey());
             end(e.getKey());
         }
     }
@@ -328,6 +330,14 @@ public final class ShellTool implements Tool {
     /** What a command ended by a cancel says, for the model and the person. */
     static final String CANCELLED_NOTE = "\n[note: this command was ended because a prompt working in this folder was cancelled, this one or another "
             + "session's; run it again if it is still needed.]";
+
+    /**
+     * The cancel's note for a command's result: only for one the cancel marked while it still ran, and never beside exit 0, which no
+     * command that was ended shows (one that ended by itself in the moment between the mark and its end can).
+     */
+    static String cancelledNote(boolean marked, int exit) {
+        return marked && exit != 0 ? CANCELLED_NOTE : "";
+    }
 
     private static void end(Process p) {
         try { p.descendants().forEach(ProcessHandle::destroyForcibly); p.destroyForcibly(); } catch (RuntimeException ignored) { }
@@ -397,7 +407,7 @@ public final class ShellTool implements Tool {
                     ? "  [ran in " + ContainerExec.workdir() + " inside the container — every command starts there; cd does not persist]\n"
                     : "  [ran in project root " + scope.root() + " — every command starts there; cd does not persist]\n";
             return "exit=" + proc.exitValue() + cwdNote
-                    + out + (CANCELLED.contains(proc) ? CANCELLED_NOTE : "") + wrapperFallbackHint(cmd, proc.exitValue(), out)
+                    + out + cancelledNote(CANCELLED.contains(proc), proc.exitValue()) + wrapperFallbackHint(cmd, proc.exitValue(), out)
                     + sandboxNote(!ContainerExec.active() && Sandbox.found().on(), proc.exitValue(), out)
                     + (ContainerExec.active() ? "" : Sandbox.refusedNote(scope.root(), startedAt))
                     + (ContainerExec.active() ? "" : RulePaths.noteFor(scope.root(), out))   // a path refused under a link: once, with what opens it

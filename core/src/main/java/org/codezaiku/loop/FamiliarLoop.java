@@ -72,6 +72,7 @@ import org.codezaiku.research.LibraryBridge;
 import org.codezaiku.verify.ProjectTests;
 import org.codezaiku.Config;
 import org.codezaiku.exec.Descent;
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.tools.ProjectEnv;
 
@@ -1142,17 +1143,13 @@ public final class FamiliarLoop {
             pb.directory(projectRoot.toFile());
             Process p = pb.start();
             checkProcess = p;
-            try (var in = p.getInputStream()) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) out.append(new String(buf, 0, n, StandardCharsets.UTF_8));
-            }
-            exit = p.waitFor(checkTimeoutSec + 30, TimeUnit.SECONDS) ? p.exitValue() : 124;
-            if (exit == 124) p.destroyForcibly();
+            // the check's own limit and half a minute more, from its start, its output read on a thread (ProgramOutput): what the check
+            // left holding its output (a server it started) no longer holds the loop after Timeout has ended the check itself
+            ProgramOutput.Read r = ProgramOutput.within(p, (checkTimeoutSec + 30) * 1000L);
+            out.append(r.text());
+            exit = r.cutOff() && r.exit() < 0 ? 124 : r.exit();
         } catch (IOException e) {
             out.append("the harness could not run it: ").append(e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         } finally {
             checkProcess = null;
         }
@@ -2372,12 +2369,10 @@ public final class FamiliarLoop {
             if (cpuOnly) pb.environment().put("CUDA_VISIBLE_DEVICES", ""); // mid-run: never contend with training
             pb.directory(projectRoot.toFile());
             pb.redirectErrorStream(true);
-            Process p = pb.start();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            boolean done = p.waitFor(250, TimeUnit.SECONDS);
-            if (!done) { p.destroyForcibly(); return null; }
-            if (p.exitValue() == 0) return null;
-            String[] lines = out.strip().split("\n");
+            ProgramOutput.Read r = ProgramOutput.within(pb.start(), 250_000);   // the limit from its start (ProgramOutput)
+            if (r.cutOff() && r.exit() < 0) return null;
+            if (r.exit() == 0) return null;
+            String[] lines = r.text().strip().split("\n");
             int from = Math.max(0, lines.length - 12);
             return String.join("\n", Arrays.copyOfRange(lines, from, lines.length));
         } catch (Exception e) {
@@ -2490,10 +2485,9 @@ public final class FamiliarLoop {
             pb.environment().put("CUDA_VISIBLE_DEVICES", "");   // CPU: a 0.5B on ~20 dev rows is seconds, no GPU contention
             pb.directory(projectRoot.toFile());
             pb.redirectErrorStream(true);
-            Process p = pb.start();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            if (!p.waitFor(320, TimeUnit.SECONDS)) { p.destroyForcibly(); return -1; }
-            if (p.exitValue() != 0) return -1;
+            ProgramOutput.Read r = ProgramOutput.within(pb.start(), 320_000);   // the limit from its start (ProgramOutput)
+            if (r.cutOff() && r.exit() < 0 || r.exit() != 0) return -1;
+            String out = r.text();
             double last = -1;
             for (String tok : out.split("\\s+")) {
                 try { last = Double.parseDouble(tok.trim()); } catch (Exception ignore) {}

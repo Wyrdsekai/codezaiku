@@ -1,5 +1,6 @@
 package org.codezaiku.tools;
 
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -30,6 +31,9 @@ import java.util.regex.Pattern;
  * chat consent layer never prompts for it — searching is looking, not acting.
  */
 public final class SearchCodeTool implements Tool {
+
+    /** How long one search may take from its start: a minute, which a search of a large tree ends well within. */
+    public static volatile long SEARCH_MILLIS = 60_000;   // tests shorten it
 
     /** Matches shown before the tail is summarized. Small: results ride in the history. */
     static final int MAX_MATCHES = 40;
@@ -106,8 +110,9 @@ public final class SearchCodeTool implements Tool {
 
         List<String> cmd = new ArrayList<>();
         // the harness's own search, its words fixed here: sandboxed where there is a sandbox, and run for a hosted model too where there is none
-        boolean rg = Sandbox.in(scope.root()).fixed().command("sh", "-c", "command -v rg").redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor() == 0;
+        ProgramOutput.Read has = ProgramOutput.within(Sandbox.in(scope.root()).fixed().command("sh", "-c", "command -v rg").redirectErrorStream(true)
+                .start(), 10_000);
+        boolean rg = !has.cutOff() && has.exit() == 0;
         if (rg) {
             // -n line numbers, -S smart case, --no-heading path:line:text, capped columns so a
             // minified line cannot flood the result.
@@ -122,30 +127,32 @@ public final class SearchCodeTool implements Tool {
         Process proc = Sandbox.in(scope.root()).fixed().command(cmd)
                 .redirectErrorStream(true).start();
         List<String> lines = new ArrayList<>();
-        int total = 0;
-        try (var r = new BufferedReader(
-                new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-            String l;
-            while ((l = r.readLine()) != null) {
-                total++;
-                if (lines.size() < MAX_MATCHES) {
-                    if (l.length() > MAX_LINE) l = l.substring(0, MAX_LINE) + "…";
-                    // Paths relative to the root, so the result plugs straight into read_file.
-                    lines.add(l.startsWith(scope.root().toString())
-                            ? l.substring(scope.root().toString().length() + 1) : l);
-                }
+        int[] total = {0};
+        // read a line at a time within the limit from its start (ProgramOutput): a file it reads that blocks (a named pipe a job left,
+        // named as the path to search) stops the search at the limit, and what it found until then is given with a sentence
+        ProgramOutput.Read r = ProgramOutput.lines(proc, SEARCH_MILLIS, l -> {
+            total[0]++;
+            if (lines.size() < MAX_MATCHES) {
+                if (l.length() > MAX_LINE) l = l.substring(0, MAX_LINE) + "…";
+                // Paths relative to the root, so the result plugs straight into read_file.
+                lines.add(l.startsWith(scope.root().toString())
+                        ? l.substring(scope.root().toString().length() + 1) : l);
             }
-        }
-        int rc = proc.waitFor();
+        });
+        String stopped = "the search did not end within " + SEARCH_MILLIS / 1000 + " seconds and was stopped: a file it reads (a named pipe perhaps) "
+                + "holds it; narrow the path";
+        int rc = r.exit();
         // Judge the OUTPUT, not the exit code: grep/rg exit 1 on the entirely legitimate answer
         // "no matches" (the house rule about shell probes, applied to our own tool).
-        if (total == 0) {
+        if (total[0] == 0) {
+            if (r.cutOff()) return "ERROR: " + stopped;
             return rc > 1 ? "ERROR: search failed (exit " + rc + ")" : "no matches for: " + pattern;
         }
         String out = String.join("\n", lines);
-        if (total > MAX_MATCHES) {
-            out += "\n(+" + (total - MAX_MATCHES) + " more matches — narrow the pattern or pass a path)";
+        if (total[0] > MAX_MATCHES) {
+            out += "\n(+" + (total[0] - MAX_MATCHES) + " more matches — narrow the pattern or pass a path)";
         }
+        if (r.cutOff()) out += "\n(" + stopped + ")";
         return out;
     }
 }

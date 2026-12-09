@@ -1,11 +1,15 @@
 package org.codezaiku.exec;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -18,6 +22,16 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * other test sleeps, by which what is left of it is found.
  */
 class ProgramOutputTest {
+
+    /**
+     * The lengths of this run's stand-in sleeps, its own: the tests find and end their stand-ins by command line on the whole machine,
+     * so two runs of the suite side by side (the release checks run two) must never start the same one.
+     */
+    static final String[] L = new String[11];
+    static {
+        int base = 1_000_000 + ThreadLocalRandom.current().nextInt(800_000) * 10;
+        for (int i = 0; i < L.length; i++) L[i] = String.valueOf(base + i);
+    }
 
     static List<Long> sleeping(String length) {
         List<Long> out = new ArrayList<>();
@@ -36,7 +50,7 @@ class ProgramOutputTest {
     @Test
     void aProgramThatEndsLeavingAChildOnItsOutputGivesItsOwnExitAndTheChildIsEnded() throws Exception {
         try {
-            Process p = new ProcessBuilder("sh", "-c", "echo hi; sleep 6171 & sleep 0.3; exit 7").start();
+            Process p = new ProcessBuilder("sh", "-c", "echo hi; sleep " + L[1] + " & sleep 0.3; exit 7").start();
             long t0 = System.nanoTime();
             ProgramOutput.Read r = ProgramOutput.within(p, 20_000);
             long took = since(t0);
@@ -45,9 +59,9 @@ class ProgramOutputTest {
             assertEquals("hi\n", r.text());
             assertTrue(took < 3_000, "the two seconds after its end: " + took + " ms");
             Thread.sleep(300);
-            assertEquals(List.of(), sleeping("6171"), "what held its output was ended");
+            assertEquals(List.of(), sleeping(L[1]), "what held its output was ended");
         } finally {
-            endLeft("6171");
+            endLeft(L[1]);
         }
     }
 
@@ -60,18 +74,18 @@ class ProgramOutputTest {
     @Test
     void theTwoStreamsShareTheirTwoSeconds() throws Exception {
         try {
-            Process p = new ProcessBuilder("sh", "-c", "( sleep 6172 & ); sleep 0.2; exit 0").start();
+            Process p = new ProcessBuilder("sh", "-c", "( sleep " + L[2] + " & ); sleep 0.2; exit 0").start();
             long t0 = System.nanoTime();
             ProgramOutput.Read r = ProgramOutput.within(p, 20_000);
             long took = since(t0);
-            String seen = "exit " + r.exit() + ", cut off " + r.cutOff() + ", " + took + " ms, left " + sleeping("6172");
+            String seen = "exit " + r.exit() + ", cut off " + r.cutOff() + ", " + took + " ms, left " + sleeping(L[2]);
             assertEquals(0, r.exit(), seen);
             assertTrue(r.cutOff(), "its output was still held: " + seen);
             assertTrue(took >= 1_900 && took < 3_000, "one two seconds for both: " + seen);
             Thread.sleep(300);
-            if (Files.isDirectory(Path.of("/proc/self/fd"))) assertEquals(List.of(), sleeping("6172"), "found by its pipe and ended");
+            if (Files.isDirectory(Path.of("/proc/self/fd"))) assertEquals(List.of(), sleeping(L[2]), "found by its pipe and ended");
         } finally {
-            endLeft("6172");
+            endLeft(L[2]);
         }
     }
 
@@ -85,16 +99,16 @@ class ProgramOutputTest {
     void atTheLimitWhatHoldsTheOutputIsEndedAndADaemonIsLeft() throws Exception {
         assumeTrue(linux() && Files.isExecutable(Path.of("/usr/bin/setsid")), "Linux, with setsid");
         try {
-            Process p = new ProcessBuilder("sh", "-c", "sleep 6176 >/dev/null 2>&1 </dev/null & ( setsid sleep 6177 & ); sleep 6178").start();
+            Process p = new ProcessBuilder("sh", "-c", "sleep " + L[6] + " >/dev/null 2>&1 </dev/null & ( setsid sleep " + L[7] + " & ); sleep " + L[8]).start();
             ProgramOutput.Read r = ProgramOutput.within(p, 1_000);
             assertEquals(-1, r.exit());
             assertTrue(r.cutOff());
             Thread.sleep(300);
-            assertEquals(List.of(), sleeping("6178"), "the program's own child on the output");
-            assertEquals(List.of(), sleeping("6177"), "the orphan in a session of its own on the output");
-            assertEquals(1, sleeping("6176").size(), "the daemon that closed its output is left");
+            assertEquals(List.of(), sleeping(L[8]), "the program's own child on the output");
+            assertEquals(List.of(), sleeping(L[7]), "the orphan in a session of its own on the output");
+            assertEquals(1, sleeping(L[6]).size(), "the daemon that closed its output is left");
         } finally {
-            endLeft("6176"); endLeft("6177"); endLeft("6178");
+            endLeft(L[6]); endLeft(L[7]); endLeft(L[8]);
         }
     }
 
@@ -103,15 +117,15 @@ class ProgramOutputTest {
     void afterItsEndWhatHoldsTheOutputIsEndedAndADaemonIsLeft() throws Exception {
         assumeTrue(linux(), "Linux");
         try {
-            Process p = new ProcessBuilder("sh", "-c", "sleep 6179 >/dev/null 2>&1 </dev/null & ( sleep 6180 & ); sleep 0.2; exit 0").start();
+            Process p = new ProcessBuilder("sh", "-c", "sleep " + L[9] + " >/dev/null 2>&1 </dev/null & ( sleep " + L[10] + " & ); sleep 0.2; exit 0").start();
             ProgramOutput.Read r = ProgramOutput.within(p, 20_000);
             assertEquals(0, r.exit());
             assertTrue(r.cutOff());
             Thread.sleep(300);
-            assertEquals(List.of(), sleeping("6180"), "the orphan on the output");
-            assertEquals(1, sleeping("6179").size(), "the daemon that closed its output is left");
+            assertEquals(List.of(), sleeping(L[10]), "the orphan on the output");
+            assertEquals(1, sleeping(L[9]).size(), "the daemon that closed its output is left");
         } finally {
-            endLeft("6179"); endLeft("6180");
+            endLeft(L[9]); endLeft(L[10]);
         }
     }
 
@@ -126,4 +140,58 @@ class ProgramOutputTest {
         assertEquals(ProgramOutput.MOST, r.out().length);
         assertEquals("done\n", r.err());
     }
+
+    // ── round 11 part 2: the reader's notes as tests, and the line reader ────────────────────────────────────────────────────────
+
+    @TempDir Path tmp;
+
+    /** A caller interrupted while it waits: back at once, cut off, its flag set again, and the program it waited for ended. */
+    @Test @Timeout(150)
+    void aCallerThatIsInterruptedComesBackAtOnceAndTheProgramIsEnded() throws Exception {
+        Map<String, String> r = Inside.runHere(tmp, GitReadsInside.class, "interrupted", 90);
+        String out = r.get("_out");
+        assertEquals("true", r.get("returned"), out);
+        assertEquals("true", r.get("cutOff"), out);
+        assertEquals("-1", r.get("exit"), out);
+        assertEquals("true", r.get("flagSetAgain"), out);
+        assertTrue(Long.parseLong(r.get("tookMillis")) < 5_000, out);
+        assertEquals("0", r.get("left"), out);
+    }
+
+    /** The line reader at its limit: the lines that came handed on, none after it returns, the program and what it started ended. */
+    @Test @Timeout(150)
+    void theLineReaderHandsNoLineAfterItReturns() throws Exception {
+        Map<String, String> r = Inside.runHere(tmp, GitReadsInside.class, "linesCut", 90);
+        String out = r.get("_out");
+        assertEquals("true", r.get("cutOff"), out);
+        assertEquals("true", r.get("firstTwo"), out);
+        assertEquals("true", r.get("noneAfterReturn"), out);
+        assertTrue(Long.parseLong(r.get("tookMillis")) < 5_000, out);
+        assertEquals("0", r.get("left"), out);
+    }
+
+    /** The line reader, a program that ends leaving a child on its output: its own exit, cut off, its line, the child ended. */
+    @Test @Timeout(150)
+    void theLineReaderGivesTheProgramsOwnExitWhenAChildHoldsItsOutput() throws Exception {
+        Map<String, String> r = Inside.runHere(tmp, GitReadsInside.class, "childHolds", 90);
+        String out = r.get("_out");
+        assertEquals("7", r.get("exit"), out);
+        assertEquals("true", r.get("cutOff"), out);
+        assertEquals("[hi]", r.get("lines"), out);
+        assertTrue(Long.parseLong(r.get("tookMillis")) < 3_500, out);
+        assertEquals("0", r.get("left"), out);
+    }
+
+    /** The line reader, as a program ends by itself: each line handed on in order, the last without its line end too, nothing kept. */
+    @Test
+    void theLineReaderHandsEachLineAsItComes() throws Exception {
+        Process p = new ProcessBuilder("sh", "-c", "printf 'one\\ntwo\\r\\nthree'").start();
+        List<String> lines = new ArrayList<>();
+        ProgramOutput.Read r = ProgramOutput.lines(p, 20_000, lines::add);
+        assertEquals(0, r.exit());
+        assertFalse(r.cutOff());
+        assertEquals(List.of("one", "two", "three"), lines);
+        assertEquals(0, r.out().length, "nothing kept");
+    }
 }
+

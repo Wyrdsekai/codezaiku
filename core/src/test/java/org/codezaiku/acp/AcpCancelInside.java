@@ -41,7 +41,9 @@ public final class AcpCancelInside {
         Sandbox.loginForTests(login);
         RulePaths.forgetForTests();
         try {
-            if (a[0].equals("sameFolder")) sameFolder(Path.of(a[2])); else run(Path.of(a[2]));
+            if (a[0].equals("sameFolder")) sameFolder(Path.of(a[2]));
+            else if (a[0].equals("laterSession")) laterSession(Path.of(a[2]));
+            else run(Path.of(a[2]));
         } finally {
             RulePaths.forgetForTests();
             System.out.println("DONE");
@@ -126,6 +128,37 @@ public final class AcpCancelInside {
                 + "session's; run it again if it is still needed.]"));
         server.finishForTest(sa);
         server.finishForTest(sb);
+    }
+
+    /**
+     * Two sessions in one folder, one after the other with an overlap: the first leaves a process in the background and is cancelled,
+     * which ends it; the second begins before the first's prompt has ended, leaves a process of its own, and ends last. The second's
+     * end says its own process as still running at the job's end, and the first's as ended before, by a cancel: never as its own.
+     */
+    static void laterSession(Path tmp) throws Exception {
+        Path f = Files.createDirectories(tmp.resolve("f")).toRealPath();
+        AcpServer.MODELS = base -> List.of("local-model");
+        AcpServer server = AcpServer.forTest(new PrintStream(OutputStream.nullOutputStream()));
+        String x = server.newSessionForTest(J.readTree("{\"cwd\":" + J.writeValueAsString(f.toString()) + ",\"mcpServers\":[]}")).get("sessionId").asText();
+        String y = server.newSessionForTest(J.readTree("{\"cwd\":" + J.writeValueAsString(f.toString()) + ",\"mcpServers\":[]}")).get("sessionId").asText();
+        server.beginForTest(x);
+        shell(f, "(sleep 211 </dev/null >/dev/null 2>&1 &); echo left");
+        result("xLeftBeforeCancel", running("sleep 211"));
+        server.cancelForTest(x);
+        Thread.sleep(300);
+        result("xLeftAfterCancel", running("sleep 211"));
+        server.beginForTest(y);
+        JobGroup.Ended xEnd = JobGroup.jobEnding(f);   // the first prompt's end, as its loop reads it: another prompt of the folder runs
+        result("xEnd", xEnd == null ? "none" : xEnd.count() + " " + xEnd.names());
+        server.finishForTest(x);
+        shell(f, "(sleep 212 </dev/null >/dev/null 2>&1 &); echo left");
+        JobGroup.Ended yEnd = JobGroup.jobEnding(f);
+        result("yEnd", yEnd == null ? "none" : yEnd.count() + " " + yEnd.names());
+        result("yByCancel", yEnd == null || yEnd.byCancel() == null ? "none" : yEnd.byCancel().count() + " " + yEnd.byCancel().names());
+        result("yLine", JobGroup.line(yEnd));
+        server.finishForTest(y);
+        Thread.sleep(300);
+        result("left", running("sleep 211") + running("sleep 212"));
     }
 
     static String shell(Path project, String command) {

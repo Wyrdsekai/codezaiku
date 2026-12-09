@@ -10,6 +10,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 /**
@@ -52,9 +53,22 @@ public final class ProgramOutput {
      * under it are ended, and after its end those seen under it while it was waited for that are still running. What was read until
      * then is given either way.
      */
-    public static Read within(Process p, long limitMs) {
+    public static Read within(Process p, long limitMs) { return read(p, limitMs, new Kept()); }
+
+    /**
+     * As {@link #within}, its standard output handed to {@code line} a line at a time as it comes (without its line end), on a thread of
+     * the reading's own, and kept nowhere: for a program whose output is read as it goes (a diff kept within its own limits). Once this
+     * returns, {@code line} is called no more, whatever the program or what it started still writes. The result's {@code out} is empty.
+     */
+    public static Read lines(Process p, long limitMs, Consumer<String> line) { return read(p, limitMs, new Lines(line)); }
+
+    private static Read read(Process p, long limitMs, Sink out) {
+        try { return reading(p, limitMs, out); } finally { out.close(); }
+    }
+
+    private static Read reading(Process p, long limitMs, Sink out) {
         long until = System.currentTimeMillis() + Math.max(1, limitMs);
-        Kept out = new Kept(), err = new Kept();
+        Kept err = new Kept();
         Set<String> pipes = pipesOf(p.pid());   // read first: a program that ends at once leaves them nowhere to be read later
         Thread o = drain(p.getInputStream(), out), e = drain(p.getErrorStream(), err);
         Set<ProcessHandle> seen = new LinkedHashSet<>();
@@ -169,23 +183,60 @@ public final class ProgramOutput {
         return false;
     }
 
-    /** One stream's bytes, the first {@link #MOST} of them; {@code over} when there were more. */
-    private static final class Kept {
-        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    /** Where a stream's bytes go as they are read. */
+    private abstract static class Sink {
         volatile boolean over;
-        synchronized void add(byte[] b, int n) {
+        abstract void add(byte[] b, int n);
+        abstract byte[] bytes();
+        void close() { }
+    }
+
+    /** One stream's bytes, the first {@link #MOST} of them; {@code over} when there were more. */
+    private static final class Kept extends Sink {
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        @Override synchronized void add(byte[] b, int n) {
             int room = MOST - bytes.size();
             if (n > room) over = true;
             if (room > 0) bytes.write(b, 0, Math.min(n, room));
         }
-        synchronized byte[] bytes() { return bytes.toByteArray(); }
+        @Override synchronized byte[] bytes() { return bytes.toByteArray(); }
         synchronized String text() { return bytes.toString(StandardCharsets.UTF_8); }
     }
 
-    private static Thread drain(InputStream in, Kept to) {
+    /** A stream handed on a line at a time; none kept but the line being read (a line longer than {@link #MOST} is handed on in parts). */
+    private static final class Lines extends Sink {
+        final Consumer<String> line;
+        final ByteArrayOutputStream part = new ByteArrayOutputStream();
+        boolean open = true;
+        Lines(Consumer<String> line) { this.line = line; }
+        @Override synchronized void add(byte[] b, int n) {
+            if (!open) return;
+            int from = 0;
+            for (int i = 0; i < n; i++) {
+                if (b[i] != '\n') continue;
+                part.write(b, from, i - from);
+                hand();
+                from = i + 1;
+            }
+            part.write(b, from, n - from);
+            if (part.size() > MOST) hand();
+        }
+        private void hand() {
+            String l = part.toString(StandardCharsets.UTF_8);
+            part.reset();
+            line.accept(l.endsWith("\r") ? l.substring(0, l.length() - 1) : l);
+        }
+        /** The stream's end: what is left after its last line end is its last line. */
+        synchronized void end() { if (open && part.size() > 0) hand(); }
+        @Override synchronized void close() { open = false; }
+        @Override byte[] bytes() { return new byte[0]; }
+    }
+
+    private static Thread drain(InputStream in, Sink to) {
         return Thread.ofVirtual().start(() -> {
             byte[] b = new byte[8192];
             try (in) { for (int n; (n = in.read(b)) >= 0; ) to.add(b, n); } catch (IOException ignored) { /* ended */ }
+            if (to instanceof Lines l) l.end();
         });
     }
 }

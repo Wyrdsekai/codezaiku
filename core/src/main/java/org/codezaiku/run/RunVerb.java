@@ -630,11 +630,15 @@ public final class RunVerb {
             // nothing but is only available in a repo — and not at all if we died before the baseline.
             var base = soFar ? null : before;
             List<String> fromGit = base == null ? List.of() : WorkspaceFiles.changedSinceOrNull(workspace, base);
+            String why = base == null ? null : WorkspaceFiles.notRead();   // a git that did not answer within its limit now, and why
             boolean gitAvailable = base != null && base.available();
-            // git was there at the start and could not be read now: the list is the ledger's, and the document says why
+            // git was there at the start and could not be read now: the list is the ledger's, and the document says why; git that did not
+            // answer at the start (a named pipe a job left where git reads, perhaps) is said too, never taken for a folder with no repository
             String gitUnread = soFar ? "so far: the files the job's own tools wrote; git's reading of the workspace is taken when the job ends"
+                    : base != null && base.unread() != null ? base.unread() + " when the job began, so its files are the ones its own tools wrote"
                     : gitAvailable && fromGit == null
-                    ? (AtEnd.ending() ? "git could not be read before the document was due: the program was being ended" : "git could not be read at the end of the run")
+                    ? (AtEnd.ending() ? "git could not be read before the document was due: the program was being ended"
+                    : why != null ? why + " at the end of the run, so its files are the ones its own tools wrote" : "git could not be read at the end of the run")
                     : null;
             if (fromGit == null) fromGit = List.of();
             List<String> files = WorkspaceFiles.merge(ledger, fromGit);
@@ -708,6 +712,10 @@ public final class RunVerb {
             // its first, the job's commands running unguarded): what it put back without reading, what it could not, what the next job does
             ObjectNode guardEnd = soFar ? null : GitDirGuard.endField(workspace);
             if (guardEnd != null) doc.add("gitGuardEnd", guardEnd);
+            // round 11's, after it: the files of the workspace that the repository's own settings send git to (a hooks folder, an included
+            // settings file, a program a setting names) that the job's commands changed: told, not put back
+            ArrayNode told = soFar ? null : GitDirGuard.toldField(workspace);
+            if (told != null) doc.add("gitTold", told);
             doc.add("web", webField());   // every job's, after every other field: what it asked of the web, zeros when nothing
             return doc.build();
         }

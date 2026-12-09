@@ -125,6 +125,7 @@ import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.GitDirGuard;
 import org.codezaiku.exec.GitOutside;
 import org.codezaiku.exec.GitFolders;
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.exec.Shell;
 
@@ -165,7 +166,7 @@ public final class FamiliarMain {
     private static final String MODEL = Config.get("CODEZAIKU_MODEL", "local-model");
 
     /** Reported by `codezaiku --version` and by the MCP server handshake. */
-    public static final String VERSION = "0.3.23";
+    public static final String VERSION = "0.3.24";
 
     /**
      * Lucene announces on every start that the vector incubator module is not enabled. It is
@@ -3333,19 +3334,23 @@ public final class FamiliarMain {
         try { return p.toRealPath(LinkOption.NOFOLLOW_LINKS); } catch (IOException | RuntimeException e) { return p; }
     }
 
-    /** Which of {@code files} git tracks in {@code root}: one {@code git ls-files} for all of them; none where git cannot say. */
-    static Set<String> trackedFiles(Path root, Collection<String> files) {
+    /** How long the ask's one question to git about what it tracks may take: half a minute, which an ls-files of a few names ends well within. */
+    public static volatile long TRACKED_MILLIS = 30_000;   // tests shorten it
+
+    /**
+     * Which of {@code files} git tracks in {@code root}: one {@code git ls-files} for all of them; none where git cannot say; null where
+     * git did not answer within {@link #TRACKED_MILLIS} (a named pipe a job left where git reads holds it): then nothing is said either way.
+     */
+    public static Set<String> trackedFiles(Path root, Collection<String> files) {
         Set<String> out = new LinkedHashSet<>();
         try {
             List<String> cmd = new ArrayList<>(List.of("git", "ls-files", "-z", "--"));
             cmd.addAll(files);
             Process p = GitFolders.pinned(Sandbox.in(root), root, cmd).redirectErrorStream(false).start();
             p.getOutputStream().close();
-            String text = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            p.waitFor();
-            for (String f : text.split("\u0000")) if (!f.isEmpty()) out.add(f);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            ProgramOutput.Read r = ProgramOutput.within(p, TRACKED_MILLIS);   // the limit from its start (ProgramOutput)
+            if (r.cutOff()) return null;
+            for (String f : r.text().split("\u0000")) if (!f.isEmpty()) out.add(f);
         } catch (Exception e) {
             // git cannot say: none is said to be tracked
         }
@@ -3359,7 +3364,9 @@ public final class FamiliarMain {
         // The harness already computes this diff to anchor findings, so making the model re-derive it
         // was pure risk. Machine-computed evidence outranks model judgment.
         // --uncommitted: within limits on one file, the number of new files and the whole; what is over one is named, never sent
-        WorkingTreeChange.Collected change = rt.uncommitted() ? WorkingTreeChange.collect(root, WorkingTreeChange.Limits.fromSettings()) : null;
+        WorkingTreeChange.Collected change;
+        try { change = rt.uncommitted() ? WorkingTreeChange.collect(root, WorkingTreeChange.Limits.fromSettings()) : null; }
+        catch (WorkingTreeChange.NotRead e) { throw new DiffUnreadable(e.getMessage()); }   // said as not read, never taken for no change
         String diff = change != null ? change.diff() : gitDiff(root, scopeSpec);
         List<WorkingTreeChange.LeftOut> leftOut = new ArrayList<>(change == null ? List.of() : change.leftOut());
         String scopeWords = rt.uncommitted() ? "the working tree against HEAD, new files included"
@@ -3702,7 +3709,7 @@ public final class FamiliarMain {
         try { return p.startsWith(r.toRealPath()); } catch (IOException e) { return false; }
     }
 
-    static String gitDiff(Path root, String scopeSpec) {
+    public static String gitDiff(Path root, String scopeSpec) {
         if (scopeSpec == null || scopeSpec.isBlank()) return "";
         // `@path` = review a unified diff that is already on disk, with no checkout. Matches the
         // @file convention the other verbs use for goals. Two reasons this exists: CI systems
@@ -3731,9 +3738,14 @@ public final class FamiliarMain {
         try {
             Process p = GitFolders.pinned(Sandbox.in(root), root, List.of("git", "diff", "-U3", scopeSpec, "--")).redirectErrorStream(false).start();
             p.getOutputStream().close();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            String err = new String(p.getErrorStream().readAllBytes(), StandardCharsets.UTF_8).strip();
-            int rc = p.waitFor();
+            // the limit from its start, both streams read on threads (ProgramOutput): a git waiting on a named pipe a job left is said
+            ProgramOutput.Read read = ProgramOutput.within(p, WorkingTreeChange.GIT_MILLIS);
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            if (read.cutOff()) throw new DiffUnreadable("the diff of " + scopeSpec + " could not be read: git did not answer within "
+                    + WorkingTreeChange.GIT_MILLIS / 1000 + " seconds (something git reads there, a named pipe a job left in .git perhaps, holds it), so nothing was reviewed");
+            String out = read.text();
+            String err = read.err().strip();
+            int rc = read.exit();
             if (rc != 0) throw new DiffUnreadable("git could not make the diff of " + scopeSpec + " (exit " + rc + (err.isEmpty() ? "" : ": "
                     + Redactor.scrub(err.length() > 400 ? err.substring(0, 400) + "…" : err)) + "), so nothing was reviewed");
             return Redactor.scrubDiff(out);   // a diff still, its hunks counting the lines they had: a masked key block keeps its lines

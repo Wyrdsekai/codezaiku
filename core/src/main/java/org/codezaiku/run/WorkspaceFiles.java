@@ -2,6 +2,7 @@ package org.codezaiku.run;
 
 import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.GitFolders;
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import java.nio.charset.StandardCharsets;
 import java.io.IOException;
@@ -47,24 +48,41 @@ import java.util.HexFormat;
  */
 public final class WorkspaceFiles {
 
-    /** A git status reading, or an explicit "git could not tell us". */
-    public record Snapshot(Map<String, String> statusByPath, boolean available, Map<String, String> fingerprintByPath, String head) {
-        public Snapshot(Map<String, String> statusByPath, boolean available) { this(statusByPath, available, Map.of(), null); }
+    /**
+     * A git status reading, or an explicit "git could not tell us": {@code unread}, when git did not answer within its limit (not a
+     * repository is no such case), the sentence that says so; null otherwise.
+     */
+    public record Snapshot(Map<String, String> statusByPath, boolean available, Map<String, String> fingerprintByPath, String head, String unread) {
+        public Snapshot(Map<String, String> statusByPath, boolean available) { this(statusByPath, available, Map.of(), null, null); }
+        public Snapshot(Map<String, String> statusByPath, boolean available, Map<String, String> fingerprintByPath, String head) {
+            this(statusByPath, available, fingerprintByPath, head, null);
+        }
         static Snapshot unavailable() {
             return new Snapshot(Map.of(), false);
         }
+        static Snapshot unread(String why) { return new Snapshot(Map.of(), false, Map.of(), null, why); }
     }
+
+    /**
+     * Why the last git call of this thread's ran out of its limit, in a sentence; null when none did since it was last asked
+     * ({@link #notRead}). Set by {@link #run}; a thread's own, as jobs side by side each read their own workspace.
+     */
+    private static final ThreadLocal<String> lastNotRead = new ThreadLocal<>();
+
+    /** The sentence of this thread's last git call that did not answer within its limit, and forgotten: null when there was none. */
+    public static String notRead() { String s = lastNotRead.get(); lastNotRead.remove(); return s; }
 
     /** {@code git status --porcelain} for {@code workspace}, or unavailable if it is not a repo. */
     public static Snapshot snapshot(Path workspace) {
+        lastNotRead.remove();
         Path top = repoTop(workspace);
-        if (top == null) return Snapshot.unavailable();
+        if (top == null) { String why = lastNotRead.get(); return why == null ? Snapshot.unavailable() : Snapshot.unread(why); }
         // --untracked-files=all is REQUIRED, not a refinement: by default git collapses a wholly
         // untracked directory into one entry ending in `/` (`?? services/`). A run that creates
         // src/newpkg/thing.py would then report the DIRECTORY and lose the file, and a workspace that
         // is a subdirectory would drop the entry entirely as being outside itself.
         String out = git(workspace, "status", "--porcelain", "--untracked-files=all");
-        if (out == null) return Snapshot.unavailable();
+        if (out == null) { String why = lastNotRead.get(); return why == null ? Snapshot.unavailable() : Snapshot.unread(why); }
 
         Map<String, String> byPath = new LinkedHashMap<>();
         for (String line : out.split("\n")) {
@@ -318,19 +336,15 @@ public final class WorkspaceFiles {
                 RUNNING.add(p);
             }
             if (SPARE.get()) SPARED.add(p.pid());
-            Process proc = p;
-            var buf = new ByteArrayOutputStream();
-            Thread drain = new Thread(() -> { try { proc.getInputStream().transferTo(buf); } catch (Exception ignored) { } });
-            drain.setDaemon(true);
-            drain.start();
-            if (!p.waitFor(Math.max(1, limit), TimeUnit.MILLISECONDS)) {
-                p.descendants().forEach(ProcessHandle::destroyForcibly);
-                p.destroyForcibly();
+            // the limit from its start, its output read on a thread, it and what holds its output ended at the limit; its output not all
+            // collected in the time there was (something it started holds it) is no reading either (ProgramOutput). A git that waits on a
+            // named pipe a job left where git reads (.git/HEAD, .gitignore) is said, never taken for a folder that is not a repository.
+            ProgramOutput.Read r = ProgramOutput.within(p, limit);
+            if (r.cutOff()) {
+                lastNotRead.set("git did not answer within " + Math.max(1, limit / 1000) + " seconds in " + dir);
                 return Ran.NOT;
             }
-            drain.join(Math.max(1, Math.min(2000, ENDS_BY - System.currentTimeMillis())));
-            if (drain.isAlive()) return Ran.NOT;   // its output was not all collected in the time there was
-            return new Ran(true, p.exitValue(), buf.toString(StandardCharsets.UTF_8));
+            return new Ran(true, r.exit(), r.text());
         } catch (Exception e) {
             if (p != null) { p.descendants().forEach(ProcessHandle::destroyForcibly); p.destroyForcibly(); }
             return Ran.NOT;
@@ -362,7 +376,8 @@ public final class WorkspaceFiles {
     /** Tests in this process: git of ours starts again, with no end in force. */
     static void startAgainForTests() { synchronized (RUNNING) { NO_MORE_GIT = false; } ENDS_BY = Long.MAX_VALUE; }
 
-    static final int GIT_TIMEOUT_SECONDS = 20;
+    /** How long one git call of this program's own in a workspace may take from its start; tests shorten it. */
+    public static volatile int GIT_TIMEOUT_SECONDS = 20;
 
     /** On a thread where this is set, the git processes started are spared when the program is ended ({@link #SPARED}): the put-back's. */
     static final ThreadLocal<Boolean> SPARE = ThreadLocal.withInitial(() -> false);

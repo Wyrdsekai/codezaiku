@@ -6,6 +6,7 @@ import org.codezaiku.exec.GitDirGuard;
 import org.codezaiku.exec.GitOutside;
 import org.codezaiku.exec.JobGroup;
 import org.codezaiku.exec.RulePaths;
+import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.redact.Redactor;
 import java.io.IOException;
@@ -464,16 +465,38 @@ public final class ChatRepl {
         }
     }
 
-    /** One git/shell helper for the small commands; empty string on failure. */
-    private String sh(String... cmd) {
+    /** How long one of the chat's own git commands (/diff, /commit) may take: half a minute, which a status or a commit ends well within. */
+    public static volatile long GIT_MILLIS = 30_000;   // tests shorten it
+
+    /** What the chat says when its git did not answer within {@link #GIT_MILLIS}: {@code what} the working tree was not ("read", "committed"). */
+    static String gitNotRead(String what) {
+        return "(git did not answer within " + GIT_MILLIS / 1000 + " seconds, so the working tree was not " + what + ": something git reads here, a named "
+                + "pipe a job left in .git perhaps, holds it)";
+    }
+
+    /** What /diff shows of {@code root}, a line at a time: git's status and diff stat; "not read" when git did not answer, never "clean". */
+    public static List<String> diffLines(Path root) {
+        String d = sh(root, "git", "status", "--short");
+        String st = d == null ? null : sh(root, "git", "diff", "--stat");
+        if (d == null || st == null) return List.of(gitNotRead("read"));
+        if (d.isBlank() && st.isBlank()) return List.of("(working tree clean)");
+        List<String> out = new ArrayList<>();
+        for (String l : (st + d).split("\n")) if (!l.isBlank()) out.add(l);
+        return out;
+    }
+
+    /** One git/shell helper for the small commands; empty string on failure; null when it did not answer within {@link #GIT_MILLIS}. */
+    private String sh(String... cmd) { return sh(root, cmd); }
+
+    private static String sh(Path root, String... cmd) {
         try {
             Sandbox.Launch l = Sandbox.in(root);
             Path who = Sandbox.found().on() && cmd.length > 1 && cmd[1].equals("commit") ? committerFile() : null;
             if (who != null) l.read(who).env(env -> env.put("GIT_CONFIG_GLOBAL", who.toString()));
             var p = l.command(cmd).redirectErrorStream(true).start();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            p.waitFor();
-            return out.strip();
+            ProgramOutput.Read r = ProgramOutput.within(p, GIT_MILLIS);   // the limit from its start, what it started ended past it (ProgramOutput)
+            if (r.cutOff()) return null;
+            return r.text().strip();
         } catch (Exception e) {
             return "";
         }
@@ -1123,10 +1146,7 @@ public final class ChatRepl {
             }
             case "/diff" -> {
                 if (!gitRepo()) { io.println("  (not a git repository)"); break; }
-                String d = sh("git", "status", "--short");
-                String st = sh("git", "diff", "--stat");
-                if (d.isBlank() && st.isBlank()) { io.println("  (working tree clean)"); break; }
-                for (String l : (st + d).split("\n")) if (!l.isBlank()) io.println("  " + l);
+                for (String l : diffLines(root)) io.println("  " + l);
             }
             case "/test" -> {
                 var v = ProjectTests.verdict(root);
@@ -1144,8 +1164,9 @@ public final class ChatRepl {
                 io.println("  git add -A && git commit -m \"" + msg + "\"");
                 String a = io.readLine("  commit? [y/N] > ");
                 if (a == null || !a.strip().equalsIgnoreCase("y")) { io.println("  (not committed)"); break; }
-                sh("git", "add", "-A");
-                String out = sh("git", "commit", "-m", msg);
+                String added = sh("git", "add", "-A");
+                String out = added == null ? null : sh("git", "commit", "-m", msg);
+                if (out == null) { io.println("  " + gitNotRead("committed")); break; }
                 io.println("  " + (out.isBlank() ? "committed" : out.split("\n")[0]));
             }
             case "/note" -> {

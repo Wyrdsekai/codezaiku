@@ -1,7 +1,8 @@
 # CodeZaiku's reader and restorer of the places in a project's git folders that git reads as instructions (config, hooks, info,
 # alternates, remotes, worktree pointers, the .git entry itself). It never follows a link: reading reaches every folder from the
 # project one folder at a time with O_NOFOLLOW (openat), so a link anywhere on the way, swapped in while it runs, stops it there and
-# is recorded as a link; it never reads a file outside the project. Nothing it opens can hold it: every open is non-blocking, and
+# is recorded as a link; it reads no file outside the project but where a link or a .git file in the project leads git ("reach",
+# "one", below), reached the same careful way. Nothing it opens can hold it: every open is non-blocking, and
 # what was opened is asked what it is (by its descriptor, not its name again): a file that is no longer the regular file it looked at
 # (a pipe, a device or another file swapped in) ends the look, "changed", exit 3, and nothing of it is read. Putting back ("apply")
 # runs INSIDE the sandbox, with the job's own rules, so whatever a job did with links it can write nothing the job's commands could
@@ -14,10 +15,18 @@
 #   gitguard.py read PROJECT [.GIT ...] -> one JSON document on stdout: the git folders found and every guarded entry; the .git
 #                                          names given (found deeper, or in a folder the walk leaves out) looked at too
 #   gitguard.py apply PROJECT < OPS     -> applies a JSON list of operations, prints one JSON result
-#   gitguard.py gits PROJECT [MOST]     -> every .git name at any depth, as names alone (nothing but folders opened)
+#   gitguard.py gits PROJECT [MOST [SECONDS]] [< {"known": [inodes]}]
+#                                       -> every .git name and link at any depth, as names alone (nothing but folders opened)
+#   gitguard.py reach PROJECT < [PATHS] -> for each link and .git file given, the repository git finds there (a link's real target,
+#                                          then upward; a .git file's git folder), with its hooks by name; held to GITS_SECONDS
+#   gitguard.py files ROOT < [ITEMS]  -> what stands at each absolute path given (a file's size and digest, its bytes when asked, a
+#                                          folder's entries), reached from / with no link followed: the files the person's own git
+#                                          settings send git to (a hooks folder, an included settings file, a program a setting names)
+#   gitguard.py one ROOT REL            -> the guarded entries of the one git folder REL under ROOT (one outside the project, ROOT a
+#                                          real path reached from / with no link followed)
 #
 # Paths in and out are relative to PROJECT, with "/" between names.
-import base64, json, os, stat, sys, time
+import base64, hashlib, json, os, stat, sys, time
 
 MOST = 4 * 1024 * 1024                     # a guarded file larger than this is described, not carried
 CARRY_MOST = 16 * 1024 * 1024              # what one answer carries of all guarded files together; past it the look is not made
@@ -29,6 +38,15 @@ SKIP = {"node_modules", ".venv", "venv", "env", "target", "build", "dist", ".gra
         ".pytest_cache", ".next", ".cache", "out", ".idea", ".vscode", "vendor", "bower_components", ".terraform"}
 WALK_DEPTH, WALK_MOST = 4, 5000
 GITS_MOST = 200000                         # the folders the search for .git names at any depth lists, at most (55,000 take 0.2 s)
+FILE_MOST, ENTRIES_MOST = 1024 * 1024, 1000 # a file a person's setting sends git to: read up to this for its digest; a folder's entries
+FOLDER_DEPTH, SCRIPT_MOST = 8, 16 * 1024    # a hooks folder looked at this many folders deep; a hook script's bytes kept up to this
+# the names lint-staged reads its configuration from, at any depth of a repository (its lib/configFiles.js, 16.x): the search notes
+# each file so named, which the guard follows when a hook names lint-staged (GitDirGuard.LINT_STAGED; a test holds the two alike)
+NAMED = {"package.json", "package.yaml", "package.yml", ".lintstagedrc", ".lintstagedrc.json", ".lintstagedrc.yaml", ".lintstagedrc.yml",
+         ".lintstagedrc.mjs", ".lintstagedrc.mts", ".lintstagedrc.js", ".lintstagedrc.ts", ".lintstagedrc.cjs", ".lintstagedrc.cts",
+         "lint-staged.config.mjs", "lint-staged.config.mts", "lint-staged.config.js", "lint-staged.config.ts", "lint-staged.config.cjs",
+         "lint-staged.config.cts"}
+GITS_SECONDS = 5.0                         # and the time it takes, at most: a slow file system (NFS, WSL's /mnt/c) stops it here
 
 
 def described(rel):
@@ -170,16 +188,22 @@ def tree(root, rel, out, depth):
 
 def gitdir_of_file(root, rel, content):
     """The folder a gitdir: file names, relative to ROOT, or None when it is outside or not one."""
+    return gitdir_target(root, rel, content)[0]
+
+
+def gitdir_target(root, rel, content):
+    """The folder a gitdir: file names: relative to ROOT where it lies in it (by its real path, so a link on the way is no way out),
+    and its real path wherever it lies; (None, None) when the file names none. The real path is worked out from names (lstat and
+    readlink); nothing is opened."""
     text = content.decode("utf-8", "replace").strip()
     if not text.startswith("gitdir:"):
-        return None
+        return None, None
     target = text[len("gitdir:"):].strip()
     base = os.path.dirname(os.path.join(root, rel))
-    full = os.path.normpath(os.path.join(base, target))
-    r = os.path.relpath(full, root)
-    if r.startswith("..") or os.path.isabs(r):
-        return None
-    return r.replace(os.sep, "/")
+    real, top = os.path.realpath(os.path.join(base, target)), os.path.realpath(root)
+    if real == top or real.startswith(top + os.sep):
+        return os.path.relpath(real, top).replace(os.sep, "/"), real
+    return None, real
 
 
 def modules(root, rel, out, seen):
@@ -228,53 +252,100 @@ def guarded(root, g, out, seen):
             modules(root, mods, out, seen)
 
 
-def gits(most=GITS_MOST):
+def gits(most=GITS_MOST, seconds=GITS_SECONDS, known=None):
     """Every .git name under the project, at any depth, in every folder (none left out), as names alone: nothing is opened but
     folders, each reached from its parent's descriptor with O_NOFOLLOW (a link is not followed), one descriptor held a level. A .git
-    folder is not looked into. Stops after listing MOST folders. The names, how many folders were listed, whether it was all of them,
-    and the folders that could not be listed."""
-    found, unlisted, listed = [], [], 0
-    stack = [["", os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK, dir_fd=ROOT_FD), None]]
-    complete = True
-    try:
-        while stack:
-            frame = stack[-1]
-            rel, fd, pending = frame
-            if pending is None:
-                if listed >= most:
-                    complete = False
-                    break
-                listed += 1
-                pending = []
+    folder is not looked into. Each link met is said with its text (read from the link itself: nothing is opened, nothing followed).
+    KNOWN: the inodes of the folders the job's start listed; a folder not among them (made since) is searched only after every folder
+    that was, so that folders a job makes in bulk cannot keep the search from a repository made where the start already looked.
+    Stops after listing MOST folders or after SECONDS, and says where. The names, the links, how many folders were listed and under
+    which top folder, whether it was all of them (and where it stopped, and why), the folders that could not be listed, the folders
+    made since (by their top folder), the inodes of every folder listed, and every file named as lint-staged's configuration (NAMED)."""
+    t0 = time.monotonic()
+    found, unlisted, links, inodes, made, named = [], [], [], [], [], []
+    counts, madecounts, listed, why, stopped = {}, {}, 0, None, None
+    root = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK, dir_fd=ROOT_FD)
+    inodes.append(os.fstat(root).st_ino)
+
+    def walk(first, fresh):
+        """The folders under FIRST ([rel, fd]), depth first in name order, one descriptor a level. Outside FRESH, a folder the start did
+        not list is put aside for later; inside it (a folder made since) everything is new and searched as it comes."""
+        nonlocal listed, why, stopped
+        stack = [[first[0], first[1], None]]
+        try:
+            while stack:
+                frame = stack[-1]
+                rel, fd, pending = frame
+                if pending is None:
+                    if listed >= most or time.monotonic() - t0 > seconds:
+                        why = "count" if listed >= most else "time"
+                        stopped = rel or "."
+                        return False
+                    listed += 1
+                    top = rel.split("/")[0] if rel else "."
+                    counts[top] = counts.get(top, 0) + 1
+                    if fresh:
+                        madecounts[top] = madecounts.get(top, 0) + 1
+                    pending = []
+                    try:
+                        with os.scandir(fd) as it:
+                            for e in it:
+                                child = rel + "/" + e.name if rel else e.name
+                                if e.name == ".git":
+                                    found.append(child)
+                                    continue
+                                if e.name in NAMED and not e.is_dir(follow_symlinks=False):
+                                    named.append(child)
+                                if e.is_symlink():
+                                    try:
+                                        links.append([child, os.readlink(e.name, dir_fd=fd)])
+                                    except OSError:
+                                        links.append([child, None])
+                                elif e.is_dir(follow_symlinks=False):
+                                    ino = e.inode()
+                                    inodes.append(ino)
+                                    if not fresh and known is not None and ino not in known:
+                                        made.append(child)          # made since the job began: searched after the rest
+                                    else:
+                                        pending.append(e.name)
+                    except OSError:
+                        unlisted.append(rel)
+                    pending.sort(reverse=True)
+                    frame[2] = pending
+                    continue
+                if not pending:
+                    os.close(fd)
+                    stack.pop()
+                    continue
+                n = pending.pop()
+                child = rel + "/" + n if rel else n
                 try:
-                    with os.scandir(fd) as it:
-                        for e in it:
-                            if e.name == ".git":
-                                found.append(rel + "/.git" if rel else ".git")
-                            elif e.is_dir(follow_symlinks=False):
-                                pending.append(e.name)
+                    stack.append([child, os.open(n, DIR, dir_fd=fd), None])
                 except OSError:
-                    unlisted.append(rel)
-                pending.sort(reverse=True)
-                frame[2] = pending
+                    unlisted.append(child)
+            return True
+        finally:
+            for frame in stack:
+                try:
+                    os.close(frame[1])
+                except OSError:
+                    pass
+
+    complete = walk(["", root], False)
+    newfolders = sorted(made)
+    late = None                                    # where the search of the folders made since stopped, if it did
+    if complete:
+        for rel in newfolders:                     # then each folder made since, and everything in it
+            fd = open_dir(rel)
+            if fd is None:
+                unlisted.append(rel)
                 continue
-            if not pending:
-                os.close(fd)
-                stack.pop()
-                continue
-            n = pending.pop()
-            child = rel + "/" + n if rel else n
-            try:
-                stack.append([child, os.open(n, DIR, dir_fd=fd), None])
-            except OSError:
-                unlisted.append(child)
-    finally:
-        for frame in stack:
-            try:
-                os.close(frame[1])
-            except OSError:
-                pass
-    return {"gits": sorted(found), "listed": listed, "complete": complete, "unlisted": unlisted}
+            if not walk([rel, fd], True):
+                complete, late = False, rel
+                break
+    return {"gits": sorted(found), "links": links, "listed": listed, "counts": counts, "complete": complete, "why": why,
+            "stopped": stopped, "unlisted": unlisted, "made": newfolders, "madeCounts": madecounts, "inMade": late is not None,
+            "inodes": inodes if known is None else [], "named": sorted(named)}
 
 
 def read(root, extra=()):
@@ -282,9 +353,15 @@ def read(root, extra=()):
     top = entry(root, ".git")
     if top is not None:
         dotgits.append(".git")
-    # what a search at any depth found (a .git a job made deep in the project, or in a folder the walk leaves out): looked at as well
+    # what a search at any depth found (a .git a job made deep in the project, or in a folder the walk leaves out), and git folders a
+    # link in the project leads to ("gitdir:<folder>"): looked at as well
     for d in extra:
-        if d not in dotgits and ".." not in d.split("/") and not d.startswith("/"):
+        if ".." in d.split("/") or d.startswith("/"):
+            continue
+        if d.startswith("gitdir:"):
+            if d[len("gitdir:"):] not in bare:
+                bare.append(d[len("gitdir:"):])
+        elif d not in dotgits:
             dotgits.append(d)
     # .git entries in the project's folders (a repository a job makes in a folder, a submodule's checkout), and bare repositories
     visited = 0
@@ -317,9 +394,9 @@ def read(root, extra=()):
         if e["kind"] == "dir":
             guarded(root, d, out, seen)
         elif e["kind"] == "file" and "b64" in e:
-            g = gitdir_of_file(root, d, base64.b64decode(e["b64"]))
+            g = gitdir_target(root, d, base64.b64decode(e["b64"]))[0]
             if g is not None:
-                guarded(root, g, out, seen)
+                guarded(root, g, out, seen)        # one outside the project is looked at at the job's end on its own ("one")
     for g in bare:
         guarded(root, g, out, seen)
     top_dirs = {}
@@ -331,6 +408,294 @@ def read(root, extra=()):
         except OSError:
             pass
     return {"gitdirs": sorted(seen), "dotgits": dotgits, "entries": out, "walked": visited, "complete": visited < WALK_MOST, "top": top_dirs}
+
+
+def read_small(dfd, name, most=DOTGIT_MOST):
+    """A small regular file's bytes, the safe way: non-blocking, no link followed, the descriptor asked what it is; None otherwise."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > most:
+            return None
+        return os.read(fd, most + 1)
+    finally:
+        os.close(fd)
+
+
+def is_gitdir(p):
+    """Whether the folder P is a git folder as git tells one: a HEAD file, an objects folder and a refs folder. Names only."""
+    try:
+        return (stat.S_ISREG(os.lstat(os.path.join(p, "HEAD")).st_mode) and stat.S_ISDIR(os.lstat(os.path.join(p, "objects")).st_mode)
+                and stat.S_ISDIR(os.lstat(os.path.join(p, "refs")).st_mode))
+    except OSError:
+        return False
+
+
+def repo_above(d, memo=None):
+    """The repository git finds when the person stands in the folder D (by its real path, as git goes): D, then each folder above
+    it, a .git there (a folder, or a file naming one, read the safe way) or the folder itself a git folder; staying on D's file system,
+    as git does. (git folder, working folder) by real paths; (None, None) when it finds none. Nothing but a .git file is opened.
+    MEMO: what each folder already asked led to, so that many links into one tree ask each folder above them once."""
+    memo = {} if memo is None else memo
+    try:
+        dev = os.lstat(d).st_dev
+    except OSError:
+        return None, None
+    p, asked = d, []
+    while True:
+        if p in memo:
+            found = memo[p]
+            break
+        asked.append(p)
+        found = None
+        g = os.path.join(p, ".git")
+        try:
+            st = os.lstat(g)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            found = (g, p)
+        elif st is not None and stat.S_ISREG(st.st_mode):
+            try:
+                dfd = os.open(p, DIR)
+            except OSError:
+                dfd = None
+            if dfd is not None:
+                try:
+                    data = read_small(dfd, ".git")
+                finally:
+                    os.close(dfd)
+                text = (data or b"").decode("utf-8", "replace").strip()
+                if text.startswith("gitdir:"):
+                    found = (os.path.realpath(os.path.join(p, text[len("gitdir:"):].strip())), p)
+        if found is None and is_gitdir(p):
+            found = (p, None)
+        if found is not None:
+            break
+        up = os.path.dirname(p)
+        try:
+            if up == p or os.lstat(up).st_dev != dev:
+                found = (None, None)
+                break
+        except OSError:
+            found = (None, None)
+            break
+        p = up
+    for a in asked:
+        memo[a] = found
+    return found
+
+
+def reach(paths, seconds=GITS_SECONDS):
+    """For each path in the project, a link or a .git file, where the person's git ends up: for a link, its real target (worked out from
+    names: each link on the way is read, nothing is opened) when that is a folder, and the repository git finds standing there
+    (repo_above); for a link named .git to a file, and for a .git file, read the safe way, the git folder it names. With that git folder's
+    hooks that are not samples, by name (a listing; nothing in it is opened). Links to files, and what leads nowhere, are left out.
+    Held to SECONDS: where it stops, an item {"cut": path} says at which path."""
+    t0, memo, out = time.monotonic(), {}, []
+    for rel in paths:
+        if time.monotonic() - t0 > seconds:
+            out.append({"cut": rel})
+            break
+        if ".." in rel.split("/") or rel.startswith("/"):
+            continue
+        full = os.path.join(ROOT, rel)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        named_git = rel.split("/")[-1] == ".git"
+        if stat.S_ISLNK(st.st_mode):
+            target = os.path.realpath(full)
+            try:
+                tst = os.stat(target)
+            except OSError:
+                continue
+            if stat.S_ISDIR(tst.st_mode):
+                g, w = repo_above(target, memo)
+                item = {"from": rel, "kind": "link", "target": target, "git": g, "work": w}
+            elif stat.S_ISREG(tst.st_mode) and named_git:
+                try:
+                    dfd = os.open(os.path.dirname(target), DIR)
+                except OSError:
+                    continue
+                try:
+                    data = read_small(dfd, os.path.basename(target))
+                finally:
+                    os.close(dfd)
+                text = (data or b"").decode("utf-8", "replace").strip()
+                if not text.startswith("gitdir:"):
+                    continue
+                g = os.path.realpath(os.path.join(os.path.dirname(target), text[len("gitdir:"):].strip()))
+                item = {"from": rel, "kind": "dotgit", "target": g, "git": g, "work": os.path.dirname(full)}
+            else:
+                continue
+        elif stat.S_ISREG(st.st_mode) and named_git:
+            pfd = parent(rel)
+            if pfd is None:
+                continue
+            try:
+                data = read_small(pfd, ".git")
+            finally:
+                os.close(pfd)
+            if data is None:
+                out.append({"from": rel, "kind": "dotgit", "unread": True})
+                continue
+            g = gitdir_target(ROOT, rel, data)[1]
+            if g is None:
+                continue
+            item = {"from": rel, "kind": "dotgit", "target": g, "git": g, "work": os.path.dirname(full)}
+        else:
+            continue
+        if item["git"] is not None:
+            try:
+                item["hooks"] = sorted(n for n in os.listdir(os.path.join(item["git"], "hooks")) if not n.endswith(".sample"))
+            except OSError:
+                item["hooks"] = []
+        out.append(item)
+    return out
+
+
+def one(rel):
+    """The guarded entries of the single git folder REL under ROOT, as a look reads a project's (no walk)."""
+    out, seen = {}, set()
+    guarded(ROOT, rel, out, seen)
+    return {"gitdirs": sorted(seen), "dotgits": [], "entries": out, "walked": 0, "complete": True, "top": {}}
+
+
+def from_root(path):
+    """A descriptor of the folder at the absolute real PATH, reached from / one folder at a time with no link followed; None when a
+    folder on the way is a link, missing or no folder."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    for part in [x for x in path.split("/") if x]:
+        try:
+            nfd = os.open(part, DIR, dir_fd=fd)
+        except OSError:
+            os.close(fd)
+            return None
+        os.close(fd)
+        fd = nfd
+    return fd
+
+
+def other_type(mode):
+    """What a thing that is not a file, a folder or a link is, in a person's words."""
+    if stat.S_ISFIFO(mode):
+        return "a named pipe"
+    if stat.S_ISSOCK(mode):
+        return "a socket"
+    if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        return "a device"
+    return "something that is not a file"
+
+
+def file_at(dfd, name, keep):
+    """What stands at NAME in the folder DFD, opened with no link followed and without blocking, asked by its descriptor: a regular
+    file's size and digest (its bytes too when they are at most KEEP: True for FILE_MOST, a number for that many), a link's text, or
+    only its kind."""
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except OSError:
+        return {"kind": "missing"}
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return {"kind": "link", "target": os.readlink(name, dir_fd=dfd)}
+        except OSError:
+            return {"kind": "link"}
+    if stat.S_ISDIR(st.st_mode):
+        return {"kind": "dir"}
+    if not stat.S_ISREG(st.st_mode):
+        return {"kind": "other", "type": other_type(st.st_mode)}
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    except OSError:
+        return {"kind": "unread"}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {"kind": "other"}
+        out = {"kind": "file", "size": st.st_size, "mode": st.st_mode & 0o777}
+        if st.st_size > FILE_MOST:
+            out.update({"big": True, "mtime": st.st_mtime_ns, "ino": st.st_ino})
+            return out
+        data = b""
+        while len(data) <= FILE_MOST:
+            chunk = os.read(fd, FILE_MOST + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        out["sha"] = hashlib.sha256(data).hexdigest()
+        if keep is True or (keep and len(data) <= keep):
+            out["b64"] = base64.b64encode(data).decode("ascii")
+        return out
+    finally:
+        os.close(fd)
+
+
+def files(items):
+    """For each {"path": an absolute real path, "dir": a folder whose files are wanted, "keep": its bytes wanted}: what stands there,
+    reached from / with no link followed; for a folder, every entry in it and in its folders, FOLDER_DEPTH deep and ENTRIES_MOST in all,
+    as file_at says; the bytes of a file named in "scripts" (a hook's name), in the folder or one folder down, kept up to SCRIPT_MOST
+    (to tell which framework wrote it); "more" and "cut" say where a bound stopped the listing. Nothing is followed, nothing blocks; a folder on the way that is a link or missing makes the item
+    "missing"."""
+    out = {}
+    for it in items[:500]:
+        path = it.get("path", "")
+        if not path.startswith("/") or ".." in path.split("/"):
+            continue
+        parent_path, name = os.path.split(path.rstrip("/"))
+        pfd = from_root(parent_path)
+        if pfd is None:
+            out[path] = {"kind": "missing"}
+            continue
+        try:
+            got = file_at(pfd, name, it.get("keep", False))
+            if it.get("dir") and got["kind"] == "dir":
+                try:
+                    dfd = os.open(name, DIR, dir_fd=pfd)
+                except OSError:
+                    out[path] = {"kind": "missing"}
+                    continue
+                got["entries"] = {}
+                got["more"] = False
+                scripts = set(it.get("scripts", []))
+                stack = [("", dfd, 0)]
+                try:
+                    while stack:
+                        rel, fd, depth = stack.pop()
+                        try:
+                            names = sorted(os.listdir(fd))
+                        except OSError:
+                            names = []
+                        for n in names:
+                            if len(got["entries"]) >= ENTRIES_MOST:
+                                got["more"], got["cut"] = True, rel + n
+                                break
+                            e = file_at(fd, n, SCRIPT_MOST if depth <= 1 and n in scripts else False)
+                            got["entries"][rel + n] = e
+                            if e["kind"] == "dir":
+                                if depth + 1 >= FOLDER_DEPTH:
+                                    got["more"], got["cut"] = True, rel + n
+                                    continue
+                                try:
+                                    stack.append((rel + n + "/", os.open(n, DIR, dir_fd=fd), depth + 1))
+                                except OSError:
+                                    pass
+                        if fd != dfd:
+                            os.close(fd)
+                        if got["more"] and len(got["entries"]) >= ENTRIES_MOST:
+                            break
+                finally:
+                    os.close(dfd)
+                    for _, fd, _ in stack:
+                        os.close(fd)
+            out[path] = got
+        finally:
+            os.close(pfd)
+    return out
 
 
 def open_dir(rel):
@@ -756,7 +1121,20 @@ def main():
         sys.exit(2)
     global ROOT
     root = ROOT = os.path.abspath(sys.argv[2])
-    ROOT_FD = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
+    if sys.argv[1] == "one":
+        # a folder outside the project, which a job's commands may write: reached from / one folder at a time, no link followed, so a
+        # folder on the way swapped for a link leads nowhere (the caller gives its real path)
+        ROOT_FD = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        for part in [x for x in root.split("/") if x]:
+            try:
+                fd = os.open(part, DIR, dir_fd=ROOT_FD)
+            except OSError as e:
+                json.dump({"changed": root + " is no longer the folder it was (" + (e.strerror or "not a folder") + ")"}, sys.stdout)
+                sys.exit(3)
+            os.close(ROOT_FD)
+            ROOT_FD = fd
+    else:
+        ROOT_FD = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
     if sys.argv[1] == "read":
         try:
             json.dump(read(root, sys.argv[3:]), sys.stdout)
@@ -769,7 +1147,23 @@ def main():
     elif sys.argv[1] == "apply":
         json.dump(apply(json.load(sys.stdin)), sys.stdout)
     elif sys.argv[1] == "gits":
-        json.dump(gits(int(sys.argv[3]) if len(sys.argv) > 3 else GITS_MOST), sys.stdout)
+        given = sys.stdin.read() if not sys.stdin.isatty() else ""
+        known = json.loads(given).get("known") if given.strip() else None
+        json.dump(gits(int(sys.argv[3]) if len(sys.argv) > 3 else GITS_MOST, float(sys.argv[4]) if len(sys.argv) > 4 else GITS_SECONDS,
+                       set(known) if known is not None else None), sys.stdout)
+    elif sys.argv[1] == "files":
+        json.dump(files(json.load(sys.stdin)), sys.stdout)
+    elif sys.argv[1] == "reach":
+        json.dump(reach(json.load(sys.stdin)), sys.stdout)
+    elif sys.argv[1] == "one":
+        try:
+            json.dump(one(sys.argv[3]), sys.stdout)
+        except Changed as c:
+            json.dump({"changed": str(c)}, sys.stdout)
+            sys.exit(3)
+        except TooMuch as t:
+            json.dump({"toomuch": str(t), "most": CARRY_MOST}, sys.stdout)
+            sys.exit(4)
     else:
         sys.exit(2)
 

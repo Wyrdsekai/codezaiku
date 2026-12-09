@@ -606,6 +606,17 @@ public final class Sandbox {
         return out;
     }
 
+    /**
+     * The folders that are a job's own, by real paths and made of nothing: the project's environment folder (its home, its cache unless
+     * the person chose another, the temporary folder kept there when the system's cannot be had) and the job's temporary folder. No
+     * person keeps work in them, so a repository there is a job's.
+     */
+    public static List<Path> ownedBy(Path project) {
+        Path root = project == null ? Path.of(".") : project;
+        Path dir = SandboxRules.real(ProjectEnv.dirFor(root));
+        return List.of(dir, SandboxRules.real(tmpPathFor(dir)));
+    }
+
     /** Where {@link #tmpFor} puts the job's temporary folder, made of nothing. */
     private static Path tmpPathFor(Path dir) {
         Path base = Path.of(System.getProperty("java.io.tmpdir", "/tmp"));

@@ -125,7 +125,8 @@ class GitIdentityTest {
     void aWriteThatRunsOutOfTimeIsNotTriedAgainInThisProgram() throws Exception {
         setUp("[user]\n\tname = Test Person\n\temail = test@example.invalid\n");
         Sandbox.identityMillis = 1_000;
-        Sandbox.identityTidyForTests = "sleep 6174";
+        String standIn = "sleep " + ProgramOutputTest.L[0];   // this run's own: the look below is by command line on the whole machine
+        Sandbox.identityTidyForTests = standIn;
         Path runHome = Sandbox.folders(project).home();
         long t0 = System.nanoTime();
         Sandbox.gitIdentity(project, runHome);
@@ -137,7 +138,7 @@ class GitIdentityTest {
         assertTrue(second < 300, "not tried again in this program: " + second + " ms");
         Thread.sleep(300);
         List<Long> left = new ArrayList<>();
-        ProcessHandle.allProcesses().forEach(h -> { if (h.info().commandLine().orElse("").endsWith("sleep 6174")) left.add(h.pid()); });
+        ProcessHandle.allProcesses().forEach(h -> { if (h.info().commandLine().orElse("").endsWith(standIn)) left.add(h.pid()); });
         assertEquals(List.of(), left, "what it started was ended");
     }
 

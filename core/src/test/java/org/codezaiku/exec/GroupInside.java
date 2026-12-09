@@ -231,7 +231,8 @@ public final class GroupInside {
     /**
      * Round 12, B5 and D3: three prompts of one folder, each a job of its own, as ACP runs them. The first leaves two processes for its
      * end; the second leaves one and is cancelled (JobGroup.stop, as the cancel calls it); the third runs nothing. Each prompt's end
-     * (jobEnding, as the loop reads it) says what its own end or its own cancel ended, never an earlier prompt's.
+     * (jobEnding, as the loop reads it) says what its own end ended and, apart from that, what its own cancel had ended, never an
+     * earlier prompt's.
      */
     static void stopLast(Path tmp) throws Exception {
         Path a = Files.createDirectories(tmp.resolve("a"));
@@ -247,6 +248,7 @@ public final class GroupInside {
         JobGroup.Ended second = JobGroup.jobEnding(a);
         RulePaths.jobEnds(a);
         result("second", second == null ? "none" : second.count() + " " + second.names());
+        result("secondByCancel", second == null || second.byCancel() == null ? "none" : second.byCancel().count() + " " + second.byCancel().names());
         result("secondLine", JobGroup.line(second));
         RulePaths.jobBegins(a);
         JobGroup.Ended third = JobGroup.jobEnding(a);
@@ -260,5 +262,7 @@ public final class GroupInside {
         JobGroup.Ended fourth = JobGroup.jobEnding(a);
         RulePaths.jobEnds(a);
         result("fourth", fourth == null ? "none" : fourth.count() + " " + fourth.names());
+        result("fourthByCancel", fourth == null || fourth.byCancel() == null ? "none" : fourth.byCancel().count() + " " + fourth.byCancel().names());
+        result("fourthLine", JobGroup.line(fourth));
     }
 }
