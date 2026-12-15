@@ -43,7 +43,8 @@ work until each job is one thing. A larger piece goes to a stronger model, which
 
 - `--check '<command>'` is the one command that decides the work is done. Its exit code is the verdict: 0 passed, anything else
   failed. Name the tests of this piece, never a whole suite that takes minutes: the job runs it many times. The model is told
-  it is how the project's tests are run. `--check-timeout <seconds>` is its limit (180).
+  it is how the project's tests are run. `--check-timeout <seconds>` is its limit (180); a check that does not finish within it
+  fails the job.
 - `--rules <text|@FILE>` are your standing rules for the job. The model sees them on every turn.
 - `--without <name>,<name>` gives every command of the job a stand-in for each program, which says it is not available. Name
   the programs that reach outside the workspace and that this job has no business running.

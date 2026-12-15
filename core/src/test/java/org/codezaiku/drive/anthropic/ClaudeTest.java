@@ -120,6 +120,7 @@ class ClaudeTest {
         Claude noKey = new Claude("https://api.anthropic.com", () -> " ", (m, u, h, b, t, l) -> fail("nothing is sent without a key"), ms -> { });
         Claude.Refused none = assertThrows(Claude.Refused.class, () -> noKey.chat("claude-x-e", ask("claude-x-e"), Duration.ofSeconds(5), null, null));
         assertTrue(none.getMessage().contains("codezaiku config set api.key"), none.getMessage());
+        assertTrue(none.getMessage().contains("codezaiku model key anthropic --file"), "round 13: api.key goes only to the drive's host: " + none.getMessage());
 
         Claude badKey = new Claude("https://api.anthropic.com", () -> "k", (m, u, h, b, t, l) -> new Claude.Answer(401, "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}"), ms -> { });
         Claude.Refused r = assertThrows(Claude.Refused.class, () -> badKey.chat("claude-x-e", ask("claude-x-e"), Duration.ofSeconds(5), null, null));

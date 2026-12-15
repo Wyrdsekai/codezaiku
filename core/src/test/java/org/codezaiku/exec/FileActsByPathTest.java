@@ -55,8 +55,8 @@ class FileActsByPathTest {
                 "the settings files and CodeZaiku's home folder: ~/.codezaiku, ~/.codeplane, the person's config file, /etc/codezaiku");
         may("org.codezaiku.FamiliarMain", 34,
                 "verbs' own files: the settings, files the person names (a goal, a value, ops out and audit, a patch outside the project), ~/.codezaiku/web, the ~/.cargo registry, knowledge packs, a review base's spelling, a SARIF file outside the folders jobs write (a link at its name refused), the project root's own names for reverse, the working folder of a build verb; four snapshot helpers no one calls");
-        may("org.codezaiku.Gpu", 8,
-                "/sys and /dev: what cards the machine has");
+        may("org.codezaiku.Gpu", 9,
+                "/sys and /dev: what cards the machine has, and for an AMD device whether the kernel names the maker of its memory (a card) or not (graphics in the processor)");
         may("org.codezaiku.Install", 2,
                 "looks for the install's own card folders, and for the program's own source tree when it runs from one (its settings.gradle.kts), never the working folder");
         may("org.codezaiku.ModelServer", 83,

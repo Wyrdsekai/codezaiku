@@ -94,7 +94,10 @@ class SavedModelsTest {
         assertEquals("sk-or-1", DriveClient.keyFor("https://openrouter.ai/api/v1/chat/completions"));
         assertNull(DriveClient.keyFor("https://api.openai.com/v1"), "another host gets nothing of it");
         Config.set("CODEZAIKU_API_KEY", "sk-any");
-        assertEquals("sk-any", DriveClient.keyFor("https://api.openai.com/v1"), "the one key setting serves a host with no key of its own");
+        assertNull(DriveClient.keyFor("https://api.openai.com/v1"), "the one key setting goes only to the host of the model server setting (round 13)");
+        Config.set("CODEZAIKU_DRIVE", "https://api.openai.com");
+        assertEquals("sk-any", DriveClient.keyFor("https://api.openai.com/v1"), "the one key setting serves the host of the model server setting");
+        assertEquals("sk-any", DriveClient.keyFor("openai"), "a host word is its address's host");
         assertEquals("sk-or-1", DriveClient.keyFor("https://openrouter.ai/api/v1"), "a host's own key wins over it");
         assertEquals("openrouter.ai", DriveClient.hostOf("https://openrouter.ai/api/v1")); assertNull(DriveClient.hostOf("not an address")); assertNull(DriveClient.hostOf(null));
         SavedModels.put("or", "openrouter", "m", null, null, null, null);

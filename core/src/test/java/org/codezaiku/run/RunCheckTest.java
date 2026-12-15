@@ -93,19 +93,34 @@ class RunCheckTest {
         }
     }
 
-    @Test void aCheckThatRanOutOfTimeIsSaidAsThatNotAsAFailingSuite() throws Exception {
+    /**
+     * Round 13: the caller's own check that ran out of time is not a success. It was reported {@code untested}, whose exit code is 0, so a
+     * caller that reads the exit code saw success for a check that never finished (found 2026-12-15). It is {@code failed}, exit 1, and
+     * the check field says in words that it did not finish within its limit; the counts stay those of no verdict.
+     */
+    @Test void aCheckThatRanOutOfTimeIsAFailureSaidAsThatNotAsAFailingSuite() throws Exception {
         Path proj = withDetectedTests(tmp.resolve("detected.log"));
         try (RecordingModel m = RunPins.model()) {
             RunPins.Ran r = RunPins.run(proj, RunPins.TASK, "--drive", m.url(), "--model", "stand-in", "--check", "sleep 30", "--check-timeout", "1");
             boolean told = m.requests().stream().anyMatch(q -> RecordingModel.userText(q).contains(
                     "TIMED OUT after 1 seconds (the time limit given with the task for this check); nothing it printed counts."));
             assertTrue(told, "the model is told the check ran out of time");
+            assertEquals("failed:1", r.status() + ":" + r.exit(), "the status and exit code of a failure, never those of a success: " + r.doc());
             JsonNode c = r.doc().path("check");
             assertTrue(c.path("timedOut").asBoolean(), c.toString());
             assertTrue(c.path("seconds").asLong() < 15, "killed at its limit: " + c);
+            assertEquals("the check did not finish within its limit of 1 second, so the job is reported as failed", c.path("note").asText(), c.toString());
             assertFalse(r.doc().path("testsRan").asBoolean(), "no verdict, not a red one");
             assertEquals(0, r.doc().path("testsFailed").asInt());
-            assertEquals("untested", r.status());
+        }
+    }
+
+    /** A check that finished within its limit says nothing of one: the field is as before. */
+    @Test void aCheckThatFinishedHasNoNote() throws Exception {
+        Path proj = RunPins.project(tmp);
+        try (RecordingModel m = RunPins.model()) {
+            RunPins.Ran r = RunPins.run(proj, RunPins.TASK, "--drive", m.url(), "--model", "stand-in", "--check", "exit 1");
+            assertEquals(List.of("command", "exit", "seconds", "timedOut"), RunPins.keys(r.doc().path("check")), r.doc().toString());
         }
     }
 

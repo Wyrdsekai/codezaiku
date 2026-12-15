@@ -165,6 +165,29 @@ class SetupTest {
         assertEquals(1, acts.installs, "the library was installed on a yes");
     }
 
+    /**
+     * Round 13: the key in the settings goes only to the host of the model server the settings name. Setup sent it, unasked, to a new
+     * address the person typed on another host (found 2026-12-15); it asks for that host's key, and the one typed is the settings' key.
+     */
+    @Test
+    void theKeyInTheSettingsIsNotSentToAnotherHostTyped(@TempDir Path home) throws Exception {
+        Files.createDirectories(home.resolve(".codezaiku"));
+        Files.writeString(home.resolve(".codezaiku").resolve("config"), "drive = https://api.example.com/v1\napi.key = general-key-of-the-test\n");
+        List<String> sent = new ArrayList<>();
+        String other = "https://other.example.test/v1";
+        Setup.Probe probe = new Setup.Probe() {
+            @Override public List<String> models(String base, String key) { sent.add(base + " " + key); return base.equals(other) ? List.of("big-model") : null; }
+            @Override public String chat(String base, String model, String key) { sent.add(base + " " + key); return base.equals(other) ? "ready" : "!nothing is answering at that address"; }
+        };
+        String out = run(home, String.join("\n", other, "own-key-of-the-test", "", "n") + "\n", probe, new FakeActs(), false);
+        assertTrue(out.contains("Does it need a key?"), "the new host's key is asked for: " + out);
+        assertTrue(sent.stream().anyMatch(s -> s.startsWith("https://api.example.com") && s.endsWith(" general-key-of-the-test")),
+                "the settings' own host is asked with the settings' key: " + sent);
+        for (String s : sent) if (s.startsWith(other)) assertEquals(other + " own-key-of-the-test", s, "the other host is sent only the key typed for it: " + sent);
+        String c = cfg(home);
+        assertTrue(c.contains("drive = " + other) && c.contains("own-key-of-the-test"), c);
+    }
+
     @Test
     void theLibraryStepDefaultsToNoAndSearchFallsBack(@TempDir Path home) throws Exception {
         var acts = new FakeActs(); acts.library = false;

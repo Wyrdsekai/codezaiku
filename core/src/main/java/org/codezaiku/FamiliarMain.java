@@ -166,7 +166,7 @@ public final class FamiliarMain {
     private static final String MODEL = Config.get("CODEZAIKU_MODEL", "local-model");
 
     /** Reported by `codezaiku --version` and by the MCP server handshake. */
-    public static final String VERSION = "0.3.24";
+    public static final String VERSION = "0.3.25";
 
     /**
      * Lucene announces on every start that the vector incubator module is not enabled. It is
@@ -643,7 +643,7 @@ public final class FamiliarMain {
             String baseUrl = driveArg(args, 3);
             int maxIter = args.length >= 5 ? Integer.parseInt(args[4]) : 25;
             String outPath = args.length >= 6 ? args[5] : null;
-            ops(target, incident, baseUrl, maxIter, outPath, null, null);
+            ops(target, incident, baseUrl, maxIter, outPath, null, (String) null);
             return;
         }
         if (args.length >= 2 && args[0].equals("fix")) {
@@ -654,6 +654,7 @@ public final class FamiliarMain {
             // App-health endpoint + verify command are AUTO-DISCOVERED from the project; no per-stack env needed.
             var scope = OpsDiscovery.parseScope(args[1]);
             String ceiling = args.length >= 3 ? args[2] : "propose";
+            ceilingOrExit("fix", ceiling);
             String incident = args.length >= 4 ? resolveGoal(args[3])
                     : "Investigate the '" + scope.project() + "' stack for any degraded service and restore it.";
             String baseUrl = driveArg(args, 4);
@@ -670,6 +671,7 @@ public final class FamiliarMain {
             // scope: <project> (local docker) | ssh://[user@]host/<project> (remote host over ssh).
             var scope = OpsDiscovery.parseScope(args[1]);
             String ceiling = args.length >= 3 ? args[2] : "guarded";
+            ceilingOrExit("watch", ceiling);
             int interval = args.length >= 4 ? Integer.parseInt(args[3]) : 60;
             String baseUrl = driveArg(args, 4);
             watch(scope.target(), scope.project(), ceiling, interval, baseUrl);
@@ -689,6 +691,7 @@ public final class FamiliarMain {
             String baseUrl = driveArg(args, 2);
             int maxIter = args.length >= 4 ? Integer.parseInt(args[3]) : 20;
             String ceiling = args.length >= 5 ? args[4] : null;
+            ceilingOrExit("triage", ceiling);
             triage(target, baseUrl, maxIter, ceiling);
             return;
         }
@@ -769,6 +772,7 @@ public final class FamiliarMain {
             int interval = args.length >= 3 ? Integer.parseInt(args[2]) : 120;
             String baseUrl = driveArg(args, 3);
             String ceiling = args.length >= 5 ? args[4] : "guarded";
+            ceilingOrExit("watch-machine", ceiling);
             watchMachine(target, interval, baseUrl, ceiling);
             return;
         }
@@ -1023,6 +1027,14 @@ public final class FamiliarMain {
      *  HTTP client as a malformed target and fails far from the cause. */
     private static String driveArg(String[] args, int idx) {
         return (args.length > idx && !args[idx].isBlank()) ? args[idx] : DEFAULT_DRIVE;
+    }
+
+    /** An ops command's ceiling word that names no level ends the command before anything runs, with the five named (round 13: it was guarded). */
+    private static void ceilingOrExit(String verb, String ceiling) {
+        String why = OpsAuthority.refusal(ceiling);
+        if (why == null) return;
+        System.err.println("codezaiku " + verb + ": " + why);
+        System.exit(2);
     }
 
     /**
@@ -1369,12 +1381,24 @@ public final class FamiliarMain {
      *  for attention. Returns a human-readable report; used by the CLI {@code triage} verb + MCP {@code
      *  explore_and_fix} tool. */
     public static String triage(String target, String baseUrl, int maxIter, String ceiling) {
+        return triage(target, baseUrl, maxIter, OpsAuthority.Asked.owner(ceiling));
+    }
+
+    /**
+     * As above, with who asked for the ceiling: the owner's word at the command line acts as it always did; a caller's (MCP's
+     * explore_and_fix) is held to the owner's level, and the restart of a dead container is withheld unless that level acts and the
+     * kill-switch is off (round 13: a caller's "guarded" restarted containers whatever the owner had set).
+     */
+    public static String triage(String target, String baseUrl, int maxIter, OpsAuthority.Asked asked) {
+        String ceiling = asked.word();
+        OpsAuthority callers = asked.caller() ? OpsAuthority.fromEnv(asked) : null;
         var exec = Exec.forTarget(target);
         var issues = MachineTriage.explore(exec);
         int scanned = MachineTriage.composeProjectCount(exec);
         StringBuilder rep = new StringBuilder();
         rep.append("machine triage on ").append(exec.describe()).append(": scanned ").append(scanned)
                 .append(" compose stack(s); ").append(issues.size()).append(" issue(s) found.\n");
+        if (callers != null && callers.said() != null) rep.append("[AUTHORITY] ").append(callers.said()).append('\n');
         // P3: one-shot triage also reports the proactive NOW-thresholds (a single scan has no trend
         // baseline — projections need the long-lived watch loop). Forecast-only, never acted on here.
         for (var p : new ProactiveScan(exec).scan())
@@ -1400,7 +1424,8 @@ public final class FamiliarMain {
             System.out.println(rep);
             return rep.toString();
         }
-        boolean mayAct = "guarded".equals(ceiling) || "unattended".equals(ceiling);
+        boolean mayAct = callers != null ? callers.mayAct() : "guarded".equals(ceiling) || "unattended".equals(ceiling);
+        String heldAt = callers != null ? callers.ceiling().name().toLowerCase(Locale.ROOT) + (callers.halted() ? ", kill-switch on" : "") : ceiling;
         for (var iss : issues) {
             if ("compose".equals(iss.kind())) {
                 String sym = iss.symptom().toLowerCase();
@@ -1411,7 +1436,7 @@ public final class FamiliarMain {
                 if (sym.contains("exited") || sym.contains("dead")) {
                     if (!mayAct) {
                         rep.append("\n[PROPOSE] compose '").append(iss.name()).append("' — ").append(iss.symptom())
-                                .append(" (dead container; restart withheld at ceiling=").append(ceiling).append(")\n");
+                                .append(" (dead container; restart withheld at ceiling=").append(heldAt).append(")\n");
                         handled = true;
                     } else {
                         var ids = exec.run("docker ps -aq --filter label=com.docker.compose.project=" + iss.name()
@@ -1432,7 +1457,7 @@ public final class FamiliarMain {
                 if (!handled) {
                     rep.append("\n[FIX] compose '").append(iss.name()).append("' — ").append(iss.symptom())
                             .append(" -> operator\n");
-                    OpsOutcome out = ops(target, iss.symptom(), baseUrl, maxIter, null, iss.name(), ceiling);
+                    OpsOutcome out = ops(target, iss.symptom(), baseUrl, maxIter, null, iss.name(), asked);
                     rep.append("   -> ").append(out.line()).append('\n');
                 }
             } else {
@@ -1446,14 +1471,21 @@ public final class FamiliarMain {
 
     public static OpsOutcome ops(String target, String incident, String baseUrl, int maxIter, String outPath,
                             String projectOverride, String ceilingOverride) {
+        return ops(target, incident, baseUrl, maxIter, outPath, projectOverride, OpsAuthority.Asked.owner(ceilingOverride));
+    }
+
+    /** As above, with who asked for the ceiling: the owner at the command line, or a caller whose word can only lower the owner's level. */
+    public static OpsOutcome ops(String target, String incident, String baseUrl, int maxIter, String outPath,
+                            String projectOverride, OpsAuthority.Asked asked) {
         var drive = new DriveClient(baseUrl, MODEL);
         var exec = Exec.forTarget(target);
         System.out.println("ops: box=" + exec.describe() + "  drive=" + baseUrl + "  maxIter=" + maxIter);
 
         // AUTHORITY LADDER (R0–R4) — decides how much the loop may DO, per the earned rung + a global ceiling +
         // a kill-switch, with an audit trail. Ceiling from the `fix` arg (if any) else CODEZAIKU_OPS_AUTHORITY.
-        var authority = OpsAuthority.fromEnv(ceilingOverride);
+        var authority = OpsAuthority.fromEnv(asked);
         System.out.println("ops: authority ceiling=" + authority.ceiling() + (authority.halted() ? "  [KILL-SWITCH: HALTED]" : ""));
+        if (authority.said() != null) System.out.println("ops: " + authority.said());
 
         // SCOPE — which compose stack. From the `fix <scope>` arg (if any) else CODEZAIKU_OPS_STACK_LOCALIZE.
         // The app-health endpoint and verify command are AUTO-DISCOVERED from the project (OpsDiscovery), so a
@@ -2084,6 +2116,10 @@ public final class FamiliarMain {
      * {@code maxRounds}. Returns the last round's outcome.
      */
     private static OpsOutcome fixRounds(String target, String project, String ceiling, String baseUrl, int maxRounds) {
+        return fixRounds(target, project, OpsAuthority.Asked.owner(ceiling), baseUrl, maxRounds);
+    }
+
+    private static OpsOutcome fixRounds(String target, String project, OpsAuthority.Asked ceiling, String baseUrl, int maxRounds) {
         var exec = Exec.forTarget(target);
         String appHealth = OpsDiscovery.appHealthUrl(exec, project);
         Set<String> actedOn = new HashSet<>();   // roots we auto-remediated
@@ -2156,7 +2192,8 @@ public final class FamiliarMain {
                     var predictions = proactive.scan();
                     for (var p : predictions) {
                         if (!alreadyWarned.add(p.kind() + "|" + p.subject())) continue;  // once per subject per run
-                        System.out.println("[watch #" + cycle + "] PROACTIVE " + p.line());
+                        // what the audit line and the alert mask, the watch's own line (a service's log) masks too (round 13)
+                        System.out.println("[watch #" + cycle + "] PROACTIVE " + Redactor.scrub(p.line()));
                         authority.audit("proactive", p.line());
                         authority.alert("proactive", p.line());
                     }
@@ -2168,7 +2205,7 @@ public final class FamiliarMain {
                     if (secAlerts.available()) {
                         for (var d : secAlerts.recent(Math.max(5, intervalSec / 60 + 5))) {
                             if (!seenDetections.add(d.rule() + "|" + d.subject())) continue;
-                            System.out.println("[watch #" + cycle + "] INTRUSION " + d.line());
+                            System.out.println("[watch #" + cycle + "] INTRUSION " + Redactor.scrub(d.line()));
                             authority.audit("intrusion", d.line());
                             authority.alert("intrusion", d.line());
                         }
@@ -2180,7 +2217,7 @@ public final class FamiliarMain {
                     if (cycle == 1 || cycle % postureEvery == 0) {
                         for (var f : secScan.scan()) {
                             if (!alreadyWarned.add("sec|" + f.check() + "|" + f.subject())) continue;
-                            System.out.println("[watch #" + cycle + "] POSTURE " + f.line());
+                            System.out.println("[watch #" + cycle + "] POSTURE " + Redactor.scrub(f.line()));
                             authority.audit("posture", f.line());
                         }
                     }
@@ -2219,14 +2256,19 @@ public final class FamiliarMain {
                 var req = mapper.readTree(body.isBlank() ? "{}" : body);
                 var scope = OpsDiscovery.parseScope(req.path("scope").asText(""));
                 if (scope.project() == null || scope.project().isBlank()) { respond(ex, 400, "{\"error\":\"'scope' required\"}"); return; }
+                // the caller's ceiling can only lower the level this machine's owner set (round 13: it won over it); a word that is
+                // no level is refused before anything runs
                 String ceiling = req.path("ceiling").asText("propose");
+                String refused = OpsAuthority.refusal(ceiling);
+                if (refused != null) { respond(ex, 400, mapper.writeValueAsString(mapper.createObjectNode().put("error", refused))); return; }
+                OpsAuthority.Asked asked = OpsAuthority.Asked.caller(ceiling);
                 boolean hasIncident = req.has("incident") && !req.path("incident").asText("").isBlank();
                 String incident = hasIncident ? req.path("incident").asText()
                         : "Investigate the '" + scope.project() + "' stack and restore any degraded service.";
                 System.out.println("\nserve: POST /fix target=" + scope.target() + " project=" + scope.project() + " ceiling=" + ceiling);
                 OpsOutcome o = hasIncident
-                        ? ops(scope.target(), incident, baseUrl, 25, null, scope.project(), ceiling)
-                        : fixRounds(scope.target(), scope.project(), ceiling, baseUrl, 5);   // no explicit incident → clear all faults
+                        ? ops(scope.target(), incident, baseUrl, 25, null, scope.project(), asked)
+                        : fixRounds(scope.target(), scope.project(), asked, baseUrl, 5);   // no explicit incident → clear all faults
                 var res = mapper.createObjectNode();
                 res.put("localized", o.localized()); res.put("root", o.root()); res.put("rung", o.rung());
                 res.put("acted", o.acted());

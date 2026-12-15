@@ -17,10 +17,18 @@ import java.util.stream.Stream;
  * target ({@code gfx942}, {@code gfx1151}) comes from the kernel's compute topology, else from the PCI id of the chips
  * households buy. An Intel GPU is vendor {@code 0x8086}; it has no memory of its own, it shares the system's.
  *
+ * <p>An AMD chip built into the processor ({@link #integrated}) has little set aside for it, often half a gigabyte, and borrows
+ * the rest from the system's memory up to a limit the kernel keeps ({@code mem_info_gtt_total}; the kernel's own default, or what
+ * the machine's owner set with {@code ttm.pages_limit}). Sized by the set-aside alone, a machine with 128 GB whose chip may borrow
+ * 110 of them was a card of one gigabyte, and no model was offered for it (2026-12-11, the first such machine we had).
+ *
  * <p>Which llama.cpp build serves on it: CUDA on NVIDIA; ROCm on an Instinct card ({@code gfx9xx}, a compute card with no
  * graphics driver, so Vulkan is not a path there); Vulkan on a Radeon or an APU and on Intel. From REF_AMD_ROCM_OCT2026.
  */
-public record Gpu(Kind kind, String name, double gb, String gfx) {
+public record Gpu(Kind kind, String name, double gb, String gfx, double borrowGb, boolean integrated) {
+
+    /** A card with memory of its own and nothing borrowed: NVIDIA, a discrete AMD card, and what a test stands in for one. */
+    public Gpu(Kind kind, String name, double gb, String gfx) { this(kind, name, gb, gfx, 0, false); }
 
     public enum Kind { nvidia, amd, intel, none }
 
@@ -46,9 +54,12 @@ public record Gpu(Kind kind, String name, double gb, String gfx) {
     public static Gpu kernel() {
         Path amd = amdCardDir();
         if (amd != null) {
-            long bytes = number(amd.resolve("mem_info_vram_total"));
-            String id = text(amd.resolve("device")).replaceFirst("^0x", "");
-            return new Gpu(Kind.amd, "AMD GPU " + id, Math.round(bytes / 1073741824.0), gfxTarget(id));
+            long bytes = number(amd.resolve("mem_info_vram_total")), borrow = number(amd.resolve("mem_info_gtt_total"));
+            String id = text(amd.resolve("device")).replaceFirst("^0x", ""), gfx = gfxTarget(id);
+            if (!integrated(gfx, bytes, borrow, Files.exists(amd.resolve("mem_info_vram_vendor"))))
+                return new Gpu(Kind.amd, "AMD GPU " + id, Math.round(bytes / 1073741824.0), gfx);
+            // a chip in the processor: its set-aside to a tenth of a gigabyte (half a gigabyte is not one), and what the kernel lets it borrow
+            return new Gpu(Kind.amd, "AMD GPU " + id, Math.round(bytes / 107374182.4) / 10.0, gfx, Math.round(borrow / 107374182.4) / 10.0, true);
         }
         try (Stream<Path> cards = Files.list(SYS_DRM)) {
             for (Path c : cards.filter(p -> p.getFileName().toString().startsWith("card")).toList()) {
@@ -120,8 +131,34 @@ public record Gpu(Kind kind, String name, double gb, String gfx) {
         };
     }
 
-    /** An Instinct compute card (gfx9xx: MI210, MI300X, MI350), which llama.cpp serves through ROCm, not Vulkan. */
-    public boolean instinct() { return kind == Kind.amd && gfx.matches("gfx9\\d+[0-9a-f]*"); }
+    /** AMD's graphics built into a processor, by compute target: Ryzen 2000 to 5000 (gfx902, gfx909, gfx90c), 6000 and 7000 (gfx1033 to gfx1037), 7040 and 8040 (gfx1103), Ryzen AI (gfx115x). */
+    static final String INTEGRATED_FAMILIES = "gfx90[29c]|gfx103[3567]|gfx1103|gfx115[0-9a-f]";
+
+    /** AMD's cards with memory of their own, by compute target: Vega and Instinct (gfx9xx), Radeon RX 5000 to 9000. */
+    static final String CARD_FAMILIES = "gfx90[0468a]|gfx9[1-9][0-9a-f]+|gfx101[0-9a-f]|gfx103[0124]|gfx110[012]|gfx120[0-9a-f]";
+
+    /**
+     * Whether an AMD device is graphics built into the processor, which borrow the system's memory, and not a card with memory of
+     * its own. The kernel has no file that says so. By the compute target where it is one we know ({@link #INTEGRATED_FAMILIES},
+     * {@link #CARD_FAMILIES}); for a target we do not know (a chip newer than this program), by two things the kernel does say: it
+     * names no maker of the device's memory chips ({@code mem_info_vram_vendor}, which it shows only for a card's own memory), and the
+     * device may borrow more than it has.
+     */
+    static boolean integrated(String gfx, long ownBytes, long borrowBytes, boolean namesMemoryMaker) {
+        if (gfx.matches(INTEGRATED_FAMILIES)) return true;
+        if (gfx.matches(CARD_FAMILIES)) return false;
+        return !namesMemoryMaker && borrowBytes > ownBytes;
+    }
+
+    /**
+     * Whether an integrated chip's memory is fast enough to hold a large model at a useful speed: the Ryzen AI MAX's (gfx1151, four
+     * channels of memory, where a 35B with few active parameters wrote over fifty tokens a second). The others share two channels with
+     * the processor, as an Intel chip does, and nothing was measured on one.
+     */
+    public boolean fastMemory() { return integrated && gfx.equals("gfx1151"); }
+
+    /** An Instinct compute card (gfx9xx: MI210, MI300X, MI350), which llama.cpp serves through ROCm, not Vulkan; never the graphics in a processor (a Ryzen 5000's are gfx90c). */
+    public boolean instinct() { return kind == Kind.amd && !integrated && gfx.matches("gfx9\\d+[0-9a-f]*"); }
 
     /** The llama.cpp build that serves on this GPU, in a word: cuda, rocm, vulkan, or none. */
     public String build() {
@@ -141,15 +178,20 @@ public record Gpu(Kind kind, String name, double gb, String gfx) {
         return null;
     }
 
-    /** One line for a person: "AMD GPU 74b5 (gfx942), 196 GB set aside for it". */
+    /** One line for a person: "AMD GPU 74b5 (gfx942), 196 GB set aside for it"; "AMD GPU 1586 (gfx1151), in the processor: 0.5 GB set aside for it, and it may borrow 110 GB of the system's memory". */
     public String describe() {
         return switch (kind) {
             case nvidia -> name + ", " + (int) gb + " GB";
-            case amd -> name + (gfx.isEmpty() ? "" : " (" + gfx + ")") + ", " + (int) gb + " GB set aside for it";
+            case amd -> name + (gfx.isEmpty() ? "" : " (" + gfx + ")") + (integrated
+                    ? ", in the processor: " + tenths(gb) + " GB set aside for it, and it may borrow " + tenths(borrowGb) + " GB of the system's memory"
+                    : ", " + (int) gb + " GB set aside for it");
             case intel -> "Intel GPU, sharing the system's memory";
             case none -> "no GPU";
         };
     }
+
+    /** A size in GB as a person reads it: "110", "0.5". */
+    private static String tenths(double gb) { return gb == Math.rint(gb) ? String.valueOf((long) gb) : String.valueOf(Math.round(gb * 10) / 10.0); }
 
     private static String text(Path p) { try { return Files.readString(p).strip(); } catch (IOException | RuntimeException e) { return ""; } }
     private static long number(Path p) { String t = text(p); return t.matches("\\d+") ? Long.parseLong(t) : 0; }

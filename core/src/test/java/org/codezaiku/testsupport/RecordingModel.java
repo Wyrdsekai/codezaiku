@@ -111,7 +111,14 @@ public final class RecordingModel implements AutoCloseable {
     /** Every chat request so far, oldest first. */
     public List<JsonNode> requests() { synchronized (requests) { return List.copyOf(requests); } }
 
+    /** The Authorization header of every request so far, oldest first: "" where a request carried none. */
+    public List<String> keysSent() { synchronized (keys) { return List.copyOf(keys); } }
+
+    private final List<String> keys = new ArrayList<>();
+
     private void answer(HttpExchange ex) throws IOException {
+        String said = ex.getRequestHeaders().getFirst("Authorization");
+        synchronized (keys) { keys.add(said == null ? "" : said); }
         String path = ex.getRequestURI().getPath();
         String upstream = path.startsWith("/upstream/") && path.endsWith("/props") ? path.substring("/upstream/".length(), path.length() - "/props".length()) : null;
         String model = upstream;

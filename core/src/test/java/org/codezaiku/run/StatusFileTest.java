@@ -2,6 +2,9 @@ package org.codezaiku.run;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.codezaiku.Config;
+import org.codezaiku.exec.GitFolders;
+import org.codezaiku.exec.JobGroup;
+import org.codezaiku.exec.RulePaths;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.testsupport.RecordingModel;
 import org.codezaiku.tools.ProjectEnv;
@@ -114,6 +117,68 @@ class StatusFileTest {
             assertEquals("ended", end.path("state").asText());
             for (String k : (Iterable<String>) r.doc()::fieldNames) assertEquals(r.doc().path(k), end.path(k), "the final document, whole: " + k);
             assertTrue(steps.contains("write_file calc.py"), "the last step, in a few plain words: " + steps);
+        }
+    }
+
+    /**
+     * Round 13: the document so far, which every write of the status file is made from, ends nothing of the job. Its builder is the one
+     * that writes the job's document at its end, and it ended the job's processes, the group or the tag a command leaves them in, at
+     * the status file's first write: from then on the job's commands had none, and nothing they left was ended or counted (found
+     * 2026-12-15). A command leaves a process; writes so far are made; it still runs, no end is on record, and the job's end counts it.
+     */
+    @Test void aWriteOfTheStatusFileEndsNothingOfTheJob() throws Exception {
+        Path proj = RunPins.project(tmp).toRealPath();
+        Path status = Files.createDirectories(tmp.resolve("outside")).resolve("status.json");
+        RulePaths.forgetForTests();
+        try {
+            RunVerb.Args a = RunVerb.Args.parse(new String[]{"--text", RunPins.TASK, "--output-format", "json", "-q", "-C", proj.toString(),
+                    "--status-file", status.toString()});
+            RunVerb.State s = new RunVerb.State(a, proj, new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+            // a command of the job that leaves a process running, as one leaves a server for the tests
+            Process p = Sandbox.in(proj).shell("(sleep 310 </dev/null >/dev/null 2>&1 &); echo left").redirectErrorStream(true).start();
+            p.getInputStream().readAllBytes();
+            assertEquals(0, p.waitFor());
+            assertEquals(1, RunJobGroupTest.inFolder(proj).size(), "the command left one process in the project");
+            for (int i = 0; i < 3; i++) s.documentSoFar();   // three writes of the status file, while the job runs
+            assertEquals(1, RunJobGroupTest.inFolder(proj).size(), "the process the command left still runs after the writes so far");
+            assertEquals(null, JobGroup.lastEnded(proj), "no end of the job is on record while it runs");
+            JsonNode end = s.document("untested", null, false);
+            assertEquals(1, end.path("leftRunning").path("count").asInt(-1), "the job's end counts what its command left: " + end.path("leftRunning"));
+            assertTrue(end.path("leftRunning").path("names").toString().contains("sleep"), end.path("leftRunning").toString());
+            assertTrue(RunJobGroupTest.until(() -> RunJobGroupTest.inFolder(proj).isEmpty()), "and ends it");
+        } finally {
+            RulePaths.forgetForTests();
+            for (Long pid : RunJobGroupTest.inFolder(proj)) ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+        }
+    }
+
+    /**
+     * Round 13: nor does the document so far settle the job's folders, which makes them and takes away what stands where one of them
+     * belongs: the job does that at its first command. Under this machine's sandbox, a file left where the job's home folder belongs is
+     * still there after writes so far; the end's reading of the project's git folders (GitFolders.said), which settles, takes it away:
+     * the control.
+     */
+    @Test void aWriteOfTheStatusFileSettlesNothingOfTheJob() throws Exception {
+        Sandbox.Found machine = Sandbox.probe();
+        Assumptions.assumeTrue(machine.on(), "skipped: no sandbox on this machine (" + machine.why() + ")");
+        Path proj = RunPins.project(tmp).toRealPath();
+        Path status = Files.createDirectories(tmp.resolve("outside")).resolve("status.json");
+        Sandbox.forTests(machine);
+        try {
+            RunVerb.Args a = RunVerb.Args.parse(new String[]{"--text", RunPins.TASK, "--output-format", "json", "-q", "-C", proj.toString(),
+                    "--status-file", status.toString()});
+            RunVerb.State s = new RunVerb.State(a, proj, new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+            // the check of the status file's path settles for the project (it asks the sandbox's rules which folders a job writes): that
+            // settling is dropped, as a process that has run no job of the project has none, and the file is left where a folder belongs
+            RulePaths.forgetForTests();
+            Path left = Files.writeString(Files.createDirectories(ProjectEnv.dirFor(proj)).resolve("home"), "a file where the job's home folder belongs\n");
+            for (int i = 0; i < 3; i++) s.documentSoFar();
+            assertTrue(Files.isRegularFile(left), "the writes so far took nothing away: " + left);
+            GitFolders.said(proj);
+            assertFalse(Files.isRegularFile(left), "the control: settling takes it away");
+        } finally {
+            RulePaths.forgetForTests();
+            Sandbox.forTests(null);
         }
     }
 

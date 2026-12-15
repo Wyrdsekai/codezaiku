@@ -48,8 +48,10 @@ many providers serve the model and which are left out; when none is left, a job 
 ## By VRAM
 
 What `model serve install` picks, best first. VRAM is the memory on the graphics card, not the computer's
-RAM; `nvidia-smi` shows it on an NVIDIA card, and on an AMD GPU it is what the BIOS set aside for it (a Ryzen AI
-MAX with 32 GB set aside reads as 32 GB). On a Mac with Apple silicon read the tiers against about two thirds of the
+RAM; `nvidia-smi` shows it on an NVIDIA card, and on an AMD card it is the card's own memory. AMD graphics built
+into the processor (a Ryzen's) have little memory of their own and borrow the computer's RAM: `model serve install`
+counts what the BIOS set aside for them and half the RAM, never more than the system lets them borrow, and stops
+at 8 GB except on a Ryzen AI MAX. On a Mac with Apple silicon read the tiers against about two thirds of the
 unified memory. The rows come from ResearchZosho's measurement of eleven
 models on the same research questions (the facts right, claims made, citations the checker could read, time
 per question) and from CodeZaiku's own coding probes on the two we drive with. A row marked *research* was
@@ -200,9 +202,11 @@ see [BEDROCK.md](BEDROCK.md)). Everything else — OpenRouter, Gemini, Nebius, H
 Together, Fireworks, Moonshot — is driven through the OpenAI chat format, with the request shaped as each takes it: no llama.cpp
 fields, on OpenRouter only the fields the model's endpoints take, a rate limit waited out, an error inside a 200 reported as one.
 
-`CODEZAIKU_API_KEY` is sent as `Authorization: Bearer <key>` on every request, including the health
-probe. Give it bare or already prefixed with `Bearer ` — both work, and it will not be doubled. Leave
-it unset for a local server: llama.cpp and Ollama want no header at all.
+`CODEZAIKU_API_KEY` is sent as `Authorization: Bearer <key>` on every request to the host of
+`CODEZAIKU_DRIVE`, including the health probe, and to no other host. A model on another host (a saved
+model, an overseer, a `--drive` given to one job) needs a key kept for its host: `codezaiku model key
+<host> --file <path>`. Give a key bare or already prefixed with `Bearer ` — both work, and it will not
+be doubled. Leave it unset for a local server: llama.cpp and Ollama want no header at all.
 
 Three things to get right, because each one fails in a way that looks like something else:
 

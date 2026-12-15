@@ -143,7 +143,8 @@ public final class ProjectTests {
         }
         long took = (System.currentTimeMillis() - start) / 1000;
         boolean timedOut = r.exit != 0 && (r.exit == 124 || r.exit == 137 || r.exit == 142 ? took >= secs - 1 : took >= secs);
-        // judged by its exit code and nothing else: 0 passed, anything else failed, out of time no verdict. The excuses read in the
+        // judged by its exit code and nothing else: 0 passed, anything else failed, out of time no verdict (the job is failed for it:
+        // ResultDocument.statusForCheck, round 13). The excuses read in the
         // output of the command the harness detects (no runner installed, no tests collected) are not the caller's to be given.
         Verdict v;
         if (timedOut) v = Verdict.notRun();

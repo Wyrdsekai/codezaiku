@@ -263,19 +263,23 @@ public final class Setup {
         // 1. the model server
         out.println("1. The model. CodeZaiku drives a model that speaks the OpenAI chat API: a local server (llama.cpp, Ollama, LM Studio)");
         out.println("   or a hosted API with a key (OpenAI, DeepSeek, Gemini, OpenRouter and others).");
-        String base = null, model = null, key = Config.get("CODEZAIKU_API_KEY");
+        // a key is sent where the rule of every request sends it (DriveClient.keyFor): the key kept for the host, or the one in the settings
+        // to the host of the model server the settings name, and to no other; a key typed here is the one in the settings from now on
+        String base = null, model = null, key = null;
+        boolean typedKey = false;
         List<String> offered = null;      // the models of the server that was chosen; which one is settled below, by asking it
         String current = Config.get("CODEZAIKU_DRIVE");
         List<String> candidates = new ArrayList<>();
         if (current != null && !current.isBlank()) candidates.add(current);
         for (String u : USUAL) if (!candidates.contains(u)) candidates.add(u);
         for (String cand : candidates) {
-            List<String> ids = probe.models(cand, local(cand) ? null : key);
+            List<String> ids = probe.models(cand, local(cand) ? null : DriveClient.keyFor(cand));
             if (ids == null) continue;
             out.println("   Found a model server at " + cand + (ids.isEmpty() ? "." : " offering " + String.join(", ", ids.subList(0, Math.min(5, ids.size()))) + (ids.size() > 5 ? ", …" : "") + ".")
                     + (cand.equals(current) ? " It is the one in your settings." : ""));
             if (yesNo("   Use it?", true)) {
                 base = cand;
+                key = local(cand) ? null : DriveClient.keyFor(cand);
                 offered = ids;
             }
             break;
@@ -293,9 +297,10 @@ public final class Setup {
             String typed = ask("   Where is your model server? (an address such as http://localhost:11434, or a host word: anthropic, openai, openrouter, gemini, nebius, huggingface, deepseek; or leave blank)", "");
             if (!typed.isBlank()) {
                 base = SavedModels.hostAddress(typed);
+                key = local(base) ? null : DriveClient.keyFor(base);
                 if (!local(base) && (key == null || key.isBlank())) {
                     String k = ask("   Does it need a key? (paste it, or leave blank)", "");
-                    if (!k.isBlank()) key = k;
+                    if (!k.isBlank()) { key = k; typedKey = true; }
                 }
                 offered = probe.models(base, key);
             }
@@ -304,7 +309,7 @@ public final class Setup {
             model = settleModel(base, local(base) ? null : key, offered, model);
             Config.set("CODEZAIKU_DRIVE", base);
             if (model != null && !model.isBlank()) Config.set("CODEZAIKU_MODEL", model);
-            if (key != null && !key.isBlank() && !local(base)) Config.set("CODEZAIKU_API_KEY", key);
+            if (typedKey && !local(base)) Config.set("CODEZAIKU_API_KEY", key);
         } else {
             out.println("   No model server set. `codezaiku model detect` finds one later, `codezaiku model use <address>` names it.");
         }

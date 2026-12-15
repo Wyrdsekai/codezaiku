@@ -304,10 +304,10 @@ public final class ModelServer {
     }
 
     /**
-     * Memory the model may take, in GB: on Linux an NVIDIA card's, or what the BIOS set aside for an AMD GPU (a discrete
-     * card's own memory, an APU's carve-out), or for an Intel GPU half the RAM it shares, up to {@link #INTEL_GB}; on macOS about
-     * seven tenths of unified memory, which is what the system lets the GPU wire; on Windows the NVIDIA card where there
-     * is one, else half the RAM, which is what an integrated card shares.
+     * Memory the model may take, in GB: on Linux an NVIDIA card's, or an AMD card's own memory, or for AMD graphics built into the
+     * processor what is set aside for them and what they may borrow ({@link #integratedGb}), or for an Intel GPU half the RAM it
+     * shares, up to {@link #INTEL_GB}; on macOS about seven tenths of unified memory, which is what the system lets the GPU wire; on
+     * Windows the NVIDIA card where there is one, else half the RAM, which is what an integrated card shares.
      */
     /**
      * The most an Intel GPU is given: it shares the system's memory but not a card's speed (a 4B ran at 9 tokens a second on an
@@ -315,9 +315,29 @@ public final class ModelServer {
      */
     static final double INTEL_GB = 8;
 
+    /**
+     * The share of the computer's RAM a model may borrow through AMD graphics built into the processor: half, as on Windows for any
+     * integrated card. The kernel's own limit is often higher (110 of 128 GB on the first such machine we had, by its owner's setting),
+     * and a model that took all of it would leave the rest of the machine too little. Not measured yet: a measurement on such a
+     * machine would change it.
+     */
+    static final double BORROW_SHARE = 0.5;
+
+    /**
+     * Memory a model may take on AMD graphics built into the processor, in whole GB: what the BIOS set aside for them, which is theirs
+     * alone, and of the RAM what the kernel lets them borrow, at most {@link #BORROW_SHARE} of it. Only the chips with memory fast
+     * enough for a large model get all of that ({@link Gpu#fastMemory}); the others stop at {@link #INTEL_GB}, as an Intel chip does
+     * and for its reason. Until 2026-12-11 the set-aside alone was counted, and a chip with half a gigabyte set aside and 110 GB to
+     * borrow was offered no model.
+     */
+    static double integratedGb(Gpu g, double ram) {
+        double gb = Math.floor(g.gb() + Math.min(g.borrowGb(), ram * BORROW_SHARE));
+        return g.fastMemory() ? gb : Math.min(INTEL_GB, gb);
+    }
+
     public static double budgetGb() {
         return switch (os) {
-            case linux -> { Gpu g = gpu(); yield g.kind() == Gpu.Kind.intel ? Math.min(INTEL_GB, Math.floor(ramGb() * 0.5)) : g.gb(); }
+            case linux -> { Gpu g = gpu(); yield g.kind() == Gpu.Kind.intel ? Math.min(INTEL_GB, Math.floor(ramGb() * 0.5)) : g.integrated() ? integratedGb(g, ramGb()) : g.gb(); }
             case macos -> Math.floor(ramGb() * 0.7);
             case windows -> { double n = nvidiaGb(); yield n > 0 ? n : Math.floor(ramGb() * 0.5); }
         };

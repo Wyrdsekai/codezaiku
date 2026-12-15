@@ -27,14 +27,16 @@ Be clear-eyed about this before running it with authority:
   running engine CLI commands.
 - It reads logs, environment variables and configuration, which routinely contain secrets.
 
-Defaults are conservative: the ceiling is `propose` (it tells you the command rather than running it),
-and security findings are report-only at **every** rung.
+Defaults are conservative: `codezaiku fix` stops at `propose` (it tells you the command rather than running it),
+and security findings are report-only at **every** rung. A program that drives CodeZaiku over MCP, or posts to `serve`, can
+only lower the level you set (`CODEZAIKU_OPS_AUTHORITY`; without it, `propose`, which names a fix and applies none), and a level that is none of the five is
+refused.
 
 ## The guard stack
 
 | Guard | What it prevents |
 |---|---|
-| **Authority ladder** | An unproven fix auto-applying. `observe` < `localize` < `propose` < `guarded` < `unattended`; the effective rung is the minimum of your ceiling and what the situation earned. |
+| **Authority ladder** | An unproven fix auto-applying. `observe` < `localize` < `propose` < `guarded` < `unattended`; the effective rung is the minimum of your ceiling and what the situation earned. A caller's ceiling (MCP, `serve`) is the lower of its word and yours. |
 | **Blast radius 1** | A fix touching any service other than the one localized. Verified to block a bystander restart. |
 | **Host-write guard** | The agent editing host files or the compose file itself. Fixes must act inside the target. |
 | **Rollback** | A destructive fix leaving a service broken. Snapshot → apply → verify → restore on failure. |
@@ -181,7 +183,7 @@ does not look up a host it refuses.
 - **A host let in** (`sandbox.hosts`, or a yes in the chat): a command can send it anything.
 - **A fallback model** (`fallback`): a job whose model does not answer runs on the saved model it names, and sends it what it
   would have sent the first.
-- **An alert webhook** (`CODEZAIKU_OPS_ALERT_WEBHOOK`): the ops commands post their alerts to it.
+- **An alert webhook** (`CODEZAIKU_OPS_ALERT_WEBHOOK`): the ops commands post their alerts to it, masked as the audit trail is.
 - **`codezaiku model serve install`** and **`codezaiku install researchzosho`:** they download from Hugging Face and GitHub, and
   refuse a file whose checksum is not the one recorded for it ("A model on your own machine"). `codezaiku model serve check`
   asks Hugging Face and GitHub about each recorded file without downloading it.
@@ -836,7 +838,8 @@ program's file is in it.
 
 When a job runs on a hosted model, the code it reads and everything else it sends the model go to that host.
 `codezaiku model list` says for each saved model where that is. A key kept for a host (`codezaiku model key`) is sent to
-that host and nowhere else.
+that host and nowhere else. The one key in the settings (`api.key`, `CODEZAIKU_API_KEY`) is sent only to the host of the model
+server the settings name (`drive`); a model on any other host gets the key kept for its host, or none.
 
 Through OpenRouter a model is served by one of several providers, and OpenRouter picks. Every request CodeZaiku sends
 tells it which providers to leave out: those based or running in a place CodeZaiku avoids, by OpenRouter's own list of

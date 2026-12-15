@@ -267,7 +267,8 @@ public final class RunVerb {
             // ended by a signal while the put-back ran: the kill path writes the document (the put-back's account in it), and the round is not kept
             if (AtEnd.ending()) Thread.currentThread().join();
             String status = a.plan ? planStatus(t)
-                    : a.check != null ? ResultDocument.statusForCheck(t.result().done(), state.verdict, t.result().summary())
+                    : a.check != null ? ResultDocument.statusForCheck(t.result().done(), state.verdict, state.checkRan != null && state.checkRan.timedOut(),
+                            t.result().summary())
                     : ResultDocument.statusForRun(t.result().done(), state.verdict, t.result().summary());
             // Derived from the status so the exit code and the document can never contradict.
             exit = ResultDocument.exitFor(status);
@@ -684,7 +685,8 @@ public final class RunVerb {
             if (a.plan) doc.add("readOnly", J.getNodeFactory().textNode(readOnly != null ? readOnly : Sandbox.noneForAReadingJob("plan")));
             doc.add("rules", rules);
             if (ceiling != null) doc.add("ceiling", ceilingField());
-            String gitFolder = GitFolders.said(workspace);   // a .git naming a folder not the project's own: left closed, said once
+            // a .git naming a folder not the project's own: left closed, said once; so far, from what the job settled, never settling it here
+            String gitFolder = soFar ? GitFolders.saidSoFar(workspace) : GitFolders.said(workspace);
             if (gitFolder != null) doc.add("gitFolder", J.getNodeFactory().textNode(gitFolder));
             List<String> sandboxPaths = Sandbox.found().on() ? RulePaths.said(workspace) : List.of();   // links met where rules are made: once each
             if (!sandboxPaths.isEmpty()) doc.add("sandboxPaths", J.valueToTree(sandboxPaths));
@@ -696,8 +698,10 @@ public final class RunVerb {
             if (jobId != null) doc.add("job", KeptJobs.document(jobId, earlier == null ? 1 : earlier.round() + 1, kept, keptUntil, totalCost));
             doc.add("line", lineField(soFar));   // where the job's place in line was; absent when nobody asked for one
             // round 7's field, so after every field that was there before it (web, every job's, stays last of all): present when anything
-            // ran for the job; how many processes were still running at its end and were ended with it, and their names
-            JobGroup.Ended left = JobGroup.end(workspace);
+            // ran for the job; how many processes were still running at its end and were ended with it, and their names. The job's end
+            // alone ends them: the document so far (its status file, written from the job's start) ends nothing, and has no such field
+            // (round 13: its first write ended the job's group before any command, so nothing a command left was ended or counted)
+            JobGroup.Ended left = soFar ? null : JobGroup.end(workspace);
             if (left != null) {
                 ObjectNode l = J.createObjectNode();
                 l.put("count", left.count());
@@ -720,14 +724,24 @@ public final class RunVerb {
             return doc.build();
         }
 
-        /** The command that gave the verdict and how it ended: {command, exit, seconds, timedOut}; {command, ran: false} before it ran. */
+        /**
+         * The command that gave the verdict and how it ended: {command, exit, seconds, timedOut}; {command, ran: false} before it ran. A check
+         * that ran out of time has a {@code note} after them, which says so and what it made of the job (round 13).
+         */
         ObjectNode checkField() {
             ObjectNode c = J.createObjectNode();
             c.put("command", a.check);
             ProjectTests.Ran r = checkRan;
             if (r == null) { c.put("ran", false); return c; }
             c.put("exit", r.exit()).put("seconds", r.seconds()).put("timedOut", r.timedOut());
+            if (r.timedOut()) c.put("note", timedOutNote(a.checkTimeout));
             return c;
+        }
+
+        /** What a check that did not finish within its limit made of the job, in words. */
+        static String timedOutNote(int seconds) {
+            int s = Math.max(1, seconds);
+            return "the check did not finish within its limit of " + s + " second" + (s == 1 ? "" : "s") + ", so the job is reported as failed";
         }
 
         /** What was asked of the job beyond the task, and what happened: the standing rules, the programs it was without. Null when none. */

@@ -371,12 +371,18 @@ public final class DriveClient {
 
     /**
      * The credential for an endpoint: the key kept for its host ({@code codezaiku model key <host> …}, the setting {@code key.<host>})
-     * when there is one, else the one key setting (CODEZAIKU_API_KEY). Null when neither is set.
+     * when there is one; else the one key setting (CODEZAIKU_API_KEY), and only when the endpoint's host is the host of the model server
+     * the settings name (CODEZAIKU_DRIVE). Null otherwise. Every key this program sends a model server, a router or a hosted API comes
+     * from here. Round 13: the one key went to any address with no key of its own (a saved model, an overseer, a fallback, a drive given
+     * with --drive or by an MCP caller), the rule ResearchZosho has had since 2026-09-07.
      */
     public static String keyFor(String endpoint) {
-        String host = hostOf(endpoint);
-        if (host != null) { String own = hostKey(host); if (own != null) return own; }
-        return apiKey();
+        String host = hostOf(endpoint == null ? null : SavedModels.hostAddress(endpoint));   // a host word (openai) is its address's host
+        if (host == null) return null;
+        String own = hostKey(host);
+        if (own != null) return own;
+        String drive = Config.get("CODEZAIKU_DRIVE");
+        return drive != null && host.equals(hostOf(SavedModels.hostAddress(drive))) ? apiKey() : null;
     }
 
     /** The key kept for one host, from the setting {@code key.<host>} (dots as in the host name); null when none is kept. */

@@ -94,14 +94,23 @@ public final class ResultDocument {
      * 0 is a pass whatever its output counts. The rule that a suite which ran no test verified nothing is for the command the harness
      * detects; the caller said what verifies the work.
      */
-    public static String statusForCheck(boolean done, ProjectTests.Verdict v, String summary) {
+    public static String statusForCheck(boolean done, ProjectTests.Verdict v, String summary) { return statusForCheck(done, v, false, summary); }
+
+    /**
+     * As above, with whether the check ran out of time ({@code timedOut}): the caller's own check that did not finish within its limit is
+     * not a success, and it is {@code failed} (exit 1) wherever a red check is; it gives no verdict, so the counts stay those of none
+     * (round 13: it was {@code untested}, exit 0, so a caller that reads the exit code saw success for a check that never finished).
+     */
+    public static String statusForCheck(boolean done, ProjectTests.Verdict v, boolean timedOut, String summary) {
         // stopped at the ceiling: the work was not finished, whatever the check says at that moment (exit 2, as documented for --max-usd)
         if (!done && summary != null && summary.startsWith(CEILING_REACHED)) return "incomplete";
         String marked = statusForRun(done, null, summary);
         if (!done && !"incomplete".equals(marked)) return marked;    // a run that could not proceed, as for any run
-        if (!done) return v != null && v.ran() && !v.passed() ? "failed" : "incomplete";
+        boolean red = timedOut || v != null && v.ran() && !v.passed();
+        if (!done) return red ? "failed" : "incomplete";
+        if (red) return "failed";
         if (v == null || !v.ran()) return "untested";
-        return v.passed() ? "success" : "failed";
+        return "success";
     }
 
     public static String statusFor(boolean done, ProjectTests.Verdict v) {

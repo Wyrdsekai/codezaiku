@@ -44,7 +44,7 @@ that injects them is authoritative and need not care what a machine has in `~/.c
 |---|---|---|
 | `CODEZAIKU_DRIVE` | `http://localhost:8200` | the OpenAI-compatible endpoint, as a **base URL** — CodeZaiku appends `/v1/chat/completions` itself. The only always-required setting. |
 | `CODEZAIKU_MODEL` | `local-model` | the `model` field sent with each request |
-| `CODEZAIKU_API_KEY` | unset | sent as `Authorization: Bearer <key>`. Required by most hosted providers, unwanted by a local server. |
+| `CODEZAIKU_API_KEY` | unset | sent as `Authorization: Bearer <key>` to the host of `CODEZAIKU_DRIVE`, and to no other host: a `--drive` or a saved model on another host needs a key kept for its host (`codezaiku model key <host> --file <path>`). Required by most hosted providers, unwanted by a local server. |
 
 `CODEZAIKU_MODEL` matters for Ollama, LM Studio, vLLM and hosted APIs, which use it to **select** a
 model; llama.cpp ignores it and serves whatever is loaded. Everything else is optional — see
@@ -200,7 +200,7 @@ through OpenRouter that line names the providers too (`served`).
 | `0` | `planned` | `run --plan` handed over its plan; nothing was written. |
 | `0` | `reviewed` | `review` finished; its findings are the model's, each placed by the harness or set apart. |
 | `2` | `incomplete` | stopped on its turn budget, or at its `--max-usd` ceiling. `files[]` still describes real work — it may have produced exactly what you asked and then kept looking for more to do. |
-| `1` | `failed` | an oracle failed, or the run did. |
+| `1` | `failed` | an oracle failed, a `--check` did not finish within its limit, or the run did. |
 | `143` | — | killed; see *Cancellation*. |
 
 Treat `2` as "ran out of room", not "went wrong". It used to be reported as `failed` with exit `1`,
@@ -361,16 +361,18 @@ loaded), the window is asked again once the server has answered, and a job that 
 in a field after the others: `"contextWindow": {"tokens": 8192, "assumed": true, "note": "…set CODEZAIKU_CTX…"}`.
 
 **`--check '<command>'`** is the check of the job. Its verdict is its exit code: `0` passed, anything else failed (whatever it
-printed), out of time no verdict. A check that exits `0` makes a finished run `success` even when its output counts no test; the
+printed); a check that does not finish within its limit fails too. A check that exits `0` makes a finished run `success` even when its output counts no test; the
 rule that a run of no tests verified nothing is for the test command CodeZaiku finds itself. The loop holds the work to it (the model's `task_done` is answered with its
 result, once, when it fails), the model is told this is how the project's tests are run, and after the loop it gives the verdict
 (`status`, `testsRan` and the counts, read from its output as before). The harness runs no other test in the job: not the
 project's own test command, not the end-of-run green check, not the app boot. It runs from the workspace's root, in the
-project's environment, as written. `--check-timeout <seconds>` (180) is its limit each run; a check that runs out of time gives
-no verdict (`testsRan: false`) and says so:
+project's environment, as written. `--check-timeout <seconds>` (180) is its limit each run; a check that runs out of time makes
+the job `failed` (exit `1`), gives no test counts (`testsRan: false`), and says so in a `note`:
 
 ```json
 "check": { "command": "./gradlew test --tests CalcTest", "exit": 0, "seconds": 41, "timedOut": false }
+"check": { "command": "./gradlew test", "exit": 124, "seconds": 600, "timedOut": true,
+           "note": "the check did not finish within its limit of 600 seconds, so the job is reported as failed" }
 ```
 
 **`--report`** makes one more model call after the loop, however it ended, that offers a single tool, `hand_back`. The loop's

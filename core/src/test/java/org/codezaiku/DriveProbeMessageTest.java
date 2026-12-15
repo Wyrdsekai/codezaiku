@@ -48,6 +48,19 @@ class DriveProbeMessageTest {
         }
     }
 
+    /** Round 13: the one key goes only to the host of CODEZAIKU_DRIVE, and a refused key names the host to keep a key for, by its name. */
+    @Test
+    void aRejectedCredentialNamesTheHostToKeepAKeyFor() throws Exception {
+        Method m = Doctor.class.getDeclaredMethod("classify", int.class, String.class, String.class);
+        m.setAccessible(true);
+        Object r = m.invoke(null, 401, "{\"error\":\"invalid key\"}", "https://api.example.test/v1");
+        Method detail = r.getClass().getDeclaredMethod("detail");
+        detail.setAccessible(true);
+        String said = (String) detail.invoke(r);
+        assertTrue(said.contains("codezaiku model key api.example.test --file <path to the key>"), said);
+        assertTrue(said.contains("it is sent only to the host of CODEZAIKU_DRIVE"), said);
+    }
+
     @Test
     void aUrlThatAlreadyCarriesV1IsNamedAsSuch() throws Exception {
         Result r = classify(404, "not found");

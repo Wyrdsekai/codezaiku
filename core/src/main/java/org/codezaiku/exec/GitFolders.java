@@ -120,6 +120,17 @@ public final class GitFolders {
         return of(project).refused();
     }
 
+    /**
+     * As {@link #said}, from what is already settled for the job and never settling it (which may make the job's folders, or take away what
+     * stands where one belongs): for the job's document while it runs, its status file, which does nothing of the job's. Null before the
+     * job's first command settled it.
+     */
+    public static String saidSoFar(Path project) {
+        if (project == null || !Sandbox.found().on()) return null;
+        RulePaths.Settled s = RulePaths.kept(project);
+        return s == null ? null : s.git().refused();
+    }
+
     /** Where this program's own git is pointed for a refused {@code .git}: inside CodeZaiku's home, which no command of a job can write. */
     static Path notAGitFolder() { return Config.home().resolve("sandbox").resolve("not-a-git-folder"); }
 

@@ -131,7 +131,7 @@ public final class Claude {
     private Map<String, String> headers() {
         String k = key.get() == null ? "" : key.get().strip();
         // a gateway in front of the API may hold the key itself; the API does not answer without one
-        if (k.isEmpty() && isAnthropic(base)) throw new Refused(401, "The Claude API needs a key. Put yours in the settings: `codezaiku config set api.key <your key>` (it is kept in ~/.codezaiku/config and sent only to the Claude API).");
+        if (k.isEmpty() && isAnthropic(base)) throw new Refused(401, "The Claude API needs a key. Keep yours for its host: `codezaiku model key anthropic --file <path to the key>` (it is kept in ~/.codezaiku/config and sent only to the Claude API); or, when the Claude API is the model server the settings name, `codezaiku config set api.key <your key>`.");
         if (k.regionMatches(true, 0, "Bearer ", 0, 7)) k = k.substring(7).strip();
         Map<String, String> h = new LinkedHashMap<>();
         if (!k.isEmpty()) h.put("x-api-key", k);
@@ -234,7 +234,7 @@ public final class Claude {
 
     private String explain(int status, String body, String model) {
         String said = message(body).strip(), apiSaid = said.isEmpty() ? "" : " The API said: " + said;
-        if (status == 401) return "The Claude API did not accept the key. Check `api.key` in the settings (`codezaiku config set api.key <your key>`); keys are made at console.anthropic.com." + apiSaid;
+        if (status == 401) return "The Claude API did not accept the key. Check the key kept for it (`codezaiku model key anthropic --file <path to the key>`), or `api.key` when the Claude API is the model server the settings name; keys are made at console.anthropic.com." + apiSaid;
         if (status == 403) return "This key is not allowed to do this. What a key may use is set in the Claude Console, in the workspace the key belongs to." + apiSaid;
         if (status == 404) return "The Claude API does not know the model \"" + model + "\". Check the model's name in the settings (`codezaiku config set model <name>`); it is written like claude-opus-5-5." + apiSaid;
         if (status == 413) return "The request is larger than the Claude API accepts." + apiSaid;

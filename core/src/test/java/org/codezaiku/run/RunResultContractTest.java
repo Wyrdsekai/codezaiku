@@ -201,6 +201,20 @@ class RunResultContractTest {
         assertEquals(keysBefore, keys.subList(0, keysBefore.size()), "after the ones a host already reads, in their order");
     }
 
+    /**
+     * Round 13: the caller's check that ran out of time is a failure, exit 1, wherever a red check is: a finished run, one that ran out of
+     * turns. Stopped at the ceiling it is incomplete, as for any check. A check that did not run at all stays as it was.
+     */
+    @Test void aCheckThatRanOutOfTimeIsAFailure() {
+        ProjectTests.Verdict none = ProjectTests.Verdict.notRun();
+        assertEquals("failed", ResultDocument.statusForCheck(true, none, true, "Done."));
+        assertEquals(1, ResultDocument.exitFor(ResultDocument.statusForCheck(true, none, true, "Done.")));
+        assertEquals("failed", ResultDocument.statusForCheck(false, none, true, "ran out of turns"));
+        assertEquals("incomplete", ResultDocument.statusForCheck(false, none, true, ResultDocument.CEILING_REACHED + " the next call could cost more"));
+        assertEquals("untested", ResultDocument.statusForCheck(true, none, false, "Done."), "a check that gave no verdict and did not run out of time");
+        assertEquals("untested", ResultDocument.statusForCheck(true, none, "Done."), "the form without it, as before");
+    }
+
     /** 1d, 4: a run stopped at the ceiling is incomplete, exit 2, whatever its check says at that moment: the work was not finished. */
     @Test void aRunStoppedAtTheCeilingIsIncompleteWhateverItsCheckSays() {
         String summary = ResultDocument.CEILING_REACHED + " the next model call could cost up to $0.2000";

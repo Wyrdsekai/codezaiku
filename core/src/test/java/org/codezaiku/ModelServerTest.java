@@ -370,6 +370,36 @@ class ModelServerTest {
         assertNull(ModelServer.offer());
     }
 
+    /**
+     * AMD graphics built into the processor are sized by what the BIOS set aside for them and what they may borrow of the RAM, not by
+     * the set-aside alone. Until 2026-12-11 a Ryzen AI MAX with 128 GB, half a gigabyte set aside and 110 GB to borrow had "about 1 GB
+     * for the model", and nothing was installed.
+     */
+    @Test
+    void onLinuxAmdGraphicsInTheProcessorAreSizedByWhatTheyMayBorrow() throws Exception {
+        amdMachine("0x1586", 536870912L, "cpu_cores_count 0\nsimd_count 80\ngfx_target_version 110501\n", false);   // the figures of the machine itself, beside the stand-in's 64 GB of RAM
+        Path d = Gpu.SYS_DRM.resolve("card0").resolve("device");
+        Files.writeString(d.resolve("mem_info_gtt_total"), "118111600640\n");
+        assertNull(ModelServer.unsupported(), ModelServer.unsupported());
+        assertEquals(32, (int) ModelServer.budgetGb(), "half a gigabyte set aside and half of 64 GB of RAM: less than the 110 GB it may borrow");
+        assertTrue(ModelServer.offer().startsWith("Serve qwen3.8-27b on this machine on demand (Vulkan in Docker)"), ModelServer.offer());
+        Files.writeString(d.resolve("mem_info_gtt_total"), (12L << 30) + "\n");
+        assertEquals(12, (int) ModelServer.budgetGb(), "never more than the kernel lets it borrow");
+        assertTrue(ModelServer.offer().startsWith("Serve qwen3.5-9b on this machine"), ModelServer.offer());
+        // a Ryzen laptop's graphics (two channels of memory): the Intel chip's 8 GB, whatever they may borrow
+        Files.writeString(d.resolve("device"), "0x15bf\n");
+        Files.writeString(Gpu.SYS_KFD.resolve("1").resolve("properties"), "gfx_target_version 110003\n");
+        Files.writeString(d.resolve("mem_info_vram_total"), (2L << 30) + "\n");
+        Files.writeString(d.resolve("mem_info_gtt_total"), (32L << 30) + "\n");
+        assertEquals(8, (int) ModelServer.budgetGb());
+        assertTrue(ModelServer.offer().startsWith("Serve qwen3.5-9b on this machine on demand (Vulkan in Docker)"), ModelServer.offer());
+        // a Radeon card keeps its own memory beside any amount of RAM
+        Files.writeString(d.resolve("device"), "0x744c\n");
+        Files.writeString(Gpu.SYS_KFD.resolve("1").resolve("properties"), "gfx_target_version 110000\n");
+        Files.writeString(d.resolve("mem_info_vram_total"), (16L << 30) + "\n");
+        assertEquals(16, (int) ModelServer.budgetGb());
+    }
+
     @Test
     void onLinuxARadeonOrAnApuServesThroughTheVulkanContainerWithTheRenderDevices(@TempDir Path tmp) throws Exception {
         amdMachine("0x1586", 32L << 30, null, false);   // a Ryzen AI MAX with 32 GB set aside in the BIOS; no compute topology, the PCI id names it

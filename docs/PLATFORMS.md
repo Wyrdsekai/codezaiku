@@ -27,6 +27,44 @@ server, all runs the same day:
 The macOS run reached the model server through an ssh tunnel to `127.0.0.1`. The Debian package was
 installed and run on a second Linux machine before publishing.
 
+### Acceptance run for 0.3.24 (2026-12-08)
+
+The same 28-check pass, run on the 0.3.24 tarballs the day they were built:
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 28 | 0 | 0 | a 27B on another machine on the LAN |
+| macOS arm64 | 28 | 0 | 0 | the one `codezaiku model serve install` set up on the Mac itself: a 9B on Metal |
+| Windows 11 native | 13 | 0 | 0 | its own PowerShell pass, with fewer checks, on the release installed by `install.ps1` |
+| WSL2 | not re-run | | | |
+
+The macOS pass ran four times that day on this release's code. Its one check that has the 9B model run a project's
+tests and report ended `incomplete` in two of the four, with the tests run and passed, and succeeded in the other
+two and in eighteen runs of the same job by hand; the cause was not found. The row above is the last run.
+
+The Debian package installed, ran, and was removed and purged cleanly in a fresh Ubuntu 24.04 container.
+The Linux build with its own Java runtime ran in a Debian container that has no Java, and the tarball checked
+against its `SHA256SUMS` and ran on a second Linux machine. The whole suite of the exported tree (1,742 tests)
+passed on Java 25 and Java 21 on Linux and on the Mac, and the npm launcher's tests passed against the built
+release. The release build's `codezaiku model serve check` found each model file at its pinned revision.
+The tests the public CI runs (`./gradlew :core:test -Ptier=one`) ran under a trace of every program they
+start: none. After the release, the install one-liner in a fresh Ubuntu 24.04 container with no Java
+installed 0.3.24. The ops verbs ran on a second machine over `ssh://` as for 0.3.22, with the same two results.
+
+New in this release's checks:
+
+- macOS: the classes that launch a job's commands and hold their time limits, run once more with a perl that has
+  no `syscall` first on the PATH, as a package manager's perl stands on some Macs.
+- A named pipe left at `.git/HEAD`, then `ask`, `review`, a job's start and end, the chat's diff, the search and a
+  fetch: each comes back at its limit and says what it could not read. On Linux each case runs inside a user
+  and PID namespace of its own; on macOS as a program of its own.
+- A platform pass with a failed check now fails the release's checks. Until this release they looked only for
+  the pass's result line.
+
+Not run for this release: WSL2, a hosted model on any platform, the whole suite on the Mac under a perl without
+`syscall` (the classes above only), and stopping a chat turn with an interrupt on the Mac, on Windows or with a
+hosted model.
+
 ### Acceptance run for 0.3.23 (2026-12-08)
 
 The same 28-check pass, run on the 0.3.23 tarballs the day they were built:

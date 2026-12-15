@@ -189,8 +189,9 @@ final class Doctor {
         String brave = Config.get("CODEZAIKU_BRAVE_KEY");
         boolean haveBrave = brave != null && !brave.isBlank();
         boolean haveGoogle = WebSearchTool.googleConfigured();
-        // Without a search, and with no key: doctor searched "probe", which the SearXNG passed on to every engine it has, and sent that
-        // request as it sends the drive's, with the drive's key (CODEZAIKU_API_KEY) to whatever answered at the search address.
+        // Without a search, and with no key: until 0.3.20 doctor searched "probe", which the SearXNG passed on to every engine it has, and
+        // sent that request as it sends the drive's, with the drive's key (CODEZAIKU_API_KEY) to whatever answered at the search address.
+        // searxngCheck sends no key (round 13 looked again): only the drive's requests carry one (DriveClient.keyFor).
         WebSearchTool.SearxCheck sx = haveGoogle || haveBrave ? null : WebSearchTool.searxngCheck(searx);
         boolean searxAnswers = sx != null && sx.ready();
         checks.add(new Check(haveGoogle ? "web search: Google through a Serper or SerpApi key, paid per search" + (haveBrave ? ", then Brave" : "") : haveBrave ? "web search: Brave Search key set" : "web search: SearXNG at " + searx, false, haveGoogle || haveBrave || searxAnswers,
@@ -330,7 +331,7 @@ final class Doctor {
                             .POST(HttpRequest.BodyPublishers.ofString(DriveClient.routed(base, body, model))).build(),   // a router's list of providers to leave out goes with it
                     HttpResponse.BodyHandlers.ofString());
             String nobody = DriveClient.nobodyServes(base, model, r.statusCode(), r.body());
-            return nobody != null ? new ChatProbe(false, nobody) : classify(r.statusCode(), r.body());
+            return nobody != null ? new ChatProbe(false, nobody) : classify(r.statusCode(), r.body(), base);
         } catch (DriveClient.NotServed e) {
             return new ChatProbe(false, e.getMessage());   // nobody the router may use serves the model: nothing was sent
         } catch (Exception e) {
@@ -343,11 +344,16 @@ final class Doctor {
      * so every branch can be exercised without a network: the whole value of this probe is that its
      * wording sends someone to the right problem, and wording is easy to regress silently.
      */
-    static ChatProbe classify(int status, String body) {
+    static ChatProbe classify(int status, String body) { return classify(status, body, null); }
+
+    /** As above, for the model server at {@code base}: a refused key names the host to keep a key for. */
+    static ChatProbe classify(int status, String body, String base) {
         if (status >= 200 && status < 300) return new ChatProbe(true, "");
         if (status == 401 || status == 403) {
+            String host = DriveClient.hostOf(base);
             return new ChatProbe(false, "the endpoint rejected the credential (HTTP " + status
-                    + ") — check CODEZAIKU_API_KEY, or keep a key for this host: codezaiku model key <host> --file <path>");
+                    + ") — check CODEZAIKU_API_KEY (it is sent only to the host of CODEZAIKU_DRIVE), or keep a key for this host: codezaiku model key "
+                    + (host == null ? "<host>" : host) + " --file <path to the key>");
         }
         if (status == 404) {
             return new ChatProbe(false, "no /v1/chat/completions at this URL (HTTP 404) — "

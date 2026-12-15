@@ -66,6 +66,7 @@ org.codezaiku.mcp.McpClientTest
 org.codezaiku.mcp.McpJobArgsTest
 org.codezaiku.mcp.McpJobLimitsTest
 org.codezaiku.mcp.McpJobLimitsPartTwoTest
+org.codezaiku.mcp.McpJobLeftRunningTest
 org.codezaiku.mcp.McpTasksTest
 org.codezaiku.ops.ProcsStdinTest
 org.codezaiku.ops.SecurityAlertsWazuhTest

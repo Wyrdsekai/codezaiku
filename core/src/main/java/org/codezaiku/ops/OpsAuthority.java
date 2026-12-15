@@ -47,36 +47,90 @@ public final class OpsAuthority {
     private final boolean trial;    // measurement lane: auto-apply a CANDIDATE card (under full guards) to A/B it
     private final Path auditPath;   // nullable
     private final String alertUrl;  // nullable — webhook for high-priority events (harm/rollback)
+    private final String said;      // nullable — what the person is told of how the ceiling was settled (a misspelt setting, a caller's word lowered)
 
     private OpsAuthority(Rung ceiling, boolean halted, boolean trial, Path auditPath, String alertUrl) {
+        this(ceiling, halted, trial, auditPath, alertUrl, null);
+    }
+
+    private OpsAuthority(Rung ceiling, boolean halted, boolean trial, Path auditPath, String alertUrl, String said) {
         this.ceiling = ceiling;
         this.halted = halted;
         this.trial = trial;
         this.auditPath = auditPath;
         this.alertUrl = alertUrl;
+        this.said = said;
+    }
+
+    /** The five levels, in their order, as a person writes them. */
+    public static final String LEVELS = "observe, localize, propose, guarded, unattended";
+
+    /**
+     * Who gives a ceiling. The person at this machine's command line ({@code fix <scope> <ceiling>}, {@code watch}, {@code triage}) is the
+     * owner speaking, and the word is the ceiling. Anyone else (an MCP caller, a POST to {@code serve}) is a caller, whose word can only
+     * lower the owner's level, the one {@code CODEZAIKU_OPS_AUTHORITY} sets (round 13: a caller's word won over it).
+     */
+    public record Asked(String word, boolean caller) {
+        public static Asked owner(String word) { return new Asked(word, false); }
+        public static Asked caller(String word) { return new Asked(word, true); }
+        boolean given() { return word != null && !word.isBlank(); }
+    }
+
+    /** The level a word names, in any case and with spaces around it; null when it names none of the five. */
+    public static Rung level(String word) {
+        if (word == null) return null;
+        for (Rung r : Rung.values()) if (r.name().equalsIgnoreCase(word.strip())) return r;
+        return null;
+    }
+
+    /** Why a ceiling word is refused, in a sentence that names the five levels; null when it names one, or none is given. */
+    public static String refusal(String word) {
+        if (word == null || word.isBlank() || level(word) != null) return null;
+        return "ceiling '" + word.strip() + "' is not a level: give one of " + LEVELS + ".";
     }
 
     /**
      * Build from the environment:
      * <ul>
      *   <li>{@code CODEZAIKU_OPS_AUTHORITY} = observe|localize|propose|guarded|unattended — the global ceiling.
-     *       Absent: falls back to the legacy {@code CODEZAIKU_OPS_REMEDIATE=on} → GUARDED, else LOCALIZE.</li>
+     *       Absent: the legacy {@code CODEZAIKU_OPS_REMEDIATE=on} → GUARDED, else PROPOSE, which names a fix and applies none. A word that is none of the
+     *       five is PROPOSE, the most that does not act, with a warning.</li>
      *   <li>{@code CODEZAIKU_OPS_HALT=on} OR a {@code CODEZAIKU_OPS_HALT_FILE} that exists → kill-switch.</li>
      *   <li>{@code CODEZAIKU_OPS_AUDIT} = path → append a JSON-line audit record per action.</li>
      * </ul>
      */
-    public static OpsAuthority fromEnv() { return fromEnv(null); }
+    public static OpsAuthority fromEnv() { return fromEnv(Asked.owner(null)); }
 
-    /** As {@link #fromEnv()}, but {@code ceilingOverride} (e.g. from a `fix <scope> <ceiling>` arg) wins over
-     *  the {@code CODEZAIKU_OPS_AUTHORITY} env when non-blank. */
-    public static OpsAuthority fromEnv(String ceilingOverride) {
-        String a = (ceilingOverride != null && !ceilingOverride.isBlank())
-                ? ceilingOverride : Config.get("CODEZAIKU_OPS_AUTHORITY");
-        Rung ceiling;
-        if (a != null && !a.isBlank()) {
-            ceiling = parse(a, Rung.GUARDED);
+    /** As {@link #fromEnv()}, with the owner's own word from the command line ({@code fix <scope> <ceiling>}), which wins when given. */
+    public static OpsAuthority fromEnv(String ceilingOverride) { return fromEnv(Asked.owner(ceilingOverride)); }
+
+    /**
+     * As {@link #fromEnv()}, with a ceiling {@code asked}: the owner's word wins when given; a caller's is the lower of it and the owner's
+     * level. A word that names no level throws, with {@link #refusal}'s sentence: a caller and the command line are told before anything
+     * runs, never given a level that acts.
+     */
+    public static OpsAuthority fromEnv(Asked asked) {
+        Rung named = asked != null && asked.given() ? level(asked.word()) : null;
+        if (asked != null && asked.given() && named == null) throw new IllegalArgumentException(refusal(asked.word()));
+        String setting = Config.get("CODEZAIKU_OPS_AUTHORITY");
+        Rung owners;
+        String said = null;
+        if (setting != null && !setting.isBlank()) {
+            owners = level(setting);
+            if (owners == null) {
+                owners = Rung.PROPOSE;
+                said = "CODEZAIKU_OPS_AUTHORITY is '" + setting.strip() + "', which is not a level (" + LEVELS + "), so propose is used: it "
+                        + "names a fix and applies none. Set it to one of the five.";
+                log.warn(said);
+            }
         } else {
-            ceiling = "on".equalsIgnoreCase(Config.get("CODEZAIKU_OPS_REMEDIATE")) ? Rung.GUARDED : Rung.LOCALIZE;
+            owners = "on".equalsIgnoreCase(Config.get("CODEZAIKU_OPS_REMEDIATE")) ? Rung.GUARDED : Rung.PROPOSE;   // nothing set: the most that does not act (it was LOCALIZE until 2026-12-15, where the documents and the tools' own words said propose)
+        }
+        Rung ceiling = named == null ? owners : !asked.caller() ? named : min(named, owners);
+        if (named != null && asked.caller() && named.ordinal() > owners.ordinal()) {
+            String lowered = "the ceiling asked, " + named.name().toLowerCase(Locale.ROOT) + ", is above the level this machine's owner set, "
+                    + owners.name().toLowerCase(Locale.ROOT) + ", so " + owners.name().toLowerCase(Locale.ROOT) + " holds.";
+            said = said == null ? lowered : said + " " + lowered;
         }
         boolean halted = "on".equalsIgnoreCase(Config.get("CODEZAIKU_OPS_HALT"));
         String hf = Config.get("CODEZAIKU_OPS_HALT_FILE");
@@ -85,16 +139,17 @@ public final class OpsAuthority {
         String au = Config.get("CODEZAIKU_OPS_AUDIT");
         Path audit = (au == null || au.isBlank()) ? null : Path.of(au);
         String alert = Config.get("CODEZAIKU_OPS_ALERT_WEBHOOK");
-        return new OpsAuthority(ceiling, halted, trial, audit, (alert == null || alert.isBlank()) ? null : alert);
-    }
-
-    private static Rung parse(String s, Rung dflt) {
-        try { return Rung.valueOf(s.strip().toUpperCase(Locale.ROOT)); }
-        catch (Exception e) { log.warn("unknown CODEZAIKU_OPS_AUTHORITY '{}' — defaulting to {}", s, dflt); return dflt; }
+        return new OpsAuthority(ceiling, halted, trial, audit, (alert == null || alert.isBlank()) ? null : alert, said);
     }
 
     public Rung ceiling() { return ceiling; }
     public boolean halted() { return halted; }
+
+    /** What the person is told of how the ceiling was settled: a setting that names no level, a caller's word that was lowered; null when nothing. */
+    public String said() { return said; }
+
+    /** Whether a fix may be applied at all here: the ceiling is one that acts, and the kill-switch is off. */
+    public boolean mayAct() { return !halted && autoRemediates(ceiling); }
 
     /**
      * The rung this incident may operate at: {@code min(ceiling, earned)}, forced to OBSERVE by the kill-switch.
@@ -126,7 +181,8 @@ public final class OpsAuthority {
     public void audit(String event, String detail) {
         // The audit trail is the one artifact guaranteed to outlive the run, and `detail` carries
         // command lines and service output — the places a password shows up. Mask before it is logged
-        // AND before it is written: an audit file is exactly what gets attached to a ticket.
+        // AND before it is written: an audit file is exactly what gets attached to a ticket. The event too.
+        event = Redactor.scrub(event);
         detail = Redactor.scrub(detail);
         log.info("AUDIT {} — {}", event, detail);
         if (auditPath == null) return;
@@ -141,8 +197,12 @@ public final class OpsAuthority {
     }
 
     /** Fire a HIGH-priority ALERT (also audited): POST it to the alert webhook if configured. Fire-and-forget,
-     *  never blocks the loop. Use for events an operator must SEE — a broken bystander (harm) or a rollback. */
+     *  never blocks the loop. Use for events an operator must SEE — a broken bystander (harm) or a rollback. What leaves the machine is
+     *  masked first, the event and the detail, as the audit line is (round 13: the audit masked its own copy and the webhook got the
+     *  detail as it came). */
     public void alert(String event, String detail) {
+        event = Redactor.scrub(event);
+        detail = Redactor.scrub(detail);
         audit("ALERT:" + event, detail);
         if (alertUrl == null) return;
         try {

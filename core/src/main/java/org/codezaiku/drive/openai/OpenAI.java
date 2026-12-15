@@ -112,7 +112,7 @@ public final class OpenAI {
 
     /** A chat-completions request in, a chat completion out. The output asked for is capped at what the model can write. */
     public ObjectNode chat(String model, JsonNode chatCompletionsBody, Duration timeout) {
-        if (key().isEmpty()) throw new Refused(401, "OpenAI needs a key. Keep one for its host (`codezaiku model key openai --file <file>`) or put it in the settings (`codezaiku config set api.key <your key>`); keys are made at platform.openai.com.");
+        if (key().isEmpty()) throw new Refused(401, "OpenAI needs a key. Keep one for its host (`codezaiku model key openai --file <file>`), or, when OpenAI is the model server the settings name, put it in the settings (`codezaiku config set api.key <your key>`); keys are made at platform.openai.com.");
         ObjectNode request = Responses.request(chatCompletionsBody, model, chatCompletionsBody.path("reasoning_effort").asText(""));
         int cap = maxOutput(model);
         if (request.path("max_output_tokens").asInt(0) > cap) request.put("max_output_tokens", cap);

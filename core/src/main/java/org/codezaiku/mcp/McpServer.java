@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import org.codezaiku.library.ProjectConventions;
 import org.codezaiku.run.RunVerb;
+import org.codezaiku.ops.OpsAuthority;
 import org.codezaiku.ops.OpsDiscovery;
 import org.codezaiku.research.ResearchMemory;
 import org.codezaiku.tools.GivenAddresses;
@@ -50,6 +51,14 @@ import java.util.function.Predicate;
 public final class McpServer {
     private static final ObjectMapper M = new ObjectMapper();
     private static final String DEFAULT_DRIVE = "http://localhost:8200";
+
+    /**
+     * The ops tools' ceiling argument, as a caller reads it: it can only lower the level this machine's owner set, and a word that is
+     * none of the five is refused (round 13).
+     */
+    static final String CEILING_ARGUMENT = "Optional: the most this call may do, one of " + OpsAuthority.LEVELS + ". It can only lower the "
+            + "level this machine's owner set (CODEZAIKU_OPS_AUTHORITY; without that setting, propose, or guarded with CODEZAIKU_OPS_REMEDIATE=on), "
+            + "never raise it; without it the owner's level holds. Any other word is refused.";
 
     private McpServer() { }
 
@@ -297,8 +306,7 @@ public final class McpServer {
                         prop("scope", "string", "Target: 'local', a compose project name, "
                                 + "ssh://[user@]host/<project>, or docker://<container>."),
                         prop("incident", "string", "Optional incident/symptom description to focus the operator."),
-                        prop("ceiling", "string", "Optional authority ceiling: "
-                                + "observe|localize|propose|guarded|unattended (default propose)."),
+                        prop("ceiling", "string", CEILING_ARGUMENT),
                         prop("drive", "string", "Optional model server URL (default " + DEFAULT_DRIVE + ")."),
                         prop("async", "boolean", "If true, run in the background and return a job id to poll with the job_status tool, instead of blocking until the tool concludes."))));
         tools.add(tool("explore_and_fix",
@@ -308,8 +316,7 @@ public final class McpServer {
                 + "systemd/host issues for attention. Use to autonomously triage a whole box, not one known stack.",
                 schema(new String[]{},
                         prop("target", "string", "The machine: 'local' (default), ssh://[user@]host, or docker://<container>."),
-                        prop("ceiling", "string", "Optional authority ceiling: "
-                                + "observe|localize|propose|guarded|unattended (default propose)."),
+                        prop("ceiling", "string", CEILING_ARGUMENT),
                         prop("drive", "string", "Optional model server URL (default " + DEFAULT_DRIVE + ")."),
                         prop("async", "boolean", "If true, run in the background and return a job id to poll with the job_status tool, instead of blocking until the tool concludes."))));
         tools.add(tool("review",
@@ -580,17 +587,25 @@ public final class McpServer {
                     String scope = reqStr(args, "scope");
                     String incident = args.path("incident").asText("");
                     String ceiling = args.hasNonNull("ceiling") ? args.get("ceiling").asText() : null;
+                    // the caller's ceiling can only lower the level this machine's owner set; a word that is no level is refused here,
+                    // before anything runs (round 13: it won over the owner's, and a misspelt one was guarded)
+                    String refused = OpsAuthority.refusal(ceiling);
+                    if (refused != null) return new JobRegistry.ToolResult(refused, true);
+                    OpsAuthority.Asked asked = OpsAuthority.Asked.caller(ceiling);
+                    String said = OpsAuthority.fromEnv(asked).said();
                     String drive = args.path("drive").asText(DEFAULT_DRIVE);
                     var sc = OpsDiscovery.parseScope(scope);
                     FamiliarMain.OpsOutcome out =
-                            FamiliarMain.ops(sc.target(), incident, drive, 25, null, sc.project(), ceiling);
-                    return new JobRegistry.ToolResult("fix concluded: " + out.line(), out.harmed());
+                            FamiliarMain.ops(sc.target(), incident, drive, 25, null, sc.project(), asked);
+                    return new JobRegistry.ToolResult((said == null ? "" : said + "\n") + "fix concluded: " + out.line(), out.harmed());
                 }
                 case "explore_and_fix": {
                     String target = args.path("target").asText("local");
                     String ceiling = args.hasNonNull("ceiling") ? args.get("ceiling").asText() : null;
+                    String refused = OpsAuthority.refusal(ceiling);
+                    if (refused != null) return new JobRegistry.ToolResult(refused, true);
                     String drive = args.path("drive").asText(DEFAULT_DRIVE);
-                    return new JobRegistry.ToolResult(FamiliarMain.triage(target, drive, 20, ceiling), false);
+                    return new JobRegistry.ToolResult(FamiliarMain.triage(target, drive, 20, OpsAuthority.Asked.caller(ceiling)), false);
                 }
                 case "record_convention": {
                     Path project = Path.of(reqStr(args, "project"));

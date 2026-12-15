@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.25
+
+What's new: safer handling of API keys, tighter limits on what other agents can do, and bug fixes. We recommend updating.
+
+### New
+
+- **Your general API key goes only to your main model server.** If you also use a model on another host, such as an overseer, a fallback or a saved model, give that host its own key: `codezaiku model key <host> --file <path>`.
+- **A check that runs out of time fails the job.** With `run --check`, the job is `failed` and the exit code is 1.
+- **The level you set for the ops tools is the most an agent can use.** An agent can ask for a lower one. If you have set none, the tools suggest a fix and do not apply it.
+
+### Bug fixes
+
+- What a job left running, such as a test server, kept running after the job when another agent had started it, or when it was started with `--status-file`. This fault was new in 0.3.22.
+- The general API key was sent to every model server that had no key of its own.
+- A check that ran out of time was reported as `untested`, with the exit code of success.
+- An agent could give itself a higher level in the ops tools than you had set, and a misspelt level was taken as `guarded`, which applies fixes.
+- Ops alerts were sent to your webhook without hiding passwords and keys.
+- On computers with AMD graphics built into the processor, such as the Ryzen AI MAX, `codezaiku model serve install` said the model would not fit.
+
 ## 0.3.24
 
 What's new: after a job, CodeZaiku lists the git hook and settings files the job changed, and bug fixes.

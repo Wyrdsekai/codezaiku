@@ -3,6 +3,7 @@ package org.codezaiku.run;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.ChildOutput;
+import org.codezaiku.Config;
 import org.codezaiku.exec.JobGroup;
 import org.codezaiku.exec.RulePaths;
 import org.codezaiku.exec.Sandbox;
@@ -208,8 +209,39 @@ class RunJobGroupTest {
         for (String n : names) assertTrue(l.path("names").toString().contains("\"" + n), n + " named: " + l);
     }
 
+    /**
+     * The options of a job with a status file, as every job an agent starts over MCP has one: a file outside the workspace, written at
+     * once and then every second, so that writes fall before the job's first command and between its commands. None: no status file.
+     */
+    String[] withStatus(boolean status, String... argv) throws Exception {
+        List<String> out = new ArrayList<>(List.of(argv));
+        if (!status) return out.toArray(new String[0]);
+        Config.set(StatusFile.EVERY, "1");
+        Path file = Files.createDirectories(tmp.resolve("outside")).resolve("status-" + STATUS_FILES.incrementAndGet() + ".json");
+        out.addAll(List.of("--status-file", file.toString()));
+        lastStatus = file;
+        return out.toArray(new String[0]);
+    }
+
+    static final AtomicInteger STATUS_FILES = new AtomicInteger();
+    Path lastStatus;
+
+    /** The status file's last write is the document whole: its leftRunning is the one on stdout. */
+    void statusEndsAsTheDocument(boolean status, JsonNode doc) throws Exception {
+        if (!status) return;
+        JsonNode end = RecordingModel.J.readTree(Files.readString(lastStatus));
+        assertEquals("ended", end.path("state").asText(), end.toString());
+        assertEquals(doc.path("leftRunning"), end.path("leftRunning"), "the status file's last write holds the document's leftRunning");
+    }
+
     @Timeout(180)
-    @Test void aServerAJobLeftRunningIsThereForTheCallersCheckAndGoneAfterTheJob() throws Exception {
+    @Test void aServerAJobLeftRunningIsThereForTheCallersCheckAndGoneAfterTheJob() throws Exception { serverLeftForTheCheck(false); }
+
+    /** Round 13: the same with a status file. Its writes while the job ran ended the job's group before the first command (found 12-15). */
+    @Timeout(180)
+    @Test void withAStatusFileAServerAJobLeftRunningIsThereForTheCallersCheckAndGoneAfterTheJob() throws Exception { serverLeftForTheCheck(true); }
+
+    void serverLeftForTheCheck(boolean status) throws Exception {
         assumeTrue(!listening(PORT), "port " + PORT + " is taken on this machine");
         Path proj = RunPins.project(tmp);
         // the project's own fixture server, as a project whose tests need one has it; started by the job under a timeout, as the shell
@@ -223,13 +255,14 @@ class RunJobGroupTest {
                 + "python3 -c \"import socket; socket.create_connection(('127.0.0.1', " + PORT + "), 1)\" 2>/dev/null && break; sleep 0.1; done; echo up";
         String check = "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:" + PORT + "/', timeout=5).read(); print('the server answered')\"";
         try (RecordingModel m = runsOnce(start)) {
-            RunPins.Ran r = RunPins.run(proj, RunPins.TASK, "--drive", m.url(), "--model", "stand-in", "--check", check);
+            RunPins.Ran r = RunPins.run(proj, RunPins.TASK, withStatus(status, "--drive", m.url(), "--model", "stand-in", "--check", check));
             assertEquals(0, r.doc().path("check").path("exit").asInt(-1), "the check met the server: " + r.doc());
             assertEquals("success", r.doc().path("status").asText(), r.doc().toString());
             counted(r.doc(), 1);
             // the fixture's program by its own name: python3 here, Python where it is Xcode's (a Mac's python3)
             assertTrue(r.doc().path("leftRunning").path("names").toString().matches("(?s).*\"(python3[.0-9]*|Python)\".*"), r.doc().path("leftRunning").toString());
             if (MAC) noteSaid(r.doc());
+            statusEndsAsTheDocument(status, r.doc());
         }
         assertFalse(listening(PORT), "the server ended with the job");
         onlyGitAfterTheEnd();
@@ -304,14 +337,21 @@ class RunJobGroupTest {
     }
 
     @Timeout(180)
-    @Test void whatTheCallersCheckLeavesRunningIsCountedAndEndedWithTheJob() throws Exception {
+    @Test void whatTheCallersCheckLeavesRunningIsCountedAndEndedWithTheJob() throws Exception { checkLeaves(false); }
+
+    /** Round 13: the same with a status file. */
+    @Timeout(180)
+    @Test void withAStatusFileWhatTheCallersCheckLeavesRunningIsCountedAndEndedWithTheJob() throws Exception { checkLeaves(true); }
+
+    void checkLeaves(boolean status) throws Exception {
         Path proj = RunPins.project(tmp);
         String check = "(sleep 303 >/dev/null 2>&1 &); (" + detachedBeat("beat-check") + " >/dev/null 2>&1 &); sleep 0.3; exit 0";
         try (RecordingModel m = runsOnce("echo hello")) {
-            RunPins.Ran r = RunPins.run(proj, RunPins.TASK, "--drive", m.url(), "--model", "stand-in", "--check", check);
+            RunPins.Ran r = RunPins.run(proj, RunPins.TASK, withStatus(status, "--drive", m.url(), "--model", "stand-in", "--check", check));
             assertEquals(0, r.doc().path("check").path("exit").asInt(-1), r.doc().toString());
             counted(r.doc(), 2, "sleep", ALONE);
             if (MAC) noteSaid(r.doc());
+            statusEndsAsTheDocument(status, r.doc());
         }
         stillAfter(proj.resolve("beat-check"));
         assertEquals(List.of(), inFolder(proj), "nothing the check started runs in the project");
@@ -319,17 +359,24 @@ class RunJobGroupTest {
     }
 
     @Timeout(180)
-    @Test void whatTheProjectsOwnTestsLeaveRunningIsCountedAndEndedWithTheJob() throws Exception {
+    @Test void whatTheProjectsOwnTestsLeaveRunningIsCountedAndEndedWithTheJob() throws Exception { testsLeave(false); }
+
+    /** Round 13: the same with a status file. */
+    @Timeout(180)
+    @Test void withAStatusFileWhatTheProjectsOwnTestsLeaveRunningIsCountedAndEndedWithTheJob() throws Exception { testsLeave(true); }
+
+    void testsLeave(boolean status) throws Exception {
         for (boolean report : new boolean[]{false, true}) {
             Path proj = testsLeaveProcesses(Files.createDirectories(tmp.resolve(report ? "report" : "verdict")));
             JobGroup.recordAfterEndForTests(true);
             try (RecordingModel m = runsOnce("echo hello")) {
                 List<String> argv = new ArrayList<>(List.of("--drive", m.url(), "--model", "stand-in"));
                 if (report) argv.add("--report");
-                RunPins.Ran r = RunPins.run(proj, RunPins.TASK, argv.toArray(new String[0]));
+                RunPins.Ran r = RunPins.run(proj, RunPins.TASK, withStatus(status, argv.toArray(new String[0])));
                 assertTrue(r.doc().path("testsRan").asBoolean(false), (report ? "--report: " : "") + r.doc());
                 counted(r.doc(), 2, "sleep", ALONE);
                 if (MAC) noteSaid(r.doc());
+                statusEndsAsTheDocument(status, r.doc());
             }
             stillAfter(proj.resolve("beat-tests"));
             assertEquals(List.of(), inFolder(proj), "nothing the tests started runs in the project");
