@@ -65,8 +65,14 @@ class FileActsByPathTest {
                 "the key file the person names on the command line");
         may("org.codezaiku.ResearchZoshoInstall", 31,
                 "the install command, no job running: ~/.codezaiku, ~/.local (or RESEARCHZOSHO_PREFIX) and a temporary folder of its own");
-        may("org.codezaiku.SelfUpdate", 29,
-                "the update command: the install folder, a new folder beside it, and ~/.codezaiku's update files");
+        may("org.codezaiku.AutoUpdate", 29,
+                "the automatic update, beside a job or not: ~/.codezaiku's own update files and logs (a job writes only under ~/.codezaiku/envs), the in-use mark in the folder of the version that runs, the null device, and the system folders perl and setsid are looked for in; the lines still to be told read without being taken, and taken out of the news once told (Notice)");
+        may("org.codezaiku.Notice", 15,
+                "the one line for the person and the project's message: ~/.codezaiku/notice (the message as fetched, kept only when it passed every check), notice-read and notice-told (what was read, and said where on which day), each read and written by this program only, never by a job, and never with anything of a project in it");
+        may("org.codezaiku.SelfUpdate", 98,
+                "the update, by command or by itself: the install folder with the versions it keeps and its own launchers, ~/.codezaiku's update files (the day's check: its state file release-check and its lock), a temporary folder of its own for the new version's first start, and looks at the web app's accounts file, dpkg's list and the container marks at the root");
+        may("org.codezaiku.InstallCount", 11,
+                "the install count: ~/.codezaiku/install-id and install-count (the random id, and when the notice was shown, what the site took, when an id was tried, DO_NOT_TRACK seen), written whole and moved over, owner-only, by this program only; nothing of a project");
         may("org.codezaiku.Setup", 1,
                 "the program's own launcher, at setup");
         may("org.codezaiku.acp.AcpServer", 2,

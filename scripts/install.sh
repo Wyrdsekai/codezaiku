@@ -91,6 +91,8 @@ say "==> installing to $LIBDIR"
 rm -rf "$LIBDIR"
 mkdir -p "$(dirname "$LIBDIR")"
 cp -r "$DIST" "$LIBDIR"
+# a build of this tree is updated by git pull and this script, never replaced by a release: the mark tells CodeZaiku so
+echo source > "$LIBDIR/.installed-by"
 
 # A WRAPPER, not a symlink. MSYS on Windows silently COPIES a file when asked to symlink it, and the
 # launcher derives its own install location from $0 — so the copy looked installed, reported success,

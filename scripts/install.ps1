@@ -81,12 +81,58 @@ try {
     if ($expect -ne $actual) { Die "checksum mismatch for $tar -- refusing to install`n  expected $expect`n  got      $actual" }
     Write-Host 'codezaiku: checksum verified'
 
+    # The release goes in beside any version installed before, in versions\<version>, and current.txt names it; the
+    # launcher in bin\ runs the version current.txt names. A CodeZaiku running now keeps its own files to its end, and
+    # CodeZaiku's own updates install the same way. An install of the old layout (bin\ and lib\ at the top) is cleared
+    # first. Windows refuses to rename a folder a running program uses, so lib\ is renamed before anything is removed: when
+    # CodeZaiku runs from it, nothing has changed and the script says to close it.
     $dest = Join-Path $prefix 'codezaiku'
-    if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-    New-Item -ItemType Directory -Path $prefix -Force | Out-Null
-    tar -xzf "$tmp\$tar" -C $prefix          # unpacks a top-level 'codezaiku'
+    $versions = Join-Path $dest 'versions'
+    $busy = "could not replace the installed CodeZaiku in $dest; close every program that runs it (a terminal, an editor's agent) and run this again"
+    if (Test-Path (Join-Path $dest 'lib')) {
+        $aside = 'lib.old-' + [guid]::NewGuid()
+        try { Rename-Item (Join-Path $dest 'lib') $aside } catch { Die $busy }
+        foreach ($n in @($aside, 'bin', 'jre', 'ops-knowledge', 'knowledge-packs', 'README.md', 'LICENSE')) { $p = Join-Path $dest $n; if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction SilentlyContinue } }
+    }
+    New-Item -ItemType Directory -Path $versions -Force | Out-Null
+    $part = Join-Path $dest ('.install-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $part | Out-Null
+    try {
+        tar -xzf "$tmp\$tar" -C $part           # unpacks a top-level 'codezaiku'
+        $here = Join-Path $versions $ver
+        if (Test-Path $here) {
+            # the same version again: renamed aside first, which Windows refuses while it runs
+            $old = Join-Path $versions ('.' + $ver + '.old-' + [guid]::NewGuid())
+            try { Rename-Item $here (Split-Path -Leaf $old) } catch { Die $busy }
+            Remove-Item -Recurse -Force $old -ErrorAction SilentlyContinue
+        }
+        Move-Item (Join-Path $part 'codezaiku') $here
+        New-Item -ItemType File -Path (Join-Path $here '.in-use') -Force | Out-Null
+    } finally { Remove-Item -Recurse -Force $part -ErrorAction SilentlyContinue }
+    Remove-Item -Force (Join-Path $dest '.installed-by') -ErrorAction SilentlyContinue
+    [System.IO.File]::WriteAllText((Join-Path $dest 'current.txt'), "$ver`r`n", [System.Text.Encoding]::ASCII)
 
     $bin = Join-Path $dest 'bin'
+    New-Item -ItemType Directory -Path $bin -Force | Out-Null
+    $launcher = @(
+        '@echo off',
+        'rem CodeZaiku: runs the version that current.txt names. An update installs a new version beside it in versions\ and rewrites the name.',
+        'setlocal',
+        'set "CZ_ROOT=%~dp0.."',
+        'set /p CZ_VERSION=<"%CZ_ROOT%\current.txt"',
+        'endlocal & call "%~dp0..\versions\%CZ_VERSION%\bin\codezaiku.bat" %*',
+        'exit /b %ERRORLEVEL%',
+        '') -join "`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $bin 'codezaiku.bat'), $launcher, [System.Text.Encoding]::ASCII)
+    # and for Git Bash, which runs neither a .bat nor a C:\ path
+    $sh = @(
+        '#!/bin/sh',
+        '# CodeZaiku: runs the version that current.txt names, from Git Bash. An update installs a new version beside it in versions/ and rewrites the name.',
+        'root=$(cd "$(dirname "$0")/.." && pwd) || exit 1',
+        'v=$(tr -d ''\r\n'' < "$root/current.txt")',
+        'exec "$root/versions/$v/bin/codezaiku" "$@"',
+        '') -join "`n"
+    [System.IO.File]::WriteAllText((Join-Path $bin 'codezaiku'), $sh, [System.Text.Encoding]::ASCII)
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if ($userPath -notlike "*$bin*") {
         [Environment]::SetEnvironmentVariable('Path', "$bin;$userPath", 'User')
@@ -94,6 +140,22 @@ try {
     }
     Write-Host "codezaiku: installed $dest"
     & "$bin\codezaiku.bat" --version
+    Write-Host "`nCodeZaiku updates itself: once a day it looks for a new release, installs it beside the version that runs,"
+    Write-Host "and the next start runs it. To turn this off: codezaiku update auto off"
+    # DO_NOT_TRACK on the install command: the install count is off before the program makes its first check (0.3.26)
+    if ($env:DO_NOT_TRACK -and $env:DO_NOT_TRACK -ne '0') { & "$bin\codezaiku.bat" config set install_count off | Out-Null }
+    # what the program's check for a newer version sends, and why: said here, and by the program itself before it sends anything
+    Write-Host ''
+    Write-Host 'CodeZaiku checks codezaiku.org for a newer version once a day (sooner only to try again after a check that'
+    Write-Host 'failed), and when you run codezaiku update. The check sends the version you run and your system (such as Linux'
+    Write-Host 'on x64). When the site does not answer, and once a week, GitHub is asked for the latest release as well. When'
+    Write-Host 'CodeZaiku is installed, when it updates, and once a month after that, the check to codezaiku.org also sends a'
+    Write-Host 'random id made for this install, at most once a day. The site notes the country the request came from and keeps'
+    Write-Host 'it with the id. It does not keep your IP address: the web server''s log holds a shortened address, enough for the'
+    Write-Host 'country, for 14 days. We count installs in use by version, system and country to know which versions and systems'
+    Write-Host 'to keep supporting and how fast a fix reaches people. Nothing of your projects, your models or your jobs is sent.'
+    Write-Host 'To turn the count off: codezaiku config set install_count off (or set DO_NOT_TRACK=1).'
+    Write-Host 'What is kept, and for how long: https://codezaiku.org/privacy.html'
     Write-Host "`nnext:  codezaiku setup       # the model, web search and your editors agent, in a few questions"
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

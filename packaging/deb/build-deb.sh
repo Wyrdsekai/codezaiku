@@ -44,6 +44,8 @@ mkdir -p "$DEB_ROOT/DEBIAN" \
          "$DEB_ROOT/usr/lib/systemd/system"
 
 cp -r "$DIST/." "$DEB_ROOT/opt/codezaiku/"
+# apt updates this install, never the program itself: the mark tells CodeZaiku so, even when it runs as root (the unit below does)
+echo deb > "$DEB_ROOT/opt/codezaiku/.installed-by"
 ln -sf /opt/codezaiku/bin/codezaiku "$DEB_ROOT/usr/bin/codezaiku"
 
 # Look in BOTH layouts. These files live under docs/public/ in the private tree and at the ROOT of

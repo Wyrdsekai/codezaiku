@@ -281,7 +281,7 @@ public final class McpJobs {
      * does. The home is given apart. Anything else (a debugger or a profiler, a management port, a flight recording, a
      * system property of another program's) stays with the server: a second JVM would bind the same port or write the same file.
      */
-    static boolean safeToRepeat(String a) {
+    public static boolean safeToRepeat(String a) {
         if (a.startsWith("-Dcodezaiku.")) return !a.startsWith("-Dcodezaiku.mcp.");
         for (String p : SAFE_PREFIXES) if (a.startsWith(p)) return true;
         return false;

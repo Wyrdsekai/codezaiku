@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.26
+
+What's new: CodeZaiku now updates itself.
+
+### New
+
+- **CodeZaiku updates itself.** Until now it only told you that a new version was out. Now it looks once a day and installs a new version by itself. What is running carries on undisturbed, and the next time you start CodeZaiku it is the new version.
+- This works however you use it: in the chat, in the browser, from the command line, or through another program or AI assistant. It also works on Windows.
+- If a new version does not start on your computer, it is removed and you stay on the one you have.
+- To turn it off: `codezaiku update auto off`. If you had already chosen a setting for updates, it stays as you set it.
+- On Windows, run the installer once more to get this. After that it updates itself.
+- If you installed the `.deb` package, or run CodeZaiku in a container, it does not update itself. `codezaiku update` tells you how to update it.
+- **CodeZaiku tells you when there is something to know.** One short line says when there is a newer version for you to install, or a short note from the CodeZaiku project. You see it at the top of every page of the browser app until you press "I have read this", when you start the chat or a command, and through your AI assistant, once a day. Notes from the project are signed, so nobody else can send one.
+- **Through `npx`, you get the newest version.** An older CodeZaiku installed on your computer no longer answers in its place, unless you set updates to `check` or `off`.
+- **CodeZaiku counts its installs, openly.** Once a day it asks codezaiku.org whether there is a newer version. When CodeZaiku is installed, when it updates and once a month, that question also carries a random number made for your install, so we can count how many installs are in use. Nothing of your projects is sent. The installer, the first command you type and the browser app tell you this once.
+- **To turn the count off:** `codezaiku config set install_count off`, or set `DO_NOT_TRACK=1`. What is sent and kept is on https://codezaiku.org/privacy.html.
+
+### Bug fixes
+
+- With automatic updates turned on, only the chat and the browser app updated CodeZaiku. Used from the command line or through another program, it stayed on the old version.
+- An update replaced the files of a CodeZaiku that was still running.
+- On Windows, if the folder you started CodeZaiku in contained a file named `java.exe`, that file was run instead of the real Java.
+
 ## 0.3.25
 
 What's new: safer handling of API keys, tighter limits on what other agents can do, and bug fixes. We recommend updating.

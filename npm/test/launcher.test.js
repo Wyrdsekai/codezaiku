@@ -1,5 +1,6 @@
 'use strict';
-// The launcher, both ways it starts the program: an installed one, and a release fetched, checked and unpacked.
+// The launcher, both ways it starts the program: an installed one, and a release fetched, checked and unpacked; and an install older
+// than the launcher, which answers only when its person set check or off.
 // The download tests need LAUNCHER_TEST_DIST: a folder holding codezaiku-<version>.tar.gz and SHA256SUMS (the
 // release-build output); without it they are skipped, and Java 21+ must be on PATH for them.
 const test = require('node:test');
@@ -8,6 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 
 const TOOL = 'codezaiku', ENV = 'CODEZAIKU';
@@ -53,7 +55,7 @@ const PATH_KEY = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH'
  */
 function bareEnv(home) {
   const env = { ...process.env, HOME: home, USERPROFILE: home };
-  delete env[`${ENV}_PREFIX`]; delete env[`${ENV}_DOWNLOAD_BASE`];
+  delete env[`${ENV}_PREFIX`]; delete env[`${ENV}_DOWNLOAD_BASE`]; delete env[`${ENV}_UPDATE`];
   env[`${ENV}_LIBRARY`] = path.join(home, 'library');
   env[`${ENV}_CONFIG`] = path.join(home, 'config');
   if (WIN) {
@@ -71,11 +73,29 @@ test('an installed program is started with mcp, found through the installer pref
   const home = tmp(); const prefix = path.join(home, 'prefix');
   if (WIN) fakeInstall(path.join(prefix, TOOL), '0.0.1'); else fakeInstall(path.join(prefix, 'share', TOOL), '0.0.1');
   if (!WIN) { fs.mkdirSync(path.join(prefix, 'bin'), { recursive: true }); const w = path.join(prefix, 'bin', TOOL); fs.writeFileSync(w, `#!/bin/sh\nexec "${path.join(prefix, 'share', TOOL, 'bin', TOOL)}" "$@"\n`); fs.chmodSync(w, 0o755); }
-  const r = await runLauncher({ ...bareEnv(home), [`${ENV}_PREFIX`]: prefix }, '');
+  // the prefix has a lib/ of its own, as ~/.local and /usr/local often do: the version is still read through the wrapper
+  fs.mkdirSync(path.join(prefix, 'lib', 'python3.12'), { recursive: true });
+  // check: the person chose to keep the install as it is, so the older install is what starts
+  const r = await runLauncher({ ...bareEnv(home), [`${ENV}_PREFIX`]: prefix, [`${ENV}_UPDATE`]: 'check' }, '');
   assert.strictEqual(r.status, 0, r.stderr);
   assert.match(r.stdout, /^FAKE mcp\s*$/, r.stdout);
   assert.match(r.stderr, /starting .*mcp \(.* 0\.0\.1\)/, 'the installed version is read off its lib, through the wrapper: ' + r.stderr);
   assert.match(r.stderr, /installed .* is 0\.0\.1, this launcher starts /, 'an install older than the launcher is said out loud: ' + r.stderr);
+});
+
+test('an install that keeps its versions side by side is read through its pointer', { skip: WIN ? 'the pointer on Windows is current.txt; the link is tried here' : false }, async () => {
+  const home = tmp(); const prefix = path.join(home, 'prefix'); const root = path.join(prefix, 'share', TOOL);
+  fakeInstall(path.join(root, 'versions', '0.0.1'), '0.0.1');
+  fakeInstall(path.join(root, 'versions', '0.0.2'), '0.0.2');
+  fs.symlinkSync(path.join('versions', '0.0.2'), path.join(root, 'current'));
+  fs.mkdirSync(path.join(root, 'bin'), { recursive: true });
+  const l = path.join(root, 'bin', TOOL); fs.writeFileSync(l, `#!/bin/sh\nexec "${root}/current/bin/${TOOL}" "$@"\n`); fs.chmodSync(l, 0o755);
+  fs.mkdirSync(path.join(prefix, 'bin'), { recursive: true });
+  const w = path.join(prefix, 'bin', TOOL); fs.writeFileSync(w, `#!/bin/sh\nexec "${root}/bin/${TOOL}" "$@"\n`); fs.chmodSync(w, 0o755);
+  const r = await runLauncher({ ...bareEnv(home), [`${ENV}_PREFIX`]: prefix, [`${ENV}_UPDATE`]: 'off' }, '');
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^FAKE mcp\s*$/, r.stdout);
+  assert.match(r.stderr, /starting .*mcp \(.* 0\.0\.2\)/, 'the version the pointer names: ' + r.stderr);
 });
 
 test('an installed program on PATH is preferred over a download', async () => {
@@ -84,6 +104,92 @@ test('an installed program on PATH is preferred over a download', async () => {
   const r = await runLauncher(env, '');
   assert.strictEqual(r.status, 0, r.stderr);
   assert.match(r.stdout, /^FAKE mcp\s*$/, r.stdout);
+});
+
+/**
+ * A release of this launcher's version that is no program: its start script says "OWN" and its arguments. Served by a stand-in, so
+ * the tests of an older install need no real release and reach nothing outside this machine.
+ */
+function fakeRelease() {
+  const dir = tmp(); const work = tmp(); const root = path.join(work, TOOL);
+  fs.mkdirSync(path.join(root, 'bin'), { recursive: true }); fs.mkdirSync(path.join(root, 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'lib', `core-${RELEASE}.jar`), '');
+  fs.writeFileSync(path.join(root, 'bin', TOOL), '#!/bin/sh\necho "OWN $*"\n'); fs.chmodSync(path.join(root, 'bin', TOOL), 0o755);
+  fs.writeFileSync(path.join(root, 'bin', `${TOOL}.bat`), '@echo off\r\necho OWN %*\r\n');
+  const tar = `${TOOL}-${RELEASE}.tar.gz`;
+  const made = spawnSync(WIN ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar', ['czf', path.join(dir, tar), '-C', work, TOOL]);
+  assert.strictEqual(made.status, 0, String(made.stderr));
+  const sum = crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, tar))).digest('hex');
+  fs.writeFileSync(path.join(dir, 'SHA256SUMS'), `${sum}  ${tar}\n`);
+  return dir;
+}
+
+/** An install of 0.0.1 under a prefix, with the installer's wrapper: older than any release of this launcher. */
+function olderInstall(home) {
+  const prefix = path.join(home, 'prefix');
+  if (WIN) fakeInstall(path.join(prefix, TOOL), '0.0.1');
+  else {
+    fakeInstall(path.join(prefix, 'share', TOOL), '0.0.1');
+    fs.mkdirSync(path.join(prefix, 'bin'), { recursive: true });
+    const w = path.join(prefix, 'bin', TOOL); fs.writeFileSync(w, `#!/bin/sh\nexec "${path.join(prefix, 'share', TOOL, 'bin', TOOL)}" "$@"\n`); fs.chmodSync(w, 0o755);
+  }
+  return prefix;
+}
+
+test('an older install, with no update setting made: the launcher starts its own copy of its release, and says so', async () => {
+  const home = tmp(); const prefix = olderInstall(home); const hits = [];
+  const server = await serve(fakeRelease(), hits);
+  try {
+    const env = { ...bareEnv(home), [`${ENV}_PREFIX`]: prefix, [`${ENV}_DOWNLOAD_BASE`]: `http://127.0.0.1:${server.address().port}` };
+    let r = await runLauncher(env, '');
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^OWN mcp\s*$/, 'the launcher\'s own copy answers, not the install: ' + r.stdout);
+    assert.match(r.stderr, /installed .* is 0\.0\.1, older than .*: starting this launcher's own copy/, r.stderr);
+    assert.ok(hits.some((h) => h.endsWith(`${TOOL}-${RELEASE}.tar.gz`)), hits.join(' '));
+    // the second start finds its copy in the cache: nothing is fetched again
+    const before = hits.length;
+    r = await runLauncher(env, '');
+    assert.match(r.stdout, /^OWN mcp\s*$/, r.stdout);
+    assert.strictEqual(hits.length, before, 'no second download');
+    // auto, said by name, is the same as nothing said
+    r = await runLauncher({ ...env, [`${ENV}_UPDATE`]: 'auto' }, '');
+    assert.match(r.stdout, /^OWN mcp\s*$/, r.stdout);
+  } finally { server.close(); }
+});
+
+test('an older install with check or off, in the environment or the settings file by its key: the install as it is', async () => {
+  const home = tmp(); const prefix = olderInstall(home); const hits = [];
+  const server = await serve(fakeRelease(), hits);
+  try {
+    const env = { ...bareEnv(home), [`${ENV}_PREFIX`]: prefix, [`${ENV}_DOWNLOAD_BASE`]: `http://127.0.0.1:${server.address().port}` };
+    for (const set of [{ [`${ENV}_UPDATE`]: 'check' }, { [`${ENV}_UPDATE`]: 'off' }]) {
+      const r = await runLauncher({ ...env, ...set }, '');
+      assert.match(r.stdout, /^FAKE mcp\s*$/, JSON.stringify(set) + ': ' + r.stdout);
+      assert.match(r.stderr, /note: the installed .* is 0\.0\.1/, r.stderr);
+    }
+    for (const line of ['update = off', 'CODEZAIKU_UPDATE=check', 'codezaiku.update = "check"', 'UPDATE=sometimes']) {
+      fs.writeFileSync(env[`${ENV}_CONFIG`], `# my settings\ndrive = http://127.0.0.1:9\n${line}\n`);
+      const r = await runLauncher(env, '');
+      assert.match(r.stdout, /^FAKE mcp\s*$/, line + ': ' + r.stdout);
+    }
+    assert.strictEqual(hits.length, 0, 'nothing fetched: ' + hits.join(' '));
+    // a key that only ends in "update" is another setting: the launcher's own copy
+    fs.writeFileSync(env[`${ENV}_CONFIG`], 'research.update = off\nupdate =\n');
+    const r = await runLauncher(env, '');
+    assert.match(r.stdout, /^OWN mcp\s*$/, r.stdout);
+  } finally { server.close(); fs.rmSync(path.join(home, 'config'), { force: true }); }
+});
+
+test('an older install whose launcher cannot fetch its own copy: the install starts, and the reason is said', async () => {
+  const home = tmp(); const prefix = olderInstall(home); const empty = tmp();
+  const server = await serve(empty, []);
+  try {
+    const r = await runLauncher({ ...bareEnv(home), [`${ENV}_PREFIX`]: prefix, [`${ENV}_DOWNLOAD_BASE`]: `http://127.0.0.1:${server.address().port}` }, '');
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^FAKE mcp\s*$/, r.stdout);
+    assert.match(r.stderr, /could not fetch .*HTTP 404.*starting the installed 0\.0\.1 instead/, r.stderr);
+    assert.ok(!fs.existsSync(path.join(home, `.${TOOL}`, 'launcher', `${TOOL}-${RELEASE}`)), 'nothing kept');
+  } finally { server.close(); }
 });
 
 const DIST = process.env.LAUNCHER_TEST_DIST;

@@ -88,10 +88,36 @@ printf 'codezaiku: checksum verified\n'
 
 LIBDIR="$PREFIX/share/codezaiku"
 BINLINK="$PREFIX/bin/codezaiku"
-mkdir -p "$TMP/x" "$PREFIX/bin" "$(dirname "$LIBDIR")"
-tar xzf "$TMP/$TAR" -C "$TMP/x"
-rm -rf "$LIBDIR"
-mv "$TMP/x/codezaiku" "$LIBDIR"
+mkdir -p "$PREFIX/bin" "$LIBDIR/versions"
+
+# The release goes in beside any version installed before, in versions/<version>, and the link `current` names it; the
+# launcher in $LIBDIR/bin runs the version `current` names. A CodeZaiku running now keeps its own files to its end, and
+# CodeZaiku's own updates install the same way. Unpacked inside $LIBDIR so the move into versions/ is one rename.
+PART="$LIBDIR/.install-$$"
+rm -rf "$PART"; mkdir -p "$PART"
+trap 'rm -rf "$TMP" "$PART"' EXIT INT TERM
+tar xzf "$TMP/$TAR" -C "$PART"
+rm -rf "$LIBDIR/versions/$VER"
+mv "$PART/codezaiku" "$LIBDIR/versions/$VER"
+: > "$LIBDIR/versions/$VER/.in-use"
+rm -rf "$PART" "$LIBDIR/.installed-by"
+ln -s "versions/$VER" "$LIBDIR/.current-$$"
+# one rename over the old link: GNU mv -T, BSD mv -h; else ln -sfn
+mv -T "$LIBDIR/.current-$$" "$LIBDIR/current" 2>/dev/null || mv -h "$LIBDIR/.current-$$" "$LIBDIR/current" 2>/dev/null \
+    || { rm -f "$LIBDIR/.current-$$"; ln -sfn "versions/$VER" "$LIBDIR/current"; }
+mkdir -p "$LIBDIR/bin"
+cat > "$LIBDIR/bin/.codezaiku-$$" <<'LAUNCHER'
+#!/bin/sh
+# CodeZaiku: runs the version that 'current' points at. An update installs a new version beside it in versions/ and moves the pointer.
+p=$0
+while [ -h "$p" ]; do l=$(ls -ld "$p"); t=${l#*' -> '}; case $t in /*) p=$t ;; *) p=$(dirname "$p")/$t ;; esac; done
+root=$(cd "$(dirname "$p")/.." && pwd -P) || exit 1
+exec "$root/current/bin/codezaiku" "$@"
+LAUNCHER
+chmod +x "$LIBDIR/bin/.codezaiku-$$"
+mv -f "$LIBDIR/bin/.codezaiku-$$" "$LIBDIR/bin/codezaiku"
+# An install of the old layout (bin/ and lib/ at $LIBDIR) keeps its other files until CodeZaiku's next update removes
+# them, once nothing runs from them.
 
 # A wrapper, never a symlink: MSYS on Windows copies instead of linking, and the launcher derives
 # its own location from $0 — a copy resolves to the wrong directory and fails at runtime.
@@ -104,4 +130,26 @@ case ":$PATH:" in
     *) printf 'codezaiku: %s is not on your PATH — add it:\n      export PATH="%s/bin:$PATH"\n' \
               "$PREFIX/bin" "$PREFIX" ;;
 esac
+printf '\nCodeZaiku updates itself: once a day it looks for a new release, installs it beside the version that runs,\nand the next start runs it. To turn this off: codezaiku update auto off\n'
+# DO_NOT_TRACK on the install command: the install count is off before the program makes its first check (0.3.26)
+case "${DO_NOT_TRACK:-}" in
+    ""|0) ;;
+    *) "$BINLINK" config set install_count off >/dev/null \
+         || printf 'codezaiku: DO_NOT_TRACK is set, but the install count could not be turned off here. Run: codezaiku config set install_count off\n' ;;
+esac
+
+# what the program's check for a newer version sends, and why: said here, and by the program itself before it sends anything (0.3.26)
+cat <<'NOTICE'
+
+CodeZaiku checks codezaiku.org for a newer version once a day (sooner only to try again after a check that
+failed), and when you run codezaiku update. The check sends the version you run and your system (such as Linux
+on x64). When the site does not answer, and once a week, GitHub is asked for the latest release as well. When
+CodeZaiku is installed, when it updates, and once a month after that, the check to codezaiku.org also sends a
+random id made for this install, at most once a day. The site notes the country the request came from and keeps
+it with the id. It does not keep your IP address: the web server's log holds a shortened address, enough for the
+country, for 14 days. We count installs in use by version, system and country to know which versions and systems
+to keep supporting and how fast a fix reaches people. Nothing of your projects, your models or your jobs is sent.
+To turn the count off: codezaiku config set install_count off (or set DO_NOT_TRACK=1).
+What is kept, and for how long: https://codezaiku.org/privacy.html
+NOTICE
 printf '\nnext:  codezaiku setup       # the model, web search and your editor'"'"'s agent, in a few questions\n'

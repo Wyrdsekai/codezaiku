@@ -54,6 +54,9 @@ import org.codezaiku.Config;
 import org.codezaiku.AtEnd;
 import org.codezaiku.FamiliarMain;
 import org.codezaiku.ResearchZoshoInstall;
+import org.codezaiku.AutoUpdate;
+import org.codezaiku.InstallCount;
+import org.codezaiku.Notice;
 import org.codezaiku.SelfUpdate;
 import org.codezaiku.mcp.McpClient;
 import org.codezaiku.research.LibraryBridge;
@@ -591,9 +594,18 @@ public final class ChatRepl {
         }
         io.println("drive " + driveUrl + " · " + consent.mode() + " — " + consent.mode().description());
         saySandbox(io);
-        String self = SelfUpdate.maybeAuto();
-        if (self.isEmpty()) self = SelfUpdate.updateNotice();
-        if (!self.isEmpty()) io.println(self);
+        // a message from the project not yet read, once (shown here, it counts as read); that CodeZaiku updates itself, and what an update
+        // did, once; then a newer release this install does not take by itself. Not in the web app's chat, whose page shows the line at
+        // its top until its button is pressed: here it would read as the chat's own words, and be gone from the page
+        if (!(io instanceof WebIo)) {
+            // the install count's notice, once on this install: everything the check sends, and how to turn it off
+            if (InstallCount.due()) { io.println(InstallCount.notice()); InstallCount.toldAtTerminal(); }
+            String fromProject = Notice.messageOnce();
+            if (fromProject != null) io.println(fromProject);
+            for (String said : AutoUpdate.sayOnce()) io.println(said);
+            String self = SelfUpdate.updateNotice();
+            if (!self.isEmpty()) io.println(self);
+        }
         String rz = ResearchZoshoInstall.updateNotice();
         if (!rz.isEmpty()) io.println(rz);
         if (ChatIo.interruptsIgnored()) {

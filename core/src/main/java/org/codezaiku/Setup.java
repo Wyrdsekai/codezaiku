@@ -170,6 +170,15 @@ public final class Setup {
         };
     }
 
+    /** How this install is updated, in the words setup ends with: by itself (and the command that turns it off), or how else. */
+    static String updatesSaid() {
+        String mode = SelfUpdate.mode(), notHere = SelfUpdate.notHere();
+        if (notHere != null) return "Updates: " + notHere;
+        if (mode.equals("auto")) { AutoUpdate.markTold(); return SelfUpdate.AUTO_SAID; }
+        if (mode.equals("off")) return "Updates: automatic updates and the check for new releases are off (your setting). codezaiku update now updates by hand.";
+        return "Updates: CodeZaiku says when a new release is out, and codezaiku update now installs it (codezaiku update auto on lets it do so by itself).";
+    }
+
     String ask(String question, String dflt) throws IOException {
         String shown = dflt == null || dflt.isEmpty() ? "" : " [" + dflt + "]";
         out.print(question + shown + " ");
@@ -369,6 +378,8 @@ public final class Setup {
         out.println("Done. Your settings are in " + Config.userConfigPath() + ".");
         out.println("  codezaiku doctor      # checks everything above, names what is missing and the fix");
         out.println("  codezaiku chat        # sit down and talk to it");
+        out.println();
+        out.println(updatesSaid());
         return 0;
     }
 }

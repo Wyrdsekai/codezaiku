@@ -1,6 +1,8 @@
 # CodeZaiku platform pass, Windows. Args: -Dist <dir with the tarballs, SHA256SUMS, install.ps1 AND scripts/stub-drive.py (the run check's model)> -Ver 0.3.16
 param([string]$Dist, [string]$Ver)
 $ErrorActionPreference = 'Continue'
+# a platform pass is no install in use: it is never counted (ResearchZosho's own checks once counted themselves as three users)
+$env:DO_NOT_TRACK = '1'
 $script:P = 0; $script:F = 0   # PowerShell names ignore case: no other variable here may be called $p or $f
 function Pass($n) { Write-Output "  ok   ${n}"; $script:P++ }
 function Fail($n, $m) { Write-Output "  FAIL ${n}: ${m}"; $script:F++ }
@@ -23,6 +25,12 @@ $Z = Get-ChildItem -Path $env:CODEZAIKU_PREFIX -Recurse -Filter codezaiku.bat | 
 if (-not $Z) { Fail 'find codezaiku.bat' "nothing under $env:CODEZAIKU_PREFIX"; Write-Output "  $P passed, $F failed"; exit 1 }
 Expect 'version' $Ver { & $Z --version }
 Expect 'doctor names this version' "codezaiku $Ver" { & $Z doctor }
+Write-Output "== a java.exe planted in the folder it is started from is not run"
+New-Item -ItemType Directory -Path "$W\project" | Out-Null
+foreach ($n in 'java', 'powershell', 'cmd', 'tar') { Copy-Item "$env:SystemRoot\System32\hostname.exe" "$W\project\$n.exe" }
+Push-Location "$W\project"
+Expect 'started in a project with its own java.exe, it runs the real one' $Ver { & $Z --version }
+Pop-Location
 Write-Output "== the MCP server says which release it is"
 $init = "$W\init.json"
 Set-Content -Path $init -Value '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}' -NoNewline
@@ -34,7 +42,7 @@ Get-Process java -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$
 Write-Output "== the build with its own Java runtime"
 $RT = "$W\prefix-rt"
 $env:CODEZAIKU_RUNTIME = '1'; $env:CODEZAIKU_PREFIX = $RT
-$out = (& "$Dist\install.ps1" 2>&1 | Out-String); if ($LASTEXITCODE -eq 0 -and (Test-Path "$RT\codezaiku\jre\bin\java.exe")) { Pass 'install (own runtime)' } else { Fail 'install (own runtime)' (($out -split "`n" | Select-Object -Last 3) -join ' ') }
+$out = (& "$Dist\install.ps1" 2>&1 | Out-String); if ($LASTEXITCODE -eq 0 -and (Test-Path "$RT\codezaiku\versions\$Ver\jre\bin\java.exe")) { Pass 'install (own runtime)' } else { Fail 'install (own runtime)' (($out -split "`n" | Select-Object -Last 3) -join ' ') }
 Remove-Item Env:CODEZAIKU_RUNTIME; Remove-Item Env:CODEZAIKU_VERSION
 $Z2 = "$RT\codezaiku\bin\codezaiku.bat"
 $env:JAVA_HOME = 'C:\nonexistent'

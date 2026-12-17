@@ -127,9 +127,22 @@ tasks.test {
     // GitHub's API at a port nothing listens on (until 2026-11-26 the suite's home held a codezaiku-latest.txt that came from GitHub).
     // The tests of the check stand GitHub in themselves (UpdateCheckTest).
     systemProperty("codezaiku.github.api", "http://127.0.0.1:9")
+    // Nor does any test read the project's message from codezaiku.org (Notice): a test that stands GitHub in still asks nothing of the
+    // site. The tests of the message stand the site in themselves (NoticeTest); a process a test starts reads nothing without it.
+    systemProperty("codezaiku.notice.url", "http://127.0.0.1:9")
+    // Nor is any test counted as an install: the day's check asks codezaiku.org only where a test names a stand-in for it
+    // (codezaiku.site.url; InstallCountTest), and DO_NOT_TRACK is set besides, which the programs a test starts inherit.
+    systemProperty("codezaiku.site.url", "http://127.0.0.1:9")
+    environment("DO_NOT_TRACK", "1")
     // The start scripts an install ships, as generated: StartScriptJavaOptsTest runs the one for Linux and macOS and reads the other.
     dependsOn("startScripts")
     systemProperty("codezaiku.startScripts", layout.buildDirectory.dir("scripts").get().asFile.path)
+    // The program's own jar: AutoUpdateInstallTest makes an install of this build from it, the start script and the libraries, as the
+    // installer lays one out, and lets it update itself from a stand-in GitHub.
+    dependsOn("jar")
+    systemProperty("codezaiku.jar", tasks.named<Jar>("jar").get().archiveFile.get().asFile.path)
+    // A suite run inside a container still tests installs that update themselves: the container probe says no, unless a test says yes.
+    systemProperty("codezaiku.container", "no")
 }
 
 application {
@@ -187,6 +200,17 @@ fun CreateStartScripts.readsCodezaikuJavaOpts() = doLast {
     }
     edit(task.unixScript, "\"\$DEFAULT_JVM_OPTS \$JAVA_OPTS ", "\"\$DEFAULT_JVM_OPTS \$CODEZAIKU_JAVA_OPTS \$JAVA_OPTS ")
     edit(task.windowsScript, "%DEFAULT_JVM_OPTS% %JAVA_OPTS% ", "%DEFAULT_JVM_OPTS% %CODEZAIKU_JAVA_OPTS% %JAVA_OPTS% ")
+    // cmd takes a program named without its folder from the folder it is started from before the PATH's, and CodeZaiku is started in a project,
+    // which could hold a java.exe: Java is looked up on the PATH alone. (cmd's setting that leaves that folder out would do too, but every
+    // command of a job would inherit it, and a project's own scripts may count on being found.)
+    val bat = task.windowsScript
+    val nl = if (bat.readText().contains("\r\n")) "\r\n" else "\n"
+    edit(bat, "set JAVA_EXE=java.exe$nl%JAVA_EXE% -version >NUL 2>&1${nl}if %ERRORLEVEL% equ 0 goto execute$nl",
+            "@rem Java from the PATH alone, never from the folder this is started from$nl"
+            + "set JAVA_EXE=$nl"
+            + "for %%i in (java.exe) do set JAVA_EXE=%%~\$PATH:i$nl"
+            + "if defined JAVA_EXE \"%JAVA_EXE%\" -version >NUL 2>&1$nl"
+            + "if defined JAVA_EXE if %ERRORLEVEL% equ 0 goto execute$nl")
 }
 
 tasks.named<CreateStartScripts>("startScripts") { readsCodezaikuJavaOpts() }

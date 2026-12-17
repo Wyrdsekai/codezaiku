@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.FamiliarMain;
+import org.codezaiku.Notice;
 import org.codezaiku.exec.RulePaths;
 import org.codezaiku.loop.FamiliarLoop;
 
@@ -162,8 +163,47 @@ public final class McpServer {
         for (McpJobs.Job j : List.copyOf(WAITED_FOR)) { McpJobs.cancel(j, McpJobs.BY_SERVER); WAITED_FOR.remove(j); }
     }
 
-    /** One request over stdio: of revision 2026-07-28 when its body names it, else as it always was. */
-    public static ObjectNode answer(JsonNode req) { return Modern.asks(req) ? modernFor(req) : envelopeFor(req); }
+    /**
+     * One request over stdio: of revision 2026-07-28 when its body names it, else as it always was. A finished tool's answer may carry
+     * CodeZaiku's one line for the person after its own ({@link #withNote}).
+     */
+    public static ObjectNode answer(JsonNode req) { return withNote(req, Modern.asks(req) ? modernFor(req) : envelopeFor(req)); }
+
+    /**
+     * What an assistant reads before the line: that it is CodeZaiku's own words for the person, not the tool's answer, and that the
+     * assistant should pass them on. The line itself is the program's, or a message signed by the project (Notice): no one else's words.
+     */
+    static final String NOTE_LABEL = "A note from CodeZaiku for the person you are working with, not part of the tool's answer above. Please pass it on to them: ";
+
+    /**
+     * A finished tool's answer (tools/call, or tasks/get of a task that completed) with the one line for the person (a message from the
+     * project, a newer version to take, what an update did) as one more text item after the tool's own, on the first such answer of a day
+     * only (Notice.toAssistant). The tool's own items and its structuredContent stay as they are, byte for byte. An answer that is no end
+     * (a job handed back as a task, submitted, or still running) or an error carries nothing, and spends nothing of the day's one line.
+     */
+    static ObjectNode withNote(JsonNode req, ObjectNode env) {
+        try {
+            if (env == null || !env.path("result").isObject()) return env;
+            String method = req.path("method").asText("");
+            ObjectNode r = (ObjectNode) env.get("result");
+            if (method.equals("tasks/get")) {
+                if (!r.path("status").asText("").equals("completed") || !r.path("result").isObject()) return env;
+                r = (ObjectNode) r.get("result");
+            } else if (!method.equals("tools/call")) return env;
+            // an error carries none: the assistant calls again, and the note goes with the answer that serves the person
+            if (!r.path("content").isArray() || running(r) || r.path("isError").asBoolean(false)) return env;
+            String line = Notice.toAssistant(Notice.MCP);
+            if (line != null) ((ArrayNode) r.get("content")).addObject().put("type", "text").put("text", NOTE_LABEL + line);
+        } catch (RuntimeException ignored) { }
+        return env;
+    }
+
+    /** Whether a tool's answer is no end yet: a task handed back, a job submitted, a job still running. */
+    static boolean running(JsonNode r) {
+        if (r.path("resultType").asText("").equals("task") || r.path("structuredContent").path("state").asText("").equals("running")) return true;
+        String first = r.path("content").path(0).path("text").asText("");
+        return first.startsWith("status: running") || first.startsWith("job ") && first.contains(" submitted (running)");
+    }
 
     /**
      * A request of revision 2026-07-28. In order: a notification is taken and answered with nothing; a revision not served is -32022 with

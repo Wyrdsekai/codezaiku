@@ -18,14 +18,21 @@ org.codezaiku.ResearchZoshoInstallTest
 org.codezaiku.ResearchZoshoUpdateTest
 org.codezaiku.ReviewScopeTest
 org.codezaiku.SelfUpdateTest
+org.codezaiku.AutoUpdateTest
+org.codezaiku.AutoUpdateInstallTest
 org.codezaiku.StartScriptJavaOptsTest
 org.codezaiku.UpdateCheckTest
 org.codezaiku.UpdateCommandTest
+# the program's own mcp, run and acp, each a second Java, saying the line or keeping silent (Notice)
+org.codezaiku.NoticeProcessTest
+# an install of this build, used through run, acp and update now, counted by the update process beside it (InstallCount)
+org.codezaiku.InstallCountProcessTest
 org.codezaiku.acp.AcpServerTest
 org.codezaiku.acp.McpServerFolderTest
 org.codezaiku.chat.ChatInterruptProcessTest
 org.codezaiku.chat.ChatTasksTest
 # a chat's turn begins its project's guard, whose helper is Python (found by a trace of the first tier: no word of the look shows it)
+org.codezaiku.chat.WebNoticeTest
 org.codezaiku.chat.PagePolicyTest
 org.codezaiku.chat.V1ServerTest
 org.codezaiku.drive.FallbackTest
@@ -136,9 +143,10 @@ org.codezaiku.tools.FetchDeadlineTest
 org.codezaiku.tools.GoogleRungsTest
 
 # Opens a raw socket or sleeps, by its source
+# a stand-in site on a raw socket that keeps each request's bytes, and one that sends a byte now and then (Notice)
+org.codezaiku.NoticeTest
 org.codezaiku.HostDefaultContractTest
 org.codezaiku.chat.OwnPageTest
-org.codezaiku.chat.WebQuietMomentTest
 org.codezaiku.drive.DriveStaleConnectionTest
 org.codezaiku.acp.AcpCancelTest
 org.codezaiku.exec.GroupHeldTest

@@ -27,6 +27,32 @@ server, all runs the same day:
 The macOS run reached the model server through an ssh tunnel to `127.0.0.1`. The Debian package was
 installed and run on a second Linux machine before publishing.
 
+### Acceptance run for 0.3.25 (2026-12-15)
+
+The same 28-check pass, run on the 0.3.25 tarballs the day they were built:
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 28 | 0 | 0 | a 27B on another machine on the LAN |
+| macOS arm64 | 28 | 0 | 0 | the one `codezaiku model serve install` set up on the Mac itself: a 9B on Metal |
+| Windows 11 native | 13 | 0 | 0 | its own PowerShell pass, with fewer checks, on the release installed by `install.ps1` |
+| WSL2 | not re-run | | | |
+
+The suite passed on Java 21 and 25 on Linux and on the Mac, and the Debian package and the build with its own Java
+installed 0.3.25. The ops verbs ran on a second machine over `ssh://` as for 0.3.22, with the same two results.
+
+New in this release's checks:
+
+- A job started over MCP whose task leaves a web server running, on a real 27B: the job's document counts the server
+  and it is gone after the job. The same job on 0.3.24 reported nothing and left the server running.
+- The suite has a test of the same on Linux and macOS.
+
+The checks ran twice. The first time the new test failed on the Mac, where it left a process macOS does not let another
+program identify; the test was changed. The compile on Java 21 also failed once, with an error that did not fit the
+code, and passed in 27 tries after it and in the second run; the cause was not found.
+
+Not run for this release: WSL2, and a hosted model on any platform.
+
 ### Acceptance run for 0.3.24 (2026-12-08)
 
 The same 28-check pass, run on the 0.3.24 tarballs the day they were built:
@@ -239,6 +265,14 @@ will not execute `codezaiku.bat`, and does not resolve a `C:\...` path.
 
 
 ---
+
+## Updates on each platform
+
+CodeZaiku updates itself on Linux, macOS and Windows: a new release goes into `versions/<version>` beside the
+one that runs, and a pointer names the one the next start runs (`current`, a link, on Linux and macOS;
+`current.txt` on Windows, where a folder in use cannot be renamed). The `.deb` is updated by apt, the container
+image by a new image. On Windows, an install made by the installer before 0.3.26 keeps one version in place and
+cannot replace files it runs from: run the install command once more, and from then on it updates itself.
 
 ## Linux
 

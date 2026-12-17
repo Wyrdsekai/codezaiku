@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
-import org.codezaiku.SelfUpdate;
+import org.codezaiku.Notice;
 import org.codezaiku.drive.SavedModels;
 import org.codezaiku.tools.Fetch;
 
@@ -52,33 +52,6 @@ public final class WebChat {
     }
 
     private final Map<String, Loop> loops = new LinkedHashMap<>();
-    /** What the daily update turn did, shown on the page: "" until it did something. */
-    private volatile String updateNote = "";
-    public String updateNote() { return updateNote; }
-    /** How often the server takes its quiet moment, and how long it waits when a chat is working. */
-    static final long UPDATE_EVERY_MS = 24L * 3600 * 1000, UPDATE_RETRY_MS = 10L * 60 * 1000, UPDATE_FIRST_MS = 60_000;
-
-    /** A quiet moment: no project's chat is working; one waiting for the person, or not started, or ended, is quiet. */
-    static boolean quiet(List<Loop> loops) {
-        for (Loop l : loops) if (l.running() && l.io.pending() == null) return false;
-        return true;
-    }
-
-    /** The server's own update turn: once a day, at a quiet moment, in auto mode; what it did goes on the page and to the terminal. Only a terminal chat took that turn before, so a web app left running stayed on its version. */
-    private void updateDaily() {
-        Thread t = new Thread(() -> {
-            try {
-                Thread.sleep(UPDATE_FIRST_MS);
-                while (!Thread.currentThread().isInterrupted()) {
-                    if (!quiet(projects())) { Thread.sleep(UPDATE_RETRY_MS); continue; }
-                    try { String said = SelfUpdate.maybeAutoNow(); if (!said.isEmpty()) { updateNote = said; System.out.println(said); } }
-                    catch (Throwable e) { System.out.println("codezaiku: the automatic update did not work: " + e); }
-                    Thread.sleep(UPDATE_EVERY_MS);
-                }
-            } catch (InterruptedException ignored) { }
-        }, "codezaiku-web-update");
-        t.setDaemon(true); t.start();
-    }
     private final String driveUrl, model; private final SavedModels.Entry entry; private final ChatConsent.Mode mode; private final int maxTurns;
     private final Path registry;
     private HttpServer server;
@@ -143,7 +116,7 @@ public final class WebChat {
     String loginPage(boolean wrong) throws IOException {
         boolean named = accounts != null && accounts.any();
         String in = "style=\"font:inherit;padding:.5em .7em;border:1px solid var(--line);border-radius:.5em;background:var(--bg);color:var(--ink)\"";
-        return head("CodeZaiku") + note() + "<nav id=\"side\"><p class=\"brand\">CodeZaiku</p></nav><main><header><b>Sign in</b></header><div class=\"home\">"
+        return head("CodeZaiku") + "<nav id=\"side\"><p class=\"brand\">CodeZaiku</p></nav><main><header><b>Sign in</b></header><div class=\"home\">"
                 + "<p>This chat can change files and run commands in your projects, so it asks who you are" + (named ? ": your name and password, or the owner's token alone" : ": the token it printed when it started") + (wrong ? ". <b>That was not it.</b>" : ".") + "</p>"
                 + "<form method=\"post\" action=\"/login\" style=\"display:flex;gap:.6em;max-width:36em;flex-wrap:wrap\">" + (named ? "<input name=\"name\" placeholder=\"name (blank for the owner's token)\" " + in + ">" : "") + "<input name=\"token\" type=\"password\" placeholder=\"" + (named ? "password or token" : "the token") + "\" autofocus required " + in + "><button>Enter</button></form>"
                 + "<p class=\"note\">The token travels once, over this network, and the browser keeps it as a cookie for a month. On a network you do not trust, reach this machine over a tunnel such as Tailscale instead.</p></div></main></body></html>";
@@ -230,7 +203,6 @@ public final class WebChat {
         server.createContext("/", this::handle);
         server.setExecutor(Executors.newCachedThreadPool(r -> { Thread t = new Thread(r, "codezaiku-web-http"); t.setDaemon(true); return t; }));
         server.start();
-        updateDaily();
         return server;
     }
     public int port() { return server.getAddress().getPort(); }
@@ -256,7 +228,7 @@ public final class WebChat {
             }
             if (path.equals("/logout")) {   // a button of the chat's own pages: the same request from another site is refused (OwnPage), and a link leads only to the button
                 if ("POST".equals(method)) { x.getResponseHeaders().add("Set-Cookie", "cz=; Path=/; HttpOnly; Max-Age=0"); redirect(x, "/login"); }
-                else send(x, 200, "text/html; charset=utf-8", head("Sign out · CodeZaiku") + "<main><header><b>Sign out</b></header><div class=\"home\"><form method=\"post\" action=\"/logout\"><button>Sign out</button></form><p><a href=\"/\">Back</a></p></div></main>" + script("shell") + "</body></html>");
+                else send(x, 200, "text/html; charset=utf-8", head("Sign out · CodeZaiku") + band(who(x), "/logout") + "<main><header><b>Sign out</b></header><div class=\"home\"><form method=\"post\" action=\"/logout\"><button>Sign out</button></form><p><a href=\"/\">Back</a></p></div></main>" + script("shell") + "</body></html>");
                 return;
             }
             if (path.startsWith("/static/")) { sendScript(x, path.substring("/static/".length())); return; }
@@ -269,11 +241,11 @@ public final class WebChat {
             boolean acts = me.owner();
             if (!acts && "POST".equals(method)) {   // a viewer watches
                 if (path.startsWith("/chat/")) send(x, 403, "application/json", "{\"error\":\"you are watching; an owner can type\"}");
-                else send(x, 403, "text/html; charset=utf-8", head("CodeZaiku") + note() + "<main><header><b>Not yours to do</b></header><div class=\"home\"><p>You are signed in as a viewer: you can read every page and watch the chats, and an owner can type, answer and change the projects. <a href=\"/\">Back</a></p></div></main></body></html>");
+                else send(x, 403, "text/html; charset=utf-8", head("CodeZaiku") + "<main><header><b>Not yours to do</b></header><div class=\"home\"><p>You are signed in as a viewer: you can read every page and watch the chats, and an owner can type, answer and change the projects. <a href=\"/\">Back</a></p></div></main></body></html>");
                 return;
             }
             if (path.equals("/people") || path.startsWith("/people/")) {   // the owner names people
-                if (accounts == null || token == null) { send(x, 200, "text/html; charset=utf-8", head("People · CodeZaiku") + note() + side(null, me) + "<main><header><b>People</b></header><div class=\"home\"><p>This chat is on this machine only, with no token, so whoever reaches it is you. Start it with <code>--host 0.0.0.0</code> or <code>--token</code> to name other people.</p></div></main>" + script("shell") + "</body></html>"); return; }
+                if (accounts == null || token == null) { send(x, 200, "text/html; charset=utf-8", head("People · CodeZaiku") + band(me, "/people") + side(null, me) + "<main><header><b>People</b></header><div class=\"home\"><p>This chat is on this machine only, with no token, so whoever reaches it is you. Start it with <code>--host 0.0.0.0</code> or <code>--token</code> to name other people.</p></div></main>" + script("shell") + "</body></html>"); return; }
                 if (path.equals("/people/add") && "POST".equals(method)) {
                     try { accounts.put(form.getOrDefault("name", ""), form.getOrDefault("password", ""), form.getOrDefault("role", WebAccounts.VIEWER)); redirect(x, "/people"); }
                     catch (IllegalArgumentException e) { send(x, 400, "text/html; charset=utf-8", peoplePage(me, e.getMessage())); }
@@ -281,6 +253,11 @@ public final class WebChat {
                 }
                 if (path.equals("/people/remove") && "POST".equals(method)) { accounts.remove(form.getOrDefault("name", "")); redirect(x, "/people"); return; }
                 send(x, 200, "text/html; charset=utf-8", peoplePage(me, null)); return;
+            }
+            if (path.equals("/notice/read") && "POST".equals(method)) {   // "I have read this": an owner's button (a viewer's post is refused above), from the chat's own page (OwnPage)
+                Notice.readOnWeb(form.getOrDefault("key", ""));
+                redirect(x, back(form.get("back")));
+                return;
             }
             switch (path) {
                 case "/health" -> send(x, 200, "application/json", "{\"ok\":true}");
@@ -321,15 +298,15 @@ public final class WebChat {
     /** ResearchZosho's colours and type, so the two feel like one family; dark by default, light by the toggle, remembered by the browser. */
     static final String CSS = "<style>:root{--bg:#12161d;--ink:#f3ede1;--k:#9aa3b2;--accent:#e0654f;--line:#2a3140;--card:#1b2130;--me:#243049;--ask:#3a3420}"
             + ":root[data-theme=light]{--bg:#f7f3ea;--ink:#1e1b16;--k:#6b6459;--accent:#c3402f;--line:#e2dccd;--card:#fffdf7;--me:#e9eef9;--ask:#fff3c4}"
-            + "*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Georgia,'Noto Serif',serif;display:grid;grid-template-columns:15em 1fr;grid-template-rows:100vh}"
+            + "*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Georgia,'Noto Serif',serif;display:grid;grid-template-columns:15em 1fr;grid-template-rows:auto minmax(0,1fr);grid-template-areas:'band band' 'side main'}"
             + "a{color:var(--accent)}button{font:inherit;padding:.35em .8em;border:1px solid var(--line);border-radius:.4em;background:var(--card);color:var(--ink);cursor:pointer}button:hover{border-color:var(--k)}button:disabled{opacity:.5;cursor:default}"
-            + "#side{overflow:auto;border-right:1px solid var(--line);padding:1em .9em;background:var(--card)}#side .brand{font-weight:bold;font-size:1.15em;margin:0 0 1em}#side .brand a{color:var(--ink);text-decoration:none}"
+            + "#side{grid-area:side;overflow:auto;border-right:1px solid var(--line);padding:1em .9em;background:var(--card)}#side .brand{font-weight:bold;font-size:1.15em;margin:0 0 1em}#side .brand a{color:var(--ink);text-decoration:none}"
             + ".nav-group{margin:0 0 1.1em}.nav-group b{display:block;font-size:.78em;color:var(--k);text-transform:uppercase;letter-spacing:.06em;margin:0 0 .3em}"
             + ".nav-group a,.nav-group .row{display:flex;align-items:center;gap:.5em;padding:.15em 0;color:var(--ink);text-decoration:none}.nav-group a:hover{text-decoration:underline}.nav-group a.here{font-weight:bold}"
             + ".dot{display:inline-block;width:.6em;height:.6em;border-radius:50%;background:var(--k);flex:none}.dot.ready{background:#5bb46a}.dot.working{background:#e0b14f}.dot.asking{background:var(--accent)}.dot.ended{background:#777}"
             + ".nav-group form{margin:0}.nav-group form.add input{width:100%;font:inherit;font-size:.9em;padding:.3em .5em;border:1px solid var(--line);border-radius:.4em;background:var(--bg);color:var(--ink)}"
             + ".nav-group .small{font-size:.85em;color:var(--k)}.nav-group button.lnk{border:0;background:none;padding:.15em 0;color:var(--ink);text-align:left;width:100%;display:flex;gap:.5em;align-items:center}.nav-group button.lnk:hover{text-decoration:underline}"
-            + "main{display:flex;flex-direction:column;min-height:0;height:100vh}main>header{display:flex;gap:1em;align-items:baseline;flex-wrap:wrap;padding:.7em 1.2em;border-bottom:1px solid var(--line);background:var(--card)}main>header b{font-size:1.1em}main>header .k{color:var(--k);font-size:.9em}"
+            + "main{grid-area:main;display:flex;flex-direction:column;min-height:0}main>header{display:flex;gap:1em;align-items:baseline;flex-wrap:wrap;padding:.7em 1.2em;border-bottom:1px solid var(--line);background:var(--card)}main>header b{font-size:1.1em}main>header .k{color:var(--k);font-size:.9em}"
             + "#log{flex:1;min-height:0;overflow:auto;padding:1em 1.2em;display:flex;flex-direction:column;gap:.5em}"
             + ".say{max-width:52em;padding:.55em .9em;border-radius:.7em;white-space:pre-wrap;word-break:break-word;border:1px solid var(--line);background:var(--card)}"
             + ".say.me{align-self:flex-end;background:var(--me);border-color:transparent}.say.me b,.say.chat b{display:block;font-size:.78em;color:var(--k);text-transform:uppercase;letter-spacing:.06em;margin-bottom:.2em;font-weight:normal}"
@@ -344,7 +321,10 @@ public final class WebChat {
             + "#composer{border-top:1px solid var(--line);background:var(--card);padding:.7em 1.2em;display:flex;gap:.6em;align-items:flex-end}#composer textarea{flex:1;font:inherit;padding:.5em .7em;border:1px solid var(--line);border-radius:.5em;background:var(--bg);color:var(--ink);resize:none;min-height:2.6em;max-height:12em}"
             + ".home{padding:1.2em;overflow:auto}.home table{border-collapse:collapse;width:100%;max-width:60em}.home td,.home th{text-align:left;padding:.45em .6em;border-bottom:1px solid var(--line);vertical-align:top}.k{color:var(--k)}.note{color:var(--k);font-size:.9em}.home h2{font-weight:normal;margin:.2em 0 .6em}"
             + ".say{max-width:min(52em,100%)}main{min-width:0}#side #more{display:none}"
-            + "@media(max-width:860px){body{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}#side{border-right:0;border-bottom:1px solid var(--line);padding:.5em .8em;max-height:50vh;display:flex;flex-wrap:wrap;gap:.2em .8em;align-items:center}"
+            // the one line for the person (Notice): a row of its own above the menu and the page, which is no row at all when there is no line
+            + "#notice{grid-area:band;display:flex;flex-wrap:wrap;align-items:center;gap:.4em 1em;padding:.5em 1.2em;background:var(--ask);color:var(--ink);border-bottom:1px solid var(--line);font-size:.92em}"
+            + "#notice span{flex:1 1 20em;min-width:0;overflow-wrap:anywhere}#notice form{margin:0}#notice button{padding:.2em .8em;font-size:.95em}"
+            + "@media(max-width:860px){body{grid-template-columns:1fr;grid-template-rows:auto auto minmax(0,1fr);grid-template-areas:'band' 'side' 'main'}#notice{padding:.4em .7em;font-size:.85em;gap:.3em .8em}#side{border-right:0;border-bottom:1px solid var(--line);padding:.5em .8em;max-height:50vh;display:flex;flex-wrap:wrap;gap:.2em .8em;align-items:center}"
             + "#side .brand{margin:0;font-size:1em}#side #more{display:inline-block;margin-left:auto;padding:.2em .6em}#side .nav-group.projects{flex:1 1 100%;margin:0;display:flex;gap:.9em;overflow-x:auto;white-space:nowrap;padding:.2em 0}#side .nav-group.projects b,#side .nav-group.projects form{display:none}"
             + "#side .more{display:none;flex:1 1 100%}#side.open .more{display:block}#side .more .nav-group{display:inline-block;vertical-align:top;margin:0 1.2em .4em 0}"
             + "main{height:auto;min-height:0}#composer{padding:.5em .7em}#composer button{padding:.35em .6em}#log{padding:.7em .7em}#ask{margin:0 .7em}}</style>";
@@ -388,15 +368,42 @@ public final class WebChat {
         return b.append("</div></nav>").toString();
     }
 
-    /** The update turn's note, on every page while it stands; "" when there is none. */
-    private String note() { return updateNote.isEmpty() ? "" : "<p class=\"k\">" + esc(updateNote) + "</p>"; }
+    /**
+     * The one line for the person (Notice), at the top of every page of the one who keeps this app, with its button: a message from the
+     * project, a newer version this install does not take by itself, what an automatic update did, a version installed beside this one.
+     * "" for a viewer, who can act on none of it, and when there is nothing. {@code here} is the page, which the button leads back to.
+     */
+    static String band(WebAccounts.Person me, String here) {
+        if (me == null || !me.owner()) return "";
+        Notice.Line l = Notice.forWeb();
+        if (l == null) return "";
+        return "<div id=\"notice\" role=\"status\"><span>" + linked(l.text()) + "</span><form method=\"post\" action=\"/notice/read\">"
+                + "<input type=\"hidden\" name=\"key\" value=\"" + esc(l.key()) + "\"><input type=\"hidden\" name=\"back\" value=\"" + esc(here) + "\">"
+                + "<button>I have read this</button></form></div>";
+    }
+
+    /** The line's words escaped, a command in backticks shown as code, and a link to the project's own site (the only one a message may carry) made a link. */
+    static String linked(String text) {
+        String e = esc(text).replaceAll("`([^`<>]+)`", "<code>$1</code>");
+        int at = e.indexOf(Notice.LINK_BEGINS);
+        if (at < 0) return e;
+        int end = e.indexOf(' ', at);
+        if (end < 0) end = e.length();
+        String url = e.substring(at, end);
+        return e.substring(0, at) + "<a href=\"" + url + "\" rel=\"noopener noreferrer\" target=\"_blank\">" + url + "</a>" + e.substring(end);
+    }
+
+    /** Where the button leads back to: a page of this app, by its path; anything else (another site, a scheme) is the start page. */
+    static String back(String to) {
+        return to != null && to.startsWith("/") && !to.startsWith("//") && !to.startsWith("/\\") && to.chars().allMatch(c -> c > 0x20 && c < 0x7f) ? to : "/";
+    }
 
     static String head(String title) { return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + esc(title) + "</title>" + script("theme") + CSS + "</head><body>"; }
 
     String home() throws IOException { return home(new WebAccounts.Person("you", WebAccounts.OWNER)); }
 
     String home(WebAccounts.Person me) throws IOException {
-        StringBuilder b = new StringBuilder(head("CodeZaiku")).append(note()).append(side(null, me));
+        StringBuilder b = new StringBuilder(head("CodeZaiku")).append(band(me, "/")).append(side(null, me));
         b.append("<main><header><b>Your projects</b><span class=\"k\">each with its own conversation, kept while this server runs</span></header><div class=\"home\">");
         List<Loop> all = projects();
         if (all.isEmpty()) b.append("<p>No project yet. Add one by its folder, in the menu.</p>");
@@ -417,7 +424,7 @@ public final class WebChat {
     String chatPage(Loop l) throws IOException { return chatPage(l, new WebAccounts.Person("you", WebAccounts.OWNER)); }
 
     String chatPage(Loop l, WebAccounts.Person me) throws IOException {
-        StringBuilder b = new StringBuilder(head(l.name() + note() + " · CodeZaiku")).append(side(l, me));
+        StringBuilder b = new StringBuilder(head(l.name() + " · CodeZaiku")).append(band(me, "/chat?project=" + enc(l.id))).append(side(l, me));
         b.append("<main><header><b>").append(esc(l.name())).append("</b><span class=\"k\">").append(esc(l.root.toString())).append("</span><span class=\"k\" id=\"state\"></span></header>");
         b.append("<div id=\"log\" data-project=\"").append(esc(l.id)).append("\" data-who=\"").append(esc(me.name())).append("\" data-own=\"").append(esc(String.join(" ", Fetch.ownServiceHosts()))).append("\"></div><button type=\"button\" id=\"news\" hidden>new messages \u2193</button><div id=\"ask\" hidden></div><div id=\"status\"></div>");
         if (me.owner()) b.append("<form id=\"composer\"><textarea name=\"say\" rows=\"1\" placeholder=\"Say something. Enter sends, Shift+Enter is a new line; @path attaches a file\" autofocus></textarea><button>Send</button><button type=\"button\" id=\"stop\" title=\"stop the running turn, as ctrl-C does\">Stop</button></form>");
@@ -427,7 +434,7 @@ public final class WebChat {
     }
 
     String peoplePage(WebAccounts.Person me, String said) throws IOException {
-        StringBuilder b = new StringBuilder(head("People · CodeZaiku")).append(note()).append(side(null, me));
+        StringBuilder b = new StringBuilder(head("People · CodeZaiku")).append(band(me, "/people")).append(side(null, me));
         b.append("<main><header><b>People</b><span class=\"k\">who may use this chat, and as what</span></header><div class=\"home\">");
         if (said != null) b.append("<p><b>").append(esc(said)).append("</b></p>");
         b.append("<table><tr><th>Name</th><th>Role</th><th></th></tr>");

@@ -51,6 +51,8 @@ and the two things that trip people up. Nothing here depends on it; CodeZaiku ru
 
 ### Installing
 
+**Already have CodeZaiku?** Update it once: the install command again, or `codezaiku update now`. From then on it updates itself. On Windows, run the installer once more.
+
 | path | needs | good for |
 |---|---|---|
 | **one-line install** — `curl … \| sh`, or `irm … \| iex` on Windows | a **JDK 21+**, or nothing: without one it takes the build with its own runtime | **the recommended path.** Verifies the download against the release checksums |
@@ -106,19 +108,34 @@ be reaching for `sudo`. They check for one; when it is missing they install the 
 that carries its own runtime (`codezaiku-<version>-<platform>.tar.gz`, from 0.3.2; `CODEZAIKU_RUNTIME=1`
 asks for it outright), and `codezaiku update` keeps such an install on its own kind.
 
-**To upgrade, run `codezaiku update now`**, or the same install command again. `update now` takes the
-latest release, checks it against the release's `SHA256SUMS` and swaps it in; the next start runs it.
-When ResearchZosho is installed, it then asks ResearchZosho's own updater to do the same, and says what
-came of each. Each program's own updater replaces its files, so two programs updating at once never
-collide: the second finds the first at work and leaves it alone. On Windows, CodeZaiku cannot replace
-its own files while it runs, so there you run the install command again. The installers resolve the
-latest release each time and replace the old install rather than writing over it, so nothing stale is
-left behind. Your config and data in `~/.codezaiku` are untouched. The `.deb` upgrades in place with
-`sudo apt install ./codezaiku_<new>_all.deb` and keeps `/var/lib/codezaiku`; if you enabled
-`codezaiku.service`, the upgrade does not restart it, it tells you to when it suits you.
-`doctor` and the chat say when a newer release is out: they ask GitHub at most once a day.
-`codezaiku config set update off` stops that; `CODEZAIKU_UPDATE` in
-[CONFIGURATION.md](docs/CONFIGURATION.md) says what each mode sends.
+**CodeZaiku updates itself.** Once a day, when you use it (a chat, the web app, `run`, an agent over
+MCP or ACP, any command), it asks GitHub for the latest release. A newer one is downloaded in the
+background, checked against the release's `SHA256SUMS`, installed beside the version that runs, and
+started once to see that it works; the next start runs it. A program already running keeps its own
+files to its end, and nothing is added to what it prints. A new version that does not start is
+removed, the one before runs on, and `codezaiku update` says so. To turn this off:
+
+```bash
+codezaiku update auto off
+```
+
+Then CodeZaiku says when a newer release is out (in the chat, `doctor`, the web app, a command you type, and through your
+assistant), and `codezaiku update now` installs it.
+`codezaiku config set update off` stops the check as well; `CODEZAIKU_UPDATE` in
+[CONFIGURATION.md](docs/CONFIGURATION.md) says what each mode sends. On a machine whose web app has
+accounts for other people, the default is `check`: whoever runs it decides when it is updated. `codezaiku update now` updates at
+once in every mode, and when ResearchZosho is installed it then asks ResearchZosho's own updater to
+do the same. Your config and data in `~/.codezaiku` are untouched.
+
+The day's check asks codezaiku.org first, and counts installs in use with a random id made for each install, sent when it is
+installed, when it updates and once a month. What it sends, what is kept, and how to turn it off (`codezaiku config set
+install_count off`, or `DO_NOT_TRACK=1`) are in **[PRIVACY.md](docs/PRIVACY.md)**.
+
+Some installs do not replace themselves and say how they are updated: the `.deb` is updated by apt
+(`sudo apt install ./codezaiku_<new>_all.deb`, which keeps `/var/lib/codezaiku` and does not restart
+`codezaiku.service`), the container image by a new image, a build from source by `git pull` and
+`scripts/install.sh`. On Windows, an install made before 0.3.26 needs the install command once more;
+after that it updates itself too.
 
 <details>
 <summary>Other ways: tarball by hand, .deb, from source</summary>

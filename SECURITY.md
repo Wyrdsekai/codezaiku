@@ -120,7 +120,9 @@ it let through and refused matched the connections one for one.
 
 | what | where | when |
 |---|---|---|
-| the latest release | `api.github.com` | below |
+| the latest release, with the install's id on three occasions | `codezaiku.org`, `/v1/latest` | below, and [PRIVACY.md](docs/PRIVACY.md) |
+| the latest release, when the site does not answer and once a week | `api.github.com` | below |
+| the project's message | `codezaiku.org`, `/v1/notice` | once a day, right after the day's check was answered, and after `codezaiku update`; never with `off` |
 | a search with no words, and its settings (`/config`); no key goes with either | the SearXNG that `searxng` names | `codezaiku doctor`, when no Google or Brave key is set; `codezaiku setup`, when you give it a SearXNG address |
 | one search for the word `test`, with the key | Brave | `codezaiku setup`, when you give it a Brave key: it says so before it sends it, and Brave counts it |
 | OpenRouter's lists of models, endpoints and providers | `openrouter.ai` | when a job or a chat on a model through OpenRouter starts (the providers at most once a day), and at `codezaiku model add`; no key is sent |
@@ -128,31 +130,66 @@ it let through and refused matched the connections one for one.
 
 A SearXNG answers a search with no words without asking any of its search engines.
 
-`CODEZAIKU_UPDATE` decides the release check:
+The project's message is one GET of `https://codezaiku.org/v1/notice` with no query, no cookie and no
+id. Its only header beside `Host` is `User-Agent: CodeZaiku`, the same word from every install, in place
+of Java's own, which would name its version. The request, byte for byte:
 
-- `check`, the default: `codezaiku doctor`, and a chat when it starts (in the terminal, and in the web app when a project's chat
-  page opens), ask GitHub for CodeZaiku's latest release, at most once a day. Where ResearchZosho is installed (its command on
-  your `PATH`, or where its installer puts it) they ask for ResearchZosho's latest release too; where it is not, nothing is
-  asked about it.
-- `auto`: the same requests, and a newer CodeZaiku is downloaded from GitHub and installed for the next start. The web app
-  also asks once a day, at a quiet moment.
-- `off`: CodeZaiku asks GitHub nothing by itself.
+```
+GET /v1/notice HTTP/1.1\r\nHost: codezaiku.org\r\nUser-Agent: CodeZaiku\r\n\r\n
+```
 
-`codezaiku update` asks every time you run it, whatever the setting, and `codezaiku update now` downloads the newer release.
-Each request carries the name `CodeZaiku/<version>`, and GitHub sees your machine's address.
+The site sees the machine's address, as GitHub does. What comes back is a short text, read only when it is
+at most 8 KB and signed with the project's Ed25519 key, whose public half is in the program: a file without
+a good signature is no message, so whoever breaks into the website can take a message down and can put no
+words in front of you or your assistant. It is text and nothing else: nothing in it is run, opened or
+followed; a link in it can only lead to `codezaiku.org`; control characters and invisible ones are shown as
+their codes, and a page escapes its markup. It is checked again each time it is shown, and it carries its
+own last day, at most 90 days ahead. A redirect, a 404, or any other answer means no message. Through an
+assistant it is a note after the tool's answer, which says it is CodeZaiku's own words for you.
 
-Measured, requests to `api.github.com` in one run of each (ResearchZosho's command was a stand-in on the `PATH`):
+`CODEZAIKU_UPDATE` decides the release check and the update:
 
-| | `check` | `off` |
-|---|---|---|
-| a chat's start | 1; 2 with ResearchZosho | none, with or without ResearchZosho |
-| `codezaiku doctor` | 1; 2 with ResearchZosho | none, with or without ResearchZosho |
-| the web app, when a project's chat page opens | 1 | none |
-| `codezaiku update` | 1 | 1 |
+- `auto`, the default: once a day, when CodeZaiku is used, a process of its own asks codezaiku.org for CodeZaiku's latest release
+  (GitHub when the site does not answer, and once a week), and downloads a newer one from GitHub's release with its
+  `SHA256SUMS`. The tarball is installed only when its checksum matches; it goes beside the version that runs, and is started
+  once before it is used. A `.deb`, a container image, a build from source and the npm launcher's copy are never replaced; for
+  them `auto` asks what `check` asks. After a check nobody answered, the next is after an hour, two, four, eight, then a day. On a
+  machine whose web app has accounts for other people the default is `check`.
+- `check`: once a day, when CodeZaiku is used, the same process makes the same check, and installs nothing. Until 0.3.26 only
+  `codezaiku doctor` and a chat asked, so an install used only over MCP or through `run` never heard of a newer release. Where
+  ResearchZosho is installed (its command on your `PATH`, or where its installer puts it) a chat and `doctor` ask GitHub for
+  ResearchZosho's latest release too; where it is not, nothing is asked about it.
+- `off`: CodeZaiku asks codezaiku.org and GitHub nothing by itself, and so counts nothing.
 
-Also measured: `codezaiku --version` contacted nothing, and neither did `codezaiku web` while it started and served its first
-page. A coding job (`codezaiku run`) contacted its model and, for its commands, what "What a job's commands reach" says, and
-nothing else.
+The site's check is `GET /v1/latest?v=<version>&os=<system>&arch=<processor>` and nothing else, with the install's random id
+and why on three occasions only (its first check, an update, a month): the install count, which `codezaiku config set
+install_count off` or `DO_NOT_TRACK=1` turns off without touching updates. [PRIVACY.md](docs/PRIVACY.md) has every request byte for
+byte, what the site keeps and for how long. Never the id to GitHub, and never with a check asked by hand. In `auto` and `check`,
+once the day's check was answered, the same process reads the project's message (above). `codezaiku update` asks the site
+(then GitHub) every time you run it, whatever the setting, without the id, and reads the message unless the setting is `off`;
+`codezaiku update now` downloads the newer release. Each request carries the name `CodeZaiku/<version>`, and the site and
+GitHub see your machine's address.
+
+Measured 2026-12-16, each in a fresh home, ResearchZosho not installed, the site and GitHub stand-ins on this machine, the site
+answering: the requests to the site's `/v1/latest` (how many carried the id), to GitHub's API, and to `/v1/notice`.
+
+| | `auto` (no newer release out) | `check` | `off` |
+|---|---|---|---|
+| a chat's start | 1 (id 1), none, 1 | 1 (id 1), none, 1 | none |
+| `codezaiku doctor` | 1 (id 1), none, 1 | 1 (id 1), none, 1 | none |
+| `mcp`, a greeting alone | 1 (id 1), none, 1 | 1 (id 1), none, 1 | none |
+| `run` | 1 (id 1), none, 1 | 1 (id 1), none, 1 | none |
+| a command typed at a terminal (`spend`) | 1 (id 1), none, 1 | 1 (id 1), none, 1 | none |
+| the web app, its first page | 1 (id 1), none, 1 | 1 (id 1), none, 1 | none |
+| `codezaiku update` | 1 (id 0), none, 1 | 1 (id 0), none, 1 | 1 (id 0), none, none |
+| `codezaiku --version` | none | none | none |
+
+A second use the same day asks nothing. When the site does not answer, GitHub is asked in its place. A newer release, with
+`auto`, adds the download of its tarball and `SHA256SUMS` from GitHub's release, and the site is told of the update at once
+(`why=update`) when an id may go that day.
+
+Also measured: `codezaiku --version` contacted nothing. A coding job (`codezaiku run`) contacted its model and, for its commands,
+what "What a job's commands reach" says, and nothing else; the day's check above is made by the update process beside it.
 
 ### Searches and pages
 

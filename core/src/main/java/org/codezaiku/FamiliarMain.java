@@ -166,7 +166,7 @@ public final class FamiliarMain {
     private static final String MODEL = Config.get("CODEZAIKU_MODEL", "local-model");
 
     /** Reported by `codezaiku --version` and by the MCP server handshake. */
-    public static final String VERSION = "0.3.25";
+    public static final String VERSION = "0.3.26";
 
     /**
      * Lucene announces on every start that the vector incubator module is not enabled. It is
@@ -216,7 +216,7 @@ public final class FamiliarMain {
             // ended by the server itself (McpServer.endWaitedFor), as a cancel ends it, so that it writes its document
             List<ProcessHandle> kids = new ArrayList<>();
             for (ProcessHandle c : ProcessHandle.current().children().toList()) {
-                if (McpJobs.startedHere(c)) continue;
+                if (McpJobs.startedHere(c) || AutoUpdate.startedHere(c)) continue;   // a job's process goes on, and so does an update
                 kids.add(c);
                 c.descendants().forEach(kids::add);
             }
@@ -236,6 +236,12 @@ public final class FamiliarMain {
     public static void main(String[] args) {
         HttpSettings.apply();
         quietenThirdPartyStartupNoise();
+        // the version this program runs from is marked in use, and a use of the program takes the day's update turn, on a thread of
+        // its own that starts the update as a process of its own: nothing on stdout or stderr, the answer and the exit code as they were
+        AutoUpdate.atStart(args);
+        // a command a person typed at a terminal: the one line for them (a message from the project, a newer version to take, what an
+        // update did), once, on stderr; never where a program reads the output (Notice.atStart)
+        Notice.atStart(args, System.err);
         // a review that is a job (ReviewVerb) has the kill path of a job, as a run has: not this one beside it
         if (args.length >= 1 && ENDS_ITS_CHILDREN.contains(args[0]) && !(args[0].equals("review") && ReviewVerb.isJob(args))) endChildrenAtExit(args[0]);
         // --model <saved name|model id>: the model for this job, for the verbs that take one (code, loop, review, research, chat).
@@ -863,6 +869,11 @@ public final class FamiliarMain {
                     }
                     Config.set(key, value);
                     System.out.println(key + " = " + displayValue(key, value) + "   (" + Config.userConfigPath() + ")");
+                    if (key.equals(InstallCount.SETTING)) {   // on takes back what DO_NOT_TRACK wrote down; the words say where the count stands
+                        InstallCount.settingSet(value);
+                        Config.invalidate();
+                        System.out.println(InstallCount.statusLine());
+                    }
                     // Say so rather than letting the change look like it did nothing.
                     if (System.getenv(key) != null && !System.getenv(key).isBlank())
                         System.out.println("NOTE: " + key + " is also set in your environment, which "
@@ -1280,6 +1291,8 @@ public final class FamiliarMain {
               doctor                            what is missing or wrong, and how to fix it
               update now|status [--json]        take the latest release (settings kept), and have ResearchZosho's
                                                 own updater do the same; or say what you have
+              update auto on|off                CodeZaiku updates itself once a day, beside the version that runs
+                                                (on by default); off keeps it to saying when a release is out
               shape <project>                   what the harness sees: language, tests, layout
               lsp-check <project>               language-server availability
               library-search <query> | kp-index | crate-index | error-query | dep-source

@@ -51,8 +51,10 @@ class ProcessStartsTest {
                 "the install command: tar, powershell on Windows, and the installed researchzosho, found where no job writes (a researchzosho a job put on the PATH is not the installed one)");
         outside("org.codezaiku.ResearchZoshoUpdate", 1,
                 "researchzosho's own update, the installed one found where no job writes");
-        outside("org.codezaiku.SelfUpdate", 1,
-                "tar for an update of this program, found where no job writes");
+        outside("org.codezaiku.AutoUpdate", 1,
+                "the update process: this program's own Java on its own class path, through perl or setsid from a system folder; on Windows powershell, found where no job writes, which starts the install's own launcher");
+        outside("org.codezaiku.SelfUpdate", 2,
+                "tar for an update of this program, found where no job writes, and the new version's own launcher in the install folder, started once before the install names it");
         outside("org.codezaiku.Setup", 1,
                 "registering CodeZaiku with another program the person has (claude, codex and the like) at setup, found where no job writes");
         outside("org.codezaiku.chat.ChatRepl", 2,

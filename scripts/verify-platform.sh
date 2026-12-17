@@ -16,6 +16,8 @@
 # Exit 0 = every check passed. Checks needing a model are skipped, loudly, when no drive answers.
 
 set -u
+# a platform pass is no install in use: it is never counted (ResearchZosho's own checks once counted themselves as three users)
+export DO_NOT_TRACK=1
 
 DRIVE="${1:-${CODEZAIKU_DRIVE:-http://127.0.0.1:8200}}"
 CP="${CODEZAIKU_BIN:-codezaiku}"

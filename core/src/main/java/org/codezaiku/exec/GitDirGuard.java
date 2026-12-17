@@ -1,5 +1,7 @@
 package org.codezaiku.exec;
 
+import org.codezaiku.AutoUpdate;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -377,7 +379,8 @@ public final class GitDirGuard {
     static boolean jobProcessesAlive() {
         Set<Long> keepers = NetProxy.keeperPids();
         Set<Long> own = JobGroup.ownPids();   // a job's group's holder and init: this program's own, not a command (what runs in it is)
-        return ProcessHandle.current().descendants().anyMatch(p -> p.isAlive() && !keepers.contains(p.pid()) && !own.contains(p.pid()));
+        Set<Long> update = AutoUpdate.spared();   // an update of the program is no command of a job
+        return ProcessHandle.current().descendants().anyMatch(p -> p.isAlive() && !keepers.contains(p.pid()) && !own.contains(p.pid()) && !update.contains(p.pid()));
     }
 
     /**

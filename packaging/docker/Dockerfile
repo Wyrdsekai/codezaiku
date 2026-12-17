@@ -41,6 +41,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/core/build/install/codezaiku /opt/codezaiku
+# A new image updates this install, never the program itself: the mark tells CodeZaiku so
+RUN echo image > /opt/codezaiku/.installed-by
 RUN ln -s /opt/codezaiku/bin/codezaiku /usr/local/bin/codezaiku
 
 # State lives on a volume: learned cards, research findings and the audit trail should

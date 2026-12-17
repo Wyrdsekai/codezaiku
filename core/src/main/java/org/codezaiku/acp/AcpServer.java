@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.codezaiku.Config;
 import org.codezaiku.FamiliarMain;
+import org.codezaiku.Notice;
 import org.codezaiku.exec.GitOutside;
 import org.codezaiku.exec.JobGroup;
 import org.codezaiku.exec.RulePaths;
@@ -425,6 +426,10 @@ public final class AcpServer {
         // gets a missing node, the turn still reports success, and every typed artifact silently
         // degrades to scraping the text. Silent partial failure is the reason both are emitted
         // rather than one plus a changelog entry. Drops to `codezaiku` alone at 1.0.
+        // The one line for the person (a message from the project, a newer version to take, what an update did), on the first prompt's
+        // result of a day only, as a field of the document: never in the session's messages, which a host may take as the job's answer.
+        String notice = Notice.toAssistant(Notice.ACP);
+        if (notice != null) doc.put("notice", notice);
         ObjectNode meta = r.putObject("_meta");
         meta.set(META_KEY, doc);
         meta.set(META_KEY_LEGACY, doc);

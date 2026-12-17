@@ -27,7 +27,7 @@ class UpdateCommandTest {
     void unixOnly() { Assumptions.assumeFalse(ResearchZoshoInstall.windows(), "the fake launcher is a shell script"); }
 
     /** CodeZaiku's side answers {@code self}; ResearchZosho is {@code rz}, or absent. */
-    static final class Fake implements UpdateCommand.Parts {
+    static class Fake implements UpdateCommand.Parts {
         final Outcome self; final FakeResearchZosho rz; final List<String> asked = new ArrayList<>();
         Fake(Outcome self, FakeResearchZosho rz) { this.self = self; this.rz = rz; }
         @Override public Outcome selfNow(String version, PrintStream progress) {
@@ -133,5 +133,17 @@ class UpdateCommandTest {
         assertEquals(2, run(new Fake(UPDATED, null), "update", "now", "latest").code());
         assertEquals(2, run(new Fake(UPDATED, null), "update", "sideways").code());
         assertEquals(2, run(new Fake(UPDATED, null), "update", "auto", "maybe").code());
+    }
+
+    @Test
+    void theProjectsMessageIsSaidAfterTheStatusAndAfterAnUpdateButNeverInTheJson() {
+        String words = "From the CodeZaiku project: Please update once.";
+        Fake parts = new Fake(UPDATED, null) { @Override public String notice() { return words; } };
+        Said status = run(parts, "update");
+        assertTrue(status.out().startsWith("CodeZaiku\n  installed: 0.3.10\n  " + words + "\n"), status.out());
+        Said now = run(parts, "update", "now");
+        assertTrue(now.out().contains(UPDATED.note() + "\n" + words + "\n"), now.out());
+        for (Said json : List.of(run(parts, "update", "--json"), run(parts, "update", "now", "--json")))
+            assertFalse(json.out().contains(words) || json.err().contains(words), "a program's document: " + json.out());
     }
 }

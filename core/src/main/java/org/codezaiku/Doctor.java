@@ -60,6 +60,10 @@ final class Doctor {
         System.out.println(cfg == null
                 ? "config: none found — `codezaiku init` writes a starter at " + Config.userConfigPath()
                 : "config: " + cfg);
+        String fromProject = Notice.messageOnce();   // a message from the project not yet read, once: shown here, it counts as read
+        if (fromProject != null) System.out.println(fromProject);
+        for (String said : AutoUpdate.sayOnce()) System.out.println(said);   // once: that CodeZaiku updates itself, and what an update did
+        System.out.println(InstallCount.statusLine());   // whether installs are counted here, and when this one was last sent
 
         // ── required ────────────────────────────────────────────────────────
         String java = System.getProperty("java.version", "?");
@@ -132,11 +136,19 @@ final class Doctor {
             drive = probe.ok();
             driveDetail = probe.detail();
         }
-        // this program's own release against the latest; with CODEZAIKU_UPDATE=off nothing is asked and nothing is said about it
+        // this program's own release against the latest; with CODEZAIKU_UPDATE=off nothing is asked and nothing is said about it.
+        // A newer release an install that updates itself is installing, or has installed beside this one, needs nothing from the person.
         String czLatest = SelfUpdate.latestCached();
-        boolean czNewer = czLatest != null && ResearchZoshoInstall.compareVersions(czLatest, FamiliarMain.VERSION) > 0;
-        String czSaid = czNewer ? " (" + czLatest + " is available)" : czLatest != null ? " (the latest)" : SelfUpdate.checks() ? "" : " (the update check is off)";
-        checks.add(new Check("codezaiku " + FamiliarMain.VERSION + czSaid, false, !czNewer, czNewer ? czLatest + " is available" : "", czNewer ? SelfUpdate.howToUpdate() : ""));
+        Path czRoot = SelfUpdate.root();
+        String czInstalled = czRoot == null ? FamiliarMain.VERSION : SelfUpdate.installedVersion(czRoot);
+        boolean czNewer = czLatest != null && ResearchZoshoInstall.compareVersions(czLatest, czInstalled) > 0;
+        boolean czByItself = czNewer && AutoUpdate.takesTheTurn() && !SelfUpdate.heldBack(czLatest, SelfUpdate.held());
+        String czSaid = ResearchZoshoInstall.compareVersions(czInstalled, FamiliarMain.VERSION) > 0 ? " (" + czInstalled + " is installed beside it; the next start runs it)"
+                : czByItself ? " (" + czLatest + " is out; it installs itself)"
+                : czNewer ? " (" + czLatest + " is available)" : czLatest != null ? " (the latest)" : SelfUpdate.checks() ? "" : " (the update check is off)";
+        boolean czHeld = czNewer && AutoUpdate.takesTheTurn() && SelfUpdate.heldBack(czLatest, SelfUpdate.held());
+        checks.add(new Check("codezaiku " + FamiliarMain.VERSION + czSaid, false, !czNewer || czByItself, czNewer && !czByItself ? czLatest + " is available" : "",
+                czHeld ? czLatest + " did not start here, so it is not taken by itself; codezaiku update now " + czLatest + " tries it again" : czNewer ? SelfUpdate.howToUpdate() : ""));
         // ResearchZosho, the research library, is a separate program, and the library CodeZaiku uses may be on another machine. Two things
         // are said: whether ResearchZosho is installed here (and whether a newer one is out), and what the library at the address
         // CodeZaiku is set to use is to CodeZaiku. Until 0.3.21 the second was said only for an install here, so a library on another

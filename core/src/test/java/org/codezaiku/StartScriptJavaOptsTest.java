@@ -12,6 +12,7 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -59,5 +60,12 @@ class StartScriptJavaOptsTest {
     @Test void theWindowsLauncherReadsItInTheSamePlace() throws Exception {
         String bat = Files.readString(scripts().resolve("codezaiku.bat"));
         assertTrue(bat.contains("%DEFAULT_JVM_OPTS% %CODEZAIKU_JAVA_OPTS% %JAVA_OPTS% %CODEZAIKU_OPTS%"), bat);
+    }
+
+    /** CodeZaiku is started in a project, which could hold a java.exe: cmd takes a bare name from there first, so Java is looked up on the PATH alone. */
+    @Test void theWindowsLauncherTakesNoJavaFromTheFolderItIsStartedIn() throws Exception {
+        String bat = Files.readString(scripts().resolve("codezaiku.bat"));
+        assertTrue(bat.contains("for %%i in (java.exe) do set JAVA_EXE=%%~$PATH:i"), bat);
+        assertFalse(bat.contains("set JAVA_EXE=java.exe"), bat);
     }
 }

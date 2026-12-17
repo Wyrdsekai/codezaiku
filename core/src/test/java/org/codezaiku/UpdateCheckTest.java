@@ -37,6 +37,7 @@ class UpdateCheckTest {
     @BeforeEach void standIn() throws IOException {
         System.setProperty("user.home", home.toString());
         Config.invalidate();
+        SelfUpdate.forgetHere();   // a check an earlier test made in this program is not this home's day
         github = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         github.createContext("/", x -> {
             asked.add(x.getRequestURI().getPath() + " " + x.getRequestHeaders().getFirst("User-Agent"));
@@ -80,7 +81,8 @@ class UpdateCheckTest {
 
     /** Everything doctor and a chat's banner call, as they call it. */
     static void everySurface() {
-        SelfUpdate.maybeAuto();
+        AutoUpdate.atStart(new String[]{"chat"});
+        AutoUpdate.sayOnce();
         SelfUpdate.updateNotice();
         SelfUpdate.latestCached();
         ResearchZoshoInstall.updateNotice();
@@ -137,6 +139,8 @@ class UpdateCheckTest {
 
         researchZoshoInstalled("0.1.0");
         Files.delete(SelfUpdate.latestCache());
+        Files.deleteIfExists(SelfUpdate.checkFile());   // the day's check due again: its time is kept in this file and in memory (0.3.26)
+        SelfUpdate.forgetHere();
         asked.clear();
         everySurface();
         assertTrue(asked.contains(RZ + " CodeZaiku/" + FamiliarMain.VERSION), "installed: asked, under CodeZaiku's own name: " + asked);

@@ -1,5 +1,7 @@
 package org.codezaiku.run;
 
+import org.codezaiku.AutoUpdate;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.codezaiku.ask.AnswerTool;
@@ -972,6 +974,8 @@ public final class RunVerb {
             // the put-back's own git (--no-commit) is left to finish, with what it started: the branch is put back before the document
             Set<Long> spare = new HashSet<>(WorkspaceFiles.SPARED);
             for (Long pid : WorkspaceFiles.SPARED) ProcessHandle.of(pid).ifPresent(h -> h.descendants().forEach(d -> spare.add(d.pid())));
+            // an update this program started goes on after it: it installs beside the running version and touches nothing of the job
+            spare.addAll(AutoUpdate.spared());
             List<ProcessHandle> kids = ProcessHandle.current().descendants().filter(h -> !spare.contains(h.pid())).toList();
             kids.forEach(ProcessHandle::destroy);
             Thread.sleep(200);                              // a moment to go down politely

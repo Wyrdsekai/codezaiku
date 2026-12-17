@@ -1018,6 +1018,15 @@ same code that writes the CLI document, so the two cannot drift and you parse on
 > `_meta.codeplane`, the pre-rename spelling, for hosts that integrated before the rename and have
 > not changed their reader. Do not write new code against it; it goes away at 1.0.
 
+**`notice`: a line for the person, in ACP only.** On the first prompt's result of a day, the document at
+`_meta.codezaiku` (and `_meta.codeplane`) may carry one more field, `notice`: one line of plain text for
+the person, never for the model. It is, one at a time, a short message from the CodeZaiku project,
+signed with the project's key (`From the CodeZaiku project: …`); a newer version this install does not
+take by itself, with the command that updates it; or what an automatic update did. Show it to the person
+if you can, or leave it. It is never in the session's messages (`session/update`), which a host may take
+as the job's answer: those are the same with a line to say as without. The same line goes to one prompt
+a day at most, on three days at most. `run`'s document never has the field.
+
 **We never call `fs/*` or `terminal/*`.** CodeZaiku has its own confined file tools and shell, so a
 client that declines those capabilities loses nothing.
 
@@ -1058,6 +1067,15 @@ authority yourself (`codezaiku config set ops.authority guarded`).
 The server speaks MCP revision 2026-07-28 to a request that names it in its `_meta`, and 2024-11-05,
 2025-03-26, 2025-06-18 and 2025-11-25 after `initialize`, answering with the client's own revision.
 Over stdio only.
+
+**A note for the person.** On the first finished tool answer of a day, `content` may carry one more
+text item after the tool's own: `A note from CodeZaiku for the person you are working with, not part of
+the tool's answer above. Please pass it on to them: …`, then one line, as ACP's `notice` above. The
+tool's own items and `structuredContent` are the same bytes as without it, and an answer that is no end
+yet (a job submitted, a task handed back, a job still running) or an error carries none. The days are kept in
+`~/.codezaiku/notice-told`, so many short sessions and two servers of the same home say it once a day
+between them. A host that wants none sets `CODEZAIKU_UPDATE=off` for CodeZaiku, which also stops the
+update check.
 
 ### `code`, `review` and `ask`: the job's options as arguments, the job as a task
 
@@ -1171,7 +1189,27 @@ and RAM, does not end a run by doing so. Your wallclock limit, if any, still app
 
 ### Updating CodeZaiku from your program
 
-A host that keeps CodeZaiku up to date runs its updater and reads a JSON answer instead of the words:
+By default CodeZaiku updates itself (`CODEZAIKU_UPDATE=auto`). When your program starts it (`run`,
+`mcp`, `acp`, any command but `update`, `config`, `help` and `--version`), at most once a day it starts
+a separate process, in a session of its own with nothing on its standard input and its output in
+`~/.codezaiku/logs/update.log`, which asks GitHub for the latest release and installs a newer one beside
+the version that runs. What your program reads does not change: nothing is added to stdout or stderr,
+and the answer and the exit code are the same. With `check` the same process makes the day's check and
+installs nothing. `run`'s document and its stderr are the same bytes with a line for the person waiting
+as without one: the line goes to a person's terminal, the web app, an MCP tool's answer and ACP's
+`notice`, never to `run`.
+
+The day's check asks codezaiku.org first and counts installs in use with a random id made for the
+install ([PRIVACY.md](PRIVACY.md)). A host that starts CodeZaiku for other people, or for its own
+tests, turns the count off in the environment it gives CodeZaiku: `DO_NOT_TRACK=1` (kept for the whole
+install once seen) or `CODEZAIKU_INSTALL_COUNT=off`; `CODEZAIKU_UPDATE=off` stops the check and the
+count together. Nothing of it reaches what your program reads: the check runs in the update process,
+and the notice about the count is said only to a person, at a terminal or on the web app's pages. The command does not wait for the update: on the one start
+a day that starts it, its end waits for that process to be started (measured: 16 ms at the end of a
+greeting-only `mcp` session), and on every other start not at all. A job that runs keeps the files it started with to its end; the next start runs
+the new version. A host that decides when CodeZaiku is updated sets `CODEZAIKU_UPDATE=check` in the
+environment it gives CodeZaiku (or `CODEZAIKU_UPDATE_DEFAULT=check`, which a setting made on the machine
+overrides) and runs the updater itself, reading a JSON answer instead of the words:
 
 ```bash
 codezaiku update --json          # where it stands; changes nothing
@@ -1182,12 +1220,14 @@ codezaiku update now --json      # update to the latest release (or: update now 
 
 ```json
 {"program":"codezaiku","installed":"0.3.10","running":"0.3.10","latest":"0.3.11","newer":true,
- "mode":"check","root":"/home/user/.local/share/codezaiku","canUpdate":true,"updating":false}
+ "mode":"auto","root":"/home/user/.local/share/codezaiku","canUpdate":true,"updating":false}
 ```
 
-`installed` is the version whose files are in place, which another program may have changed since
-this one started; `running` is the one answering. `canUpdate` is false for a run from the source tree,
-a package manager's install and Windows. `updating` is true while another update runs.
+`installed` is the version the next start runs, which another program may have changed since this one
+started; `running` is the one answering. `mode` is the setting, or `auto` when none was made. `canUpdate`
+is false for a run from the source tree, a `.deb`, a container image, a build installed with
+`scripts/install.sh`, the npm launcher's own copy, and a Windows install made before 0.3.26. `updating`
+is true while another update runs.
 
 `update now --json` prints one document on stdout, and its progress lines on stderr:
 
@@ -1197,18 +1237,18 @@ a package manager's install and Windows. `updating` is true while another update
 
 | exit code | `result` | what it means |
 |---|---|---|
-| 0 | `updated` | the new version is in place; the next start runs it |
+| 0 | `updated` | the new version is installed beside the one that runs, it started once, and the next start runs it |
 | 0 | `current` | nothing to do: the files are already that version or newer |
 | 75 | `busy` | another program is updating CodeZaiku now; nothing was changed. Ask again later |
-| 3 | `not-here` | this install cannot update itself: a run from the source tree, a Debian package (apt updates it), or Windows (run the installer again) |
-| 1 | `failed` | not updated; `note` says why, and the installed version stays |
+| 3 | `not-here` | this install cannot update itself; `note` says how it is updated (apt, a new image, `git pull`, the npm launcher, or on Windows the installer once more) |
+| 1 | `failed` | not updated; `note` says why, and the installed version stays. A new version that did not start is removed and not taken again by itself |
 | 2 | — | a usage mistake |
 
 The update holds a lock file, `update.lock` in CodeZaiku's state folder (`~/.codezaiku`), from its
 start to its end, and checks the version again under the lock against the files. So two programs that
-both update CodeZaiku never swap files over each other: the second gets `busy`, or `current` when the
-first has finished. `finishesAfterExit` is always false for CodeZaiku: it swaps its files before it
-ends, or not at all.
+both update CodeZaiku, or your updater and CodeZaiku's own, never install over each other: the second
+gets `busy`, or `current` when the first has finished. `finishesAfterExit` is always false for
+CodeZaiku: it puts a version in place before it ends, or not at all.
 
 These are the same fields and codes that ResearchZosho's updater gives (`researchzosho update --json`,
 `researchzosho update now --json`, from ResearchZosho 0.5.0), so one reader serves both. Each program's
