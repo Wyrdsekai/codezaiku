@@ -37,6 +37,7 @@ class ModelServerMultiModelTest {
     final Function<String, String> realLoaded = ModelServer.loaded;
     final Map<String, String> realSums = new HashMap<>(ModelServer.sums);
     final String realHome = System.getProperty("user.home");
+    final String realArch = System.getProperty("os.arch");
     Path realDrm = Gpu.SYS_DRM, realKfd = Gpu.SYS_KFD, realDev = Gpu.DEV;
 
     static final String SHA_X = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
@@ -93,6 +94,7 @@ class ModelServerMultiModelTest {
         ModelServer.loaded = realLoaded;
         ModelServer.SECOND_MS = 1000;
         System.setProperty("user.home", realHome);
+        if (realArch != null) System.setProperty("os.arch", realArch);
         Config.invalidate();
     }
 
@@ -171,6 +173,8 @@ class ModelServerMultiModelTest {
 
     private void fakeWindows() {
         ModelServer.os = ModelServer.Os.windows;
+        // Windows llama.cpp Vulkan builds are amd64-only; fake amd64 so arm64 hosts (macOS CI) exercise this path too.
+        System.setProperty("os.arch", "amd64");
         ModelServer.runner = cmd -> {
             ran.add(cmd);
             String c = cmd.get(0);
