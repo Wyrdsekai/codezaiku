@@ -356,7 +356,21 @@ public final class ChatConsent implements ToolRegistry.Listener {
                 parts.addLast(seg);
             }
         }
-        return prefix + String.join("/", parts);
+        String out = prefix + String.join("/", parts);
+        // macOS toRealPath() resolves /home -> /System/Volumes/Data/home, /etc -> /private/etc,
+        // and /var/root -> /private/var/root; strip those mount prefixes so sensitive-path checks
+        // and /trust filtering treat canonical macOS paths identically to Linux paths.
+        if (out.equals("/system/volumes/data")) {
+            return "/";
+        }
+        if (out.startsWith("/system/volumes/data/")) {
+            out = out.substring("/system/volumes/data".length());
+        }
+        if (out.equals("/private/etc") || out.startsWith("/private/etc/")
+                || out.equals("/private/var/root") || out.startsWith("/private/var/root/")) {
+            out = out.substring("/private".length());
+        }
+        return out;
     }
 
     private static boolean hasPathSegment(String norm, String segment) {
@@ -380,7 +394,8 @@ public final class ChatConsent implements ToolRegistry.Listener {
     }
 
     private static boolean isInHomeDir(String norm) {
-        if (norm.startsWith("~/") || norm.startsWith("/home/") || norm.startsWith("/users/") || norm.startsWith("/root/")) {
+        if (norm.startsWith("~/") || norm.startsWith("/home/") || norm.startsWith("/users/")
+                || norm.startsWith("/root/") || norm.startsWith("/var/root/")) {
             return true;
         }
         if (norm.length() >= 9 && Character.isLetter(norm.charAt(0)) && norm.startsWith(":/users/", 1)) {

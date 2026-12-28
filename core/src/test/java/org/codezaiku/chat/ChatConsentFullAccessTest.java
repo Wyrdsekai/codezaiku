@@ -177,13 +177,22 @@ class ChatConsentFullAccessTest {
         assertNull(c.permit("read_file", pathArg("test/fixture.pem")));
         assertThat(s.asked).isEmpty();
 
-        // Escaping to /home/user/prod.pem: caught as sensitive even in YOLO and keyed canonically.
+        // Escaping to /home/user/prod.pem: caught as sensitive even in YOLO and keyed canonically
+        // (on macOS, /home resolves via toRealPath() to /System/Volumes/Data/home).
         assertNull(c.permit("read_file", pathArg("../../prod.pem")));
-        assertThat(s.asked).containsExactly("read /home/user/prod.pem");
+        assertThat(s.asked).singleElement().asString().startsWith("read ").endsWith("/home/user/prod.pem");
 
-        // /trust sees the canonical path /home/user/prod.pem and refuses to persist it.
+        // /trust sees the canonical path (including macOS /System/Volumes/Data/home/...) and refuses to persist it.
         assertEquals(0, c.trust(Scope.PROJECT));
         assertThat(Files.readString(pf)).doesNotContain("prod.pem");
+
+        // Explicit macOS realpath prefixes are recognized as sensitive regardless of host OS.
+        assertTrue(ChatConsent.isSensitivePath("/System/Volumes/Data/home/user/prod.pem"));
+        assertTrue(ChatConsent.isSensitivePath("/System/Volumes/Data/Users/user/prod.key"));
+        assertTrue(ChatConsent.isSensitivePath("/private/etc/sudoers"));
+        assertTrue(ChatConsent.isSensitivePath("/private/var/root/secret.pem"));
+        assertTrue(ChatConsent.isSensitiveScanRoot("/private/etc"));
+        assertTrue(ChatConsent.isSensitiveScanRoot("/System/Volumes/Data/home/user"));
     }
 
     @Test
