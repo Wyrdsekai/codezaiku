@@ -162,10 +162,18 @@ public final class FamiliarLoop {
     // takes effect at the next turn boundary, which the protocol layer reports honestly.
     // The program ending (SIGTERM, a second ctrl-C) cancels every run too: no model call starts then, and the run ends at once.
     private BooleanSupplier cancelled = AtEnd::ending;
+    /** Checked after each tool result; when true, ends this loop leg cleanly so chat can resume on a newly switched model. */
+    private BooleanSupplier handoffIf = () -> false;
 
     /** Ask {@code check} before each turn; when it answers true the run stops and reports not-done. */
     public FamiliarLoop cancelIf(BooleanSupplier check) {
         if (check != null) this.cancelled = () -> AtEnd.ending() || check.getAsBoolean();
+        return this;
+    }
+
+    /** Ask {@code check} after each tool execution; when it answers true the loop stops cleanly for a mid-turn model handoff. */
+    public FamiliarLoop handoffIf(BooleanSupplier check) {
+        this.handoffIf = check == null ? () -> false : check;
         return this;
     }
 
@@ -219,10 +227,13 @@ public final class FamiliarLoop {
     }
     private boolean noCommit = false;
 
+    private boolean appendFollowUp = true;
+
     /** Go on from an earlier round of the same job: its conversation, plan and ledger, then {@code message} from whoever gave the task. */
     public FamiliarLoop carryOn(Carried earlier, String message) {
         this.carried = earlier;
         this.followUp = message;
+        this.appendFollowUp = true;
         if (earlier != null) {
             this.planSteps = List.copyOf(earlier.planSteps());
             this.planFiles = List.copyOf(earlier.planFiles());
@@ -233,6 +244,13 @@ public final class FamiliarLoop {
             this.filesRead.addAll(earlier.filesRead());
             if (!checkGiven && earlier.doneCheck() != null) this.doneCheck = DoneCheck.parse(earlier.doneCheck());
         }
+        return this;
+    }
+
+    /** Resume a {@link Carried} conversation mid-turn (e.g. after a live model switch) without appending a duplicate user message. */
+    public FamiliarLoop continueCarried(Carried earlier) {
+        carryOn(earlier, null);
+        this.appendFollowUp = false;
         return this;
     }
 
@@ -3619,8 +3637,10 @@ public final class FamiliarLoop {
                         .put("content", "[EARLIER WORK — compacted checkpoint of the session so far]\n" + checkpoint);
             }
             history.addAll(prior);
-            String userMsg = followUp != null ? followUp : goal;
-            history.addObject().put("role", "user").put("content", conversational ? userMsg : userMsg + noCommitNote());
+            if (appendFollowUp) {
+                String userMsg = followUp != null ? followUp : goal;
+                history.addObject().put("role", "user").put("content", conversational ? userMsg : userMsg + noCommitNote());
+            }
         } else if (conversational) {
             // Turn 1 of an interactive conversation opens directly with the person's message, never a task_done kickoff.
             history.addObject().put("role", "user").put("content", goal);
@@ -4513,6 +4533,27 @@ public final class FamiliarLoop {
                 toolMsg.put("name", name);
                 toolMsg.put("content", observation);
                 history.add(toolMsg);
+
+                if (handoffIf.getAsBoolean()) {
+                    // Close any remaining calls in this batch as deferred so the new model sees a valid transcript.
+                    int seenIdx = -1;
+                    for (int ci = 0; ci < calls.size(); ci++) {
+                        if (calls.get(ci) == call) { seenIdx = ci; break; }
+                    }
+                    if (seenIdx >= 0) {
+                        for (int rem = seenIdx + 1; rem < calls.size(); rem++) {
+                            JsonNode sibling = calls.get(rem);
+                            ObjectNode deferred = j.createObjectNode();
+                            deferred.put("role", "tool");
+                            deferred.put("tool_call_id", sibling.path("id").asText());
+                            deferred.put("name", sibling.path("function").path("name").asText());
+                            deferred.put("content", "(deferred: the session model changed mid-turn; invoke again if still needed)");
+                            history.add(deferred);
+                        }
+                    }
+                    log.info("  ↳ mid-turn model handoff at turn {}", turn);
+                    return new Result(false, "", turn);
+                }
 
                 // REWRITE-LOOP escalation: an unbroken chain of writes to ONE file with no build/read/test
                 // in between is churn, not progress. Reframe once per path (salient user message), and count

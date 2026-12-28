@@ -20,7 +20,9 @@ CodeZaiku's alone, and `model serve uninstall` removes only what its install put
 
 ```bash
 codezaiku setup                   # the first ten minutes: finds a server, or serves one, or takes a key
-codezaiku model serve install     # the model on this machine, on demand; status · stop · uninstall · check
+codezaiku model serve install     # the model on this machine, on demand; add · models · remove · status · stop · uninstall · check
+codezaiku model serve add gemma-4-e4b      # register a second curated row or local .gguf behind llama-swap
+codezaiku model serve models               # list configured proxy models, ~/models/*.gguf, and curated rows
 codezaiku model detect            # find what is running locally
 codezaiku model add big http://localhost:8201
 codezaiku model use big           # point the drive at it, and report what it serves
@@ -32,9 +34,18 @@ codezaiku spend                   # what the jobs cost, by host and by saved mod
 codezaiku smoke                   # the check that matters — can it call a tool
 ```
 
-`model detect` probes the usual local ports (Ollama 11434, llama.cpp 8200/8080, LM Studio 1234,
+`model detect` probes the usual local ports (CodeZaiku llama-swap 8211, Ollama 11434, llama.cpp 8200/8080, LM Studio 1234,
 vLLM 8000, text-generation-webui 5000) and tells you what each one is serving. If nothing is running it
 prints the two commands most likely to get you going.
+
+**Switching and loading models inside chat.** In `codezaiku chat` and `codezaiku web`, you can either
+use `/model` (`/model <saved|auto|provider id|url [id]>`, `/model effort <default|off|on|low|medium|high>`,
+`/model local list|load <row|gguf>|unload`, `/model save <name>`, `/model default`) or simply ask in
+plain language (*"list my models"*, *"switch to deepseek and check this bug"*, *"point to host:8212"*,
+*"load qwen3.5-9b locally"*, *"get a second opinion from claude"*). Switches take effect mid-turn so
+the newly chosen model handles the rest of your request immediately, stay session-only by default,
+always ask for confirmation, enforce `.codezaiku/private`, and collect any missing API key out-of-band
+without logging it.
 
 `model use` probes before switching, so a dead endpoint is reported now rather than becoming a confusing
 failure in your next command.

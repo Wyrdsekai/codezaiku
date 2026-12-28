@@ -219,7 +219,7 @@ public final class Ceiling {
     }
 
     /** Whether an address is this machine or its own network, by its host: see the class note. */
-    static boolean ownNetwork(String address) {
+    public static boolean ownNetwork(String address) {
         String host = DriveClient.hostOf(address);
         if (host == null || host.isBlank()) return false;
         String h = host.toLowerCase(Locale.ROOT);

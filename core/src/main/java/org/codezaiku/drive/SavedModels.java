@@ -123,6 +123,11 @@ public final class SavedModels {
         if (name != null && name.strip().equalsIgnoreCase(Auto.NAME)) throw new IllegalArgumentException("The name auto is best judgement itself: codezaiku code <project> \"…\" --model auto.");
         if (!why.isEmpty()) throw new IllegalArgumentException(why);
         String n = name.strip().toLowerCase(Locale.ROOT);
+        for (String field : new String[]{drive, model, prices, effort, cap, note, tier}) {
+            if (field != null && field.matches("(?s).*[\\r\\n\\u0000\\u0085\\u2028\\u2029].*")) {
+                throw new IllegalArgumentException("Saved model fields must be single-line without control characters.");
+            }
+        }
         if (drive != null) {
             String address = hostAddress(drive.strip());
             if (!address.matches("^https?://\\S+$") && !Bedrock.is(address))

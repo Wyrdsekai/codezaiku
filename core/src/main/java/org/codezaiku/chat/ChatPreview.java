@@ -42,16 +42,22 @@ public final class ChatPreview {
             case "remote_edit" -> remoteEdit(args);
             case "remote_write" -> remoteWrite(args);
             case "remote_transfer" -> remoteTransfer(args);
-            case "delegate" -> List.of(
-                    "a background sub-agent will work in this project with FULL tools and no",
-                    "per-action questions. Its complete instructions:",
-                    "  " + (args == null ? "" : args.path("task").asText("")
-                            .replace("\n", "\n  ")));
+            case "delegate" -> delegatePreview(args);
             default -> tool.startsWith("mcp_")
                     ? List.of("a tool in ANOTHER process will act; arguments:",
                               "  " + (args == null ? "{}" : args.toString()))
                     : List.of();
         };
+    }
+
+    private static List<String> delegatePreview(JsonNode args) {
+        var out = new ArrayList<String>();
+        String model = text(args, "model").strip();
+        if (!model.isEmpty()) out.add("model: " + model);
+        out.add("a background sub-agent will work in this project with FULL tools and no");
+        out.add("per-action questions. Its complete instructions:");
+        out.add("  " + text(args, "task").replace("\n", "\n  "));
+        return out;
     }
 
     private static List<String> edit(JsonNode args) {

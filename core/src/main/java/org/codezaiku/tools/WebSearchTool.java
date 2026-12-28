@@ -462,10 +462,26 @@ public final class WebSearchTool implements Tool {
                         + "container running (docker start codezaiku-searxng)?";
             }
             if (resp.statusCode() != 200) {
+                if (blank(Config.get("CODEZAIKU_SEARXNG"))) {
+                    searxDownAt = System.currentTimeMillis();
+                    String fb = fallbackSearch(query, limit);
+                    if (fb != null) return steered(query, fb);
+                }
                 queried.remove(query.strip().toLowerCase());
                 return "ERROR: search returned HTTP " + resp.statusCode();
             }
-            JsonNode parsed = M.readTree(resp.body());
+            JsonNode parsed;
+            try {
+                parsed = M.readTree(resp.body());
+            } catch (Exception badJson) {
+                if (blank(Config.get("CODEZAIKU_SEARXNG"))) {
+                    searxDownAt = System.currentTimeMillis();
+                    String fb = fallbackSearch(query, limit);
+                    if (fb != null) return steered(query, fb);
+                }
+                queried.remove(query.strip().toLowerCase());
+                return "ERROR: search backend at " + endpoint() + " returned non-JSON";
+            }
             boolean empty = !parsed.path("results").isArray() || parsed.path("results").isEmpty();
             if (empty && attempt == 1 && parsed.path("unresponsive_engines").size() > 0) {
                 try { Thread.sleep(4000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }

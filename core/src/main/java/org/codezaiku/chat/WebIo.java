@@ -22,8 +22,14 @@ public final class WebIo implements ChatIo {
     /** A line from the page and who sent it, for the transcript: the page says it when several people share a chat. */
     private record Said(String line, String who) { }
     private final LinkedBlockingQueue<Said> in = new LinkedBlockingQueue<>();
-    private volatile String pending, status = "";
+    private final Object secretLock = new Object();
+    private final LinkedBlockingQueue<String> secretIn = new LinkedBlockingQueue<>(1);
+    private volatile boolean allowSecret = false;
+    private volatile String pending, pendingSecret, status = "";
     private volatile Runnable interrupt;
+
+    /** Permit out-of-band masked secret prompts (enabled only on loopback web chats, never over network HTTP). */
+    public WebIo allowSecret(boolean allow) { this.allowSecret = allow; return this; }
 
     /** The terminal's colour and style codes, which the chat prints for a screen: not for a page. */
     private static final Pattern ANSI = Pattern.compile("\\u001B\\[[0-9;]*[A-Za-z]");
@@ -57,6 +63,31 @@ public final class WebIo implements ChatIo {
         pending = null;
         synchronized (this) { entries.add(new Entry(++seq, "me", line, said.who())); }
         return line;
+    }
+
+    /**
+     * Out-of-band masked secret prompt (e.g. missing API key on loopback web chat). Never written
+     * into {@link #entries} so the secret is never echoed back by {@code /chat/log}.
+     */
+    @Override public String readSecret(String prompt) {
+        if (!allowSecret) return null;
+        flush();
+        synchronized (secretLock) {
+            secretIn.clear();
+            pendingSecret = prompt;
+        }
+        try {
+            String v = secretIn.take();
+            return v == null || v.isEmpty() ? null : v;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } finally {
+            synchronized (secretLock) {
+                pendingSecret = null;
+                secretIn.clear();
+            }
+        }
     }
     @Override public void println(String s) { synchronized (this) { flushToolOut(); if (thinking.length() > 0) { entries.add(new Entry(++seq, "think", thinking.toString())); thinking.setLength(0); } entries.add(new Entry(++seq, "out", plain(partial + s))); partial.setLength(0); } }
     @Override public void print(String s) { synchronized (this) { partial.append(plain(s)); } }
@@ -95,10 +126,34 @@ public final class WebIo implements ChatIo {
     public void say(String line) { say(line, ""); }
     /** What the page sends, with who sent it. */
     public void say(String line, String who) { in.offer(new Said(line == null ? "" : line, who == null ? "" : who)); }
+    /**
+     * Deliver a secret entered on the loopback password prompt (never added to transcript entries).
+     * Returns {@code false} if secret entry is disabled or no secret prompt is currently active.
+     */
+    public boolean deliverSecret(String secret) {
+        synchronized (secretLock) {
+            if (!allowSecret || pendingSecret == null) return false;
+            secretIn.clear();
+            return secretIn.offer(secret == null ? "" : secret);
+        }
+    }
     /** The page's Stop button: what ctrl-C does in the terminal, when a turn is running. */
-    public boolean stop() { Runnable r = interrupt; if (r == null) return false; r.run(); return true; }
+    public boolean stop() {
+        synchronized (secretLock) {
+            if (pendingSecret != null) {
+                secretIn.clear();
+                secretIn.offer("");
+            }
+        }
+        Runnable r = interrupt;
+        if (r == null) return false;
+        r.run();
+        return true;
+    }
     /** The prompt waiting for an answer, or null while the chat works. */
     public String pending() { return pending; }
+    /** The out-of-band masked secret prompt waiting for an answer, or null. */
+    public String pendingSecret() { return pendingSecret; }
 
     public synchronized Snapshot snapshot(long since) {
         List<Entry> out = new ArrayList<>();

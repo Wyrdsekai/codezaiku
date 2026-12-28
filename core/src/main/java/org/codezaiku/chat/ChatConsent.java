@@ -115,6 +115,8 @@ public final class ChatConsent implements ToolRegistry.Listener {
     public enum Scope { SESSION, PROJECT, GLOBAL }
 
     private final Prompter prompter;
+    /** Optional strict prompter for high-trust actions (model switching, downloads, config changes) that never offer always/all. */
+    private volatile Prompter strictPrompter;
     private final Map<String, Boolean> standing = new ConcurrentHashMap<>();
     private final Map<String, Boolean> project = new ConcurrentHashMap<>();
     private final Map<String, Boolean> global = new ConcurrentHashMap<>();
@@ -135,6 +137,9 @@ public final class ChatConsent implements ToolRegistry.Listener {
     private void ruled(String tool, JsonNode args, String kind) {
         rulings.accept("Ruling: allowed " + describe(tool, args) + " outside the plan (" + kind + ") — the person said yes — cost if wrong: the work is wider than the plan shown");
     }
+
+    /** Bind a strict yes/no/stop prompter (no always/all options) for model-control actions. */
+    public ChatConsent strictPrompter(Prompter p) { this.strictPrompter = p; return this; }
 
     /** Sets the project root so outside-root and sensitive-path read consent can tell when a read leaves the project tree. */
     public ChatConsent projectRoot(Path root) {
@@ -655,6 +660,12 @@ public final class ChatConsent implements ToolRegistry.Listener {
             }
         }
         if (mode == Mode.YOLO) {
+            // Delegating to a different model (which can incur paid API spend or leave the machine)
+            // still asks strictly even in yolo, never silently escalating to another model.
+            if ("delegate".equals(tool) && args != null && !args.path("model").asText("").isBlank()) {
+                return modelAct(describe(tool, args) + "   (delegating to another model; yolo still asks)",
+                        ChatPreview.of(tool, args));
+            }
             // What the person approved is the plan as shown: a NEW file the plan did not name is asked about once, even here. The
             // dashboard ask on a test box grew a server nobody asked for, in files the plan never mentioned (2026-10-17).
             if (("write_file".equals(tool)) && args != null && !approvedPlan.isEmpty()) {
@@ -796,6 +807,24 @@ public final class ChatConsent implements ToolRegistry.Listener {
     }
 
     /**
+     * Consent for a chat-driven model action (switching models/endpoints, loading or downloading a local model,
+     * saving/removing saved models, changing session model settings, or consulting another model).
+     *
+     * <p>Always prompts in every mode (including {@link Mode#PLAN}, {@link Mode#AUTO_EDIT}, and {@link Mode#YOLO}),
+     * never caches standing approvals, never switches mode to {@link Mode#YOLO}, and is never persisted by {@link #trust}.
+     * That prevents prompt injection from silently exfiltrating data to an attacker endpoint or triggering paid API spend.
+     *
+     * @return {@code null} when approved, or a non-null refusal message for the model
+     */
+    public String modelAct(String what, List<String> preview) {
+        Prompter p = strictPrompter != null ? strictPrompter : prompter;
+        return switch (p.ask(what, preview == null ? List.of() : preview)) {
+            case YES, YES_ALWAYS, YES_ALL -> null;
+            case NO, NO_ALWAYS -> denial(what);
+        };
+    }
+
+    /**
      * Consent for a brokered remote-host action ({@code RemoteOutside.Asker}).
      *
      * <p>Standing approvals are strictly host-scoped and session-only (never persisted by {@link #trust}):
@@ -910,9 +939,10 @@ public final class ChatConsent implements ToolRegistry.Listener {
         if ("delegate".equals(tool)) {
             String task = args == null ? "" : args.path("task").asText("");
             if (task.length() > 60) task = task.substring(0, 57) + "...";
-            // The WHOLE task is the standing key: "always" for one delegated task must not cover
-            // a different one — there is no safe two-word head for free text.
-            return "delegate \"" + task + "\"";
+            String model = args == null ? "" : args.path("model").asText("").strip();
+            // The WHOLE task (and target model, when named) is the standing key: "always" for one
+            // delegated task must not cover a different task or a different model.
+            return "delegate" + (model.isEmpty() ? "" : " [model=" + model + "]") + " \"" + task + "\"";
         }
         String path = args == null ? "" : args.path("path").asText("");
         return ("write_file".equals(tool) ? "write " : "edit ") + path;

@@ -216,12 +216,23 @@ public final class Config {
         return k.startsWith("CODEZAIKU_") ? k : "CODEZAIKU_" + k;
     }
 
+    private static boolean hasLineBreakOrNul(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\n' || c == '\r' || c == '\0' || c == '\u0085' || c == '\u2028' || c == '\u2029') return true;
+        }
+        return false;
+    }
+
     /**
      * Set a key in the user config file, preserving comments, ordering and the spelling already used
      * in the file. An in-place edit rather than a rewrite: a config someone has commented and tuned
      * must survive `codezaiku config set`, or they will stop using the command and go back to $EDITOR.
      */
     public static void set(String key, String value) throws IOException {
+        if (key == null || key.isBlank() || hasLineBreakOrNul(key) || (value != null && hasLineBreakOrNul(value))) {
+            throw new IllegalArgumentException("config key and value must be single-line without control characters");
+        }
         Path cfg = userConfigPath();
         Files.createDirectories(cfg.getParent());
         String want = normalize(key);

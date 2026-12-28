@@ -59,8 +59,8 @@ class FileActsByPathTest {
                 "/sys and /dev: what cards the machine has, and for an AMD device whether the kernel names the maker of its memory (a card) or not (graphics in the processor)");
         may("org.codezaiku.Install", 2,
                 "looks for the install's own card folders, and for the program's own source tree when it runs from one (its settings.gradle.kts), never the working folder");
-        may("org.codezaiku.ModelServer", 83,
-                "the model verbs, no job running: ~/.codezaiku/model, ~/models, the service unit, ~/.researchzosho/config, its own temporary files, a file the person names");
+        may("org.codezaiku.ModelServer", 122,
+                "the model verbs and user-approved chat local-model management: ~/.codezaiku/model (including multi-model run-cz-*.sh scripts, shut-in checks, rollback, and config.yaml), ~/models (.gguf discovery and downloads), the service unit, ~/.researchzosho/config, its own temporary files, and a .gguf file the person names");
         may("org.codezaiku.Models", 1,
                 "the key file the person names on the command line");
         may("org.codezaiku.ResearchZoshoInstall", 31,

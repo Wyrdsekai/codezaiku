@@ -27,6 +27,19 @@ server, all runs the same day:
 The macOS run reached the model server through an ssh tunnel to `127.0.0.1`. The Debian package was
 installed and run on a second Linux machine before publishing.
 
+### Acceptance run for 0.4.1 (2026-12-28)
+
+34-check `scripts/verify-platform.sh` pass plus live conversational model control (`inspect_models`, `/effort`, live `web_search` built-in fallback, mid-turn `switch_model` handoff), `codezaiku model serve models`, `/web` toggle, and Web UI `/chat/secret` checks:
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 34 | 0 | 0 | a 27B on another machine on the LAN |
+| macOS arm64 | 26 | 0 | 3 | no drive (`http://127.0.0.1:9`); the 3 skips were model-dependent checks; plus `model serve models` on local Metal `llama-swap` and piped `/effort`/`/web` chat checks |
+| Windows 11 native | 11 | 0 | 0 | bundled `windows-x64` runtime tarball (`--version`, `doctor`, `model serve models`, `--remote` validation, `web --host 0.0.0.0` gates, piped `/status`/`/effort`/`/web`/`/budget`, `web` badges/`/models`/`/chat/secret` 409) |
+| WSL2 | not re-run | | | |
+
+The Debian package (`codezaiku_0.4.1_all.deb`) installed, ran, and purged cleanly in a fresh `ubuntu:24.04` container; the `linux-x64` runtime tarball ran in a fresh `debian:bookworm-slim` container with no Java installed; `codezaiku model serve check` verified every pinned model row and build; and `npm test` (`10/10`) passed against the built `dist/` release artifacts.
+
 ### Acceptance run for 0.4.0 (2026-12-27)
 
 Expanded 34-check `scripts/verify-platform.sh` pass (adding chat slash commands, unsafe `--remote` rejection, network-bound `web` `--allow-full-access`/`--allow-remote` gates, and Web UI status badges + `GET /models`) plus live cross-OS brokered remote-ops checks:

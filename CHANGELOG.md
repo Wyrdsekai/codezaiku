@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.1
+
+What's new: conversational model switching and local model loading in chat, multi-model serving behind llama-swap, and fixed web search controls in chat.
+
+### New
+
+- **Conversational model control in `chat` and `web`.** Ask in plain language (or use `/model` and `/effort`) to inspect saved models and running local servers, switch to a saved model, `auto`, a hosted provider, or a LAN/Tailscale endpoint, set reasoning effort (`default|off|on|low|medium|high`), toggle thinking display or web tools, save or remove named models, ask another model for a one-off second opinion (`consult_model`), or delegate a background task to another saved model (`delegate` `model`).
+- **Mid-turn handoff, session-only default, and strict confirmation.** Model switches take effect immediately inside the active turn (normalizing provider reasoning fields and deferring unexecuted sibling calls), stay session-only unless you ask to save or make default, always ask for strict `[y]es / [n]o / [s]top` confirmation (even in `yolo`), enforce `.codezaiku/private` for hosted and external endpoints, and prompt out-of-band for any missing API key (masked, saved mode `0600`, loopback-only in `codezaiku web`) alongside the `codezaiku model key <host> --file <path>` command.
+- **Multi-model local serving (`codezaiku model serve add|models|remove`).** Register additional curated rows or local `.gguf` files beside existing `llama-swap` entries (and load, download, or unload them from chat or `/model local`), keeping Linux shut-in network isolation, rolling back on reload failure, and leaving other programs' entries untouched.
+- **Chat web toggle (`/web`) and Web UI updates.** Toggle chat `web_search` and `web_fetch` per session with `/web [on|off|status|auto]` (defaulting off in `.codezaiku/private` projects). `codezaiku web` displays reasoning effort on the model badge, refreshes its model picker automatically when saved models change, adds a sidebar `web search` button, and enforces `--allow-remote` for unsaved endpoints and `--allow-full-access` for host `ModelServer` changes on network-bound servers.
+
+### Bug fixes
+
+- Setting `CODEZAIKU_CHAT_WEB=off` did not disable web tools in chat when SearXNG was configured, and `CODEZAIKU_CHAT_WEB=auto` disabled them instead of following automatic detection; both now work as documented.
+- Chat web search stayed disabled when configured with Serper, SerpApi, Brave, or the built-in Wikipedia/Crossref/OpenAlex fallback without `CODEZAIKU_SEARXNG`, and failed when another local service answered non-200 or non-JSON on the default `localhost:8888` port; chat now activates web tools for any configured backend or the built-in fallback and falls back cleanly on unconfigured `localhost:8888`.
+- Background `research` delegations dropped the selected model and effort and ran against the process working directory rather than the project root; they now use the configured model, effort, and project root, clamp `max_turns`, enforce `.codezaiku/private`, API keys, and budgets uniformly, and record spend.
+- `Config.set` and `SavedModels.put` now reject newlines and control characters, and `DriveClient` refuses to send hosted API keys over plaintext `http://`.
+
 ## 0.4.0
 
 What's new: interactive chat that talks and streams like a modern coding harness, a session `/full-access` escape hatch, brokered cross-OS remote-machine ops over SSH, and streaming across OpenAI and Amazon Bedrock.

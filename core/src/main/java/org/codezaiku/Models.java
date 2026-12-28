@@ -44,6 +44,7 @@ public final class Models {
 
     /** Local endpoints worth probing, with the server they usually mean. */
     private static final String[][] WELL_KNOWN = {
+        {"http://127.0.0.1:8211",  "llama-swap (CodeZaiku on-demand model server)"},
         {"http://localhost:11434", "Ollama"},
         {"http://localhost:8200",  "llama.cpp (CodeZaiku default port)"},
         {"http://localhost:8080",  "llama.cpp (its own default port)"},
@@ -52,7 +53,17 @@ public final class Models {
         {"http://localhost:5000",  "text-generation-webui"},
     };
 
-    record Endpoint(String url, String server, List<String> models) { }
+    public record Endpoint(String url, String server, List<String> models) { }
+
+    /** Probe all well-known local endpoints and return those currently answering. */
+    public static List<Endpoint> detectEndpoints() {
+        List<Endpoint> found = new ArrayList<>();
+        for (String[] wk : WELL_KNOWN) {
+            Endpoint e = probe(wk[0], wk[1]);
+            if (e != null) found.add(e);
+        }
+        return found;
+    }
 
     static int command(String[] a) {
         String sub = a.length >= 1 ? a[0] : "list";
@@ -72,9 +83,10 @@ public final class Models {
                 default -> {
                     System.err.println("""
                         usage:
-                          codezaiku model serve install|status|stop|uninstall
-                                                               the model on this machine, on demand: it comes up when asked and goes away
-                                                               after 20 idle minutes (install [--file <gguf>] [--gpu <index>] [--idle-minutes N] [--share])
+                          codezaiku model serve install|add|models|remove|status|stop|uninstall
+                                                               the model(s) on this machine, on demand: llama-swap starts a model when asked
+                                                               and stops it after 20 idle minutes (install [--file <gguf>] [--gpu <index>]
+                                                               [--idle-minutes N] [--share]; add <row|gguf-path> [--name <alias>])
                           codezaiku model detect               find model servers running locally
                           codezaiku model list                 the saved models, their prices and caps, and which one is in use
                           codezaiku model add <name> <address> [<model id>] [--prices in/out[/cache]] [--effort e] [--cap dollars] [--note text]
@@ -114,11 +126,7 @@ public final class Models {
 
     private static int detect() {
         System.out.println("scanning common local endpoints…\n");
-        List<Endpoint> found = new ArrayList<>();
-        for (String[] wk : WELL_KNOWN) {
-            Endpoint e = probe(wk[0], wk[1]);
-            if (e != null) found.add(e);
-        }
+        List<Endpoint> found = detectEndpoints();
         if (found.isEmpty()) {
             System.out.println("  nothing found.\n");
             System.out.println("Start one — Ollama is the least setup:");

@@ -50,7 +50,7 @@ public final class WebChat {
         Loop(String id, Path root) { this.id = id; this.root = root; }
         String name() { Path n = root.getFileName(); return n == null ? root.toString() : n.toString(); }
         boolean running() { Thread t = thread; return t != null && t.isAlive(); }
-        String state() { if (died != null) return "ended: " + died; if (!running()) return "not started"; return io.pending() == null ? "working" : io.pending().contains("[") || io.pending().contains(" / ") ? "asking you" : "ready"; }
+        String state() { if (died != null) return "ended: " + died; if (!running()) return "not started"; if (io.pendingSecret() != null) return "asking you"; return io.pending() == null ? "working" : io.pending().contains("[") || io.pending().contains(" / ") ? "asking you" : "ready"; }
     }
 
     private final Map<String, Loop> loops = new LinkedHashMap<>();
@@ -180,6 +180,7 @@ public final class WebChat {
         if (l == null) return null;
         if (!l.running() && l.died == null) {
             l.started = System.nanoTime();   // a page compares it: a chat started again begins a new transcript
+            l.io.allowSecret(token == null); // masked browser secret prompt is loopback-only; network web uses CLI `model key`
             List<String[]> earlier = ChatSession.list(l.root);
             if (!earlier.isEmpty()) {   // the page opens on the project's last conversation, and the chat continues it
                 String[] e = earlier.get(0);
@@ -301,6 +302,17 @@ public final class WebChat {
                 case "/chat" -> { Loop l = loop(q.getOrDefault("project", "")); if (l == null) redirect(x, "/"); else send(x, 200, "text/html; charset=utf-8", chatPage(l, me)); }
                 case "/chat/log" -> { Loop l = loops.get(q.getOrDefault("project", "")); if (l == null) { send(x, 404, "application/json", "{\"error\":\"no such project\"}"); break; } long since = 0; try { since = Long.parseLong(q.getOrDefault("since", "0")); } catch (NumberFormatException ignored) { } send(x, 200, "application/json", log(l, since)); }
                 case "/chat/say" -> { Loop l = loop(form.getOrDefault("project", "")); if (l == null) { send(x, 404, "text/plain", "no such project"); break; } l.io.say(form.getOrDefault("say", ""), me.name()); send(x, 200, "application/json", "{\"ok\":true}"); }
+                case "/chat/secret" -> {
+                    if (!"POST".equals(method)) { send(x, 405, "application/json", "{\"error\":\"POST required\"}"); break; }
+                    if (token != null) { send(x, 403, "application/json", "{\"error\":\"browser API key input is disabled on a network-bound web server; use `codezaiku model key <host> --file <path>`\"}"); break; }
+                    Loop l = loops.get(form.getOrDefault("project", ""));
+                    if (l == null) { send(x, 404, "application/json", "{\"error\":\"no such project\"}"); break; }
+                    if (!l.io.deliverSecret(form.getOrDefault("secret", ""))) {
+                        send(x, 409, "application/json", "{\"error\":\"no secret prompt is currently waiting\"}");
+                        break;
+                    }
+                    send(x, 200, "application/json", "{\"ok\":true}");
+                }
                 case "/chat/restart" -> {   // a chat that ended (its model gone, an error) starts again on the same transcript
                     Loop l = loops.get(form.getOrDefault("project", ""));
                     if (l != null && !l.running()) { l.died = null; l.thread = null; loop(l.id); }
@@ -334,6 +346,12 @@ public final class WebChat {
         o.put("modelName", curModelName == null ? "" : curModelName);
         o.put("host", curHost);
         o.put("hosted", SavedModels.hosted(curDrive));
+        o.put("effort", r != null ? r.currentEffort() : "");
+        o.put("showThinking", r != null && r.showThinking());
+        o.put("webEnabled", r == null || r.webEnabled());
+        o.put("modelsRevision", r != null ? r.modelsRevision() : 0);
+        String secPrompt = l.io.pendingSecret();
+        if (secPrompt != null) o.put("secretPrompt", secPrompt);
         o.put("mode", (r != null ? r.currentMode() : mode).toString());
         o.put("fullAccess", r != null ? r.isFullAccess() : (fullAccess && allowFullAccess));
         ArrayNode remotesArr = o.putArray("remotes");
@@ -429,6 +447,7 @@ public final class WebChat {
             b.append("<button class=\"lnk\" data-say=\"/compact\" title=\"summarize older turns to free context\"><span class=\"dot\"></span>compact context</button>");
             b.append("<button class=\"lnk\" data-say=\"/budget\" title=\"show session spend budget\"><span class=\"dot\"></span>budget</button>");
             b.append("<button class=\"lnk\" data-say=\"/thinking on\" title=\"show model reasoning as it streams\"><span class=\"dot\"></span>show thinking</button>");
+            b.append("<button class=\"lnk\" data-say=\"/web\" title=\"show chat web search status\"><span class=\"dot\"></span>web search</button>");
             b.append("<button class=\"lnk\" data-say=\"/remote\" title=\"show attached remote hosts\"><span class=\"dot\"></span>remote hosts</button>");
             b.append("<button class=\"lnk\" data-say=\"/sessions\" title=\"earlier conversations in this project\"><span class=\"dot\"></span>earlier sessions</button>");
             b.append("<button class=\"lnk\" data-say=\"/model\" title=\"which model answers\"><span class=\"dot\"></span>the model</button>");
@@ -549,7 +568,7 @@ public final class WebChat {
             + "})();";
 
     /** The chat page's script: poll the transcript, place each line by its kind, show a question with its buttons, send what is typed. */
-    static final String JS = "(function(){var log=document.getElementById('log'),ask=document.getElementById('ask'),st=document.getElementById('status'),state=document.getElementById('state'),form=document.getElementById('composer'),inp=form.querySelector('textarea'),proj=log.dataset.project,last=0,shownPrompt=null,thinkEl=null,streamEl=null,bubble=null,steps=null,started=false,modeEl=document.getElementById('mode'),bModel=document.getElementById('badge-model'),bMode=document.getElementById('badge-mode'),bCtx=document.getElementById('badge-ctx'),bBudget=document.getElementById('badge-budget'),bFull=document.getElementById('badge-full-access'),bRem=document.getElementById('badge-remotes'),bRemTxt=document.getElementById('badge-remotes-text'),mpick=document.getElementById('model-pick'),dkey='cz.draft.'+proj,news=document.getElementById('news'),loopId=null,wantBottom=true;"
+    static final String JS = "(function(){var log=document.getElementById('log'),ask=document.getElementById('ask'),st=document.getElementById('status'),state=document.getElementById('state'),form=document.getElementById('composer'),inp=form.querySelector('textarea'),proj=log.dataset.project,last=0,shownPrompt=null,shownSecret=null,modelsRev=-1,thinkEl=null,streamEl=null,bubble=null,steps=null,started=false,modeEl=document.getElementById('mode'),bModel=document.getElementById('badge-model'),bMode=document.getElementById('badge-mode'),bCtx=document.getElementById('badge-ctx'),bBudget=document.getElementById('badge-budget'),bFull=document.getElementById('badge-full-access'),bRem=document.getElementById('badge-remotes'),bRemTxt=document.getElementById('badge-remotes-text'),mpick=document.getElementById('model-pick'),dkey='cz.draft.'+proj,news=document.getElementById('news'),loopId=null,wantBottom=true;"
             + "window.addEventListener('error',function(ev){st.textContent='the page hit an error: '+(ev.message||ev.type)+' — reload, and tell the developer';st.style.color='var(--accent)'});"
             + "news.addEventListener('click',function(){wantBottom=true;bottom();news.hidden=true});log.addEventListener('scroll',function(){if(atBottom())news.hidden=true});"
             + "function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;')}"
@@ -596,11 +615,15 @@ public final class WebChat {
             + "if(/\\ball=stop asking\\b/.test(p)&&!seen['all']){seen['all']=1;out.push(['all','all: stop asking'])}"
             + "var words=['go','skip','stop'];for(var i=0;i<words.length;i++){var w=words[i];if(w==='stop'&&seen['s'])continue;if(new RegExp('(^|[\\\\s/])'+w+'(\\\\b)').test(p)&&!seen[w]){seen[w]=1;out.push([w,w])}}return out}"
             + "function idle(p){return p.indexOf('[')<0&&p.indexOf(' / ')<0&&/ > ?$/.test(p)}"
-            + "function showPrompt(p){if(p===shownPrompt)return;shownPrompt=p;if(p==null){ask.hidden=true;ask.innerHTML='';inp.placeholder='The chat is working\\u2026 what you type waits its turn';return}"
+            + "function sendSecret(val){var fd=new URLSearchParams();fd.append('project',proj);fd.append('secret',val||'');fetch('/chat/secret',{method:'POST',body:fd,headers:{'Content-Type':'application/x-www-form-urlencoded'}}).catch(function(){said('could not save key; try `codezaiku model key` in a terminal')})}"
+            + "function showSecret(sp){if(sp===shownSecret)return;shownSecret=sp;shownPrompt=null;ask.hidden=false;ask.innerHTML='';var t=document.createElement('div');t.textContent=sp.trim();ask.appendChild(t);var row=document.createElement('div');row.className='b';var pw=document.createElement('input');pw.type='password';pw.autocomplete='off';pw.placeholder='API key (stored locally, mode 600)';pw.style.cssText='font:inherit;padding:.3em .6em;border:1px solid var(--line);border-radius:.4em;background:var(--bg);color:var(--ink);width:22em;margin-right:.4em';var ok=document.createElement('button');ok.type='button';ok.textContent='Save key';var sk=document.createElement('button');sk.type='button';sk.textContent='Skip';function submitSec(val){if(ok.disabled)return;ok.disabled=true;sk.disabled=true;pw.disabled=true;pw.value='';ask.hidden=true;ask.innerHTML='';sendSecret(val)}ok.addEventListener('click',function(){submitSec(pw.value)});sk.addEventListener('click',function(){submitSec('')});pw.addEventListener('keydown',function(ev){if(ev.key==='Enter'){ev.preventDefault();ok.click()}});row.appendChild(pw);row.appendChild(ok);row.appendChild(sk);ask.appendChild(row);pw.focus()}"
+            + "function showPrompt(p){shownSecret=null;if(p===shownPrompt)return;shownPrompt=p;if(p==null){ask.hidden=true;ask.innerHTML='';inp.placeholder='The chat is working\\u2026 what you type waits its turn';return}"
             + "if(idle(p)){started=true;closeBubble();ask.hidden=true;ask.innerHTML='';inp.placeholder='Say something. Enter sends, Shift+Enter is a new line; @path attaches a file';return}"
             + "ask.hidden=false;ask.innerHTML='';var t=document.createElement('div');t.textContent=p.trim();ask.appendChild(t);var bs=buttons(p);if(bs.length){var row=document.createElement('div');row.className='b';bs.forEach(function(b){var e=document.createElement('button');e.textContent=b[1];e.addEventListener('click',function(){send(b[0])});row.appendChild(e)});ask.appendChild(row)}inp.placeholder='or type your answer here'}"
+            + "function refreshModels(){if(!mpick||viewer)return;fetch('/models').then(function(r){return r.ok?r.json():[]}).then(function(ms){if(!Array.isArray(ms))return;mpick.innerHTML='<option value=\"\">switch model\\u2026</option>';var oa=document.createElement('option');oa.value='auto';oa.textContent='auto (best judgement)';mpick.appendChild(oa);ms.forEach(function(m){if(!m||!m.name||m.name==='default')return;var op=document.createElement('option');op.value=m.name;op.textContent=m.name+(m.model?' \\u2014 '+m.model:'');mpick.appendChild(op)})}).catch(function(){})}"
             + "function updateBadges(j){if(j.mode){if(modeEl)modeEl.textContent=j.mode;if(bMode)bMode.textContent=j.mode}"
-            + "if(bModel&&(j.modelName||j.model)){bModel.textContent=(j.modelName||j.model)+(j.host?' @ '+j.host:'')+(j.hosted?' (hosted)':'')}"
+            + "if(bModel&&(j.modelName||j.model)){var extra=[];if(j.hosted)extra.push('hosted');if(j.effort)extra.push('effort: '+j.effort);bModel.textContent=(j.modelName||j.model)+(j.host?' @ '+j.host:'')+(extra.length?' ('+extra.join(' \\u00b7 ')+')':'')}"
+            + "if(typeof j.modelsRevision==='number'&&j.modelsRevision!==modelsRev){modelsRev=j.modelsRevision;refreshModels()}"
             + "if(bCtx){if(j.context&&j.context.window>0&&j.context.used>0){var pct=Math.min(100,Math.round(j.context.used*100/j.context.window));bCtx.textContent='ctx '+pct+'% ('+j.context.used+'/'+j.context.window+')';bCtx.hidden=false}else bCtx.hidden=true}"
             + "if(bBudget){if(j.budget&&j.budget.limit>0){bBudget.textContent='$'+Number(j.budget.spent||0).toFixed(4)+' / $'+Number(j.budget.limit).toFixed(2);bBudget.hidden=false}else bBudget.hidden=true}"
             + "if(bFull)bFull.hidden=!j.fullAccess;"
@@ -615,7 +638,7 @@ public final class WebChat {
             + "if(j.partial){if(!streamEl)streamEl=el('chat','<b>CodeZaiku</b><div></div>');streamEl.querySelector('div').innerHTML=md(j.partial)}else if(streamEl){streamEl.remove();streamEl=null}"
             + "updateBadges(j);"
             + "st.textContent=j.status||'';if(state)state.textContent=j.state||'';"
-            + "if(j.state&&j.state.indexOf('ended')===0){shownPrompt='ended';ask.hidden=false;ask.innerHTML='';var dd=document.createElement('div');dd.textContent=j.state;ask.appendChild(dd);var rf=document.createElement('form');rf.method='post';rf.action='/chat/restart';rf.className='b';rf.innerHTML='<input type=\\'hidden\\' name=\\'project\\'><button>Start the chat again</button>';rf.querySelector('input').value=proj;ask.appendChild(rf)}else showPrompt(j.pending==null?null:j.pending);"
+            + "if(j.state&&j.state.indexOf('ended')===0){shownPrompt='ended';shownSecret=null;ask.hidden=false;ask.innerHTML='';var dd=document.createElement('div');dd.textContent=j.state;ask.appendChild(dd);var rf=document.createElement('form');rf.method='post';rf.action='/chat/restart';rf.className='b';rf.innerHTML='<input type=\\'hidden\\' name=\\'project\\'><button>Start the chat again</button>';rf.querySelector('input').value=proj;ask.appendChild(rf)}else if(j.secretPrompt){showSecret(j.secretPrompt)}else showPrompt(j.pending==null?null:j.pending);"
             + "var hasLive=!!(j.thinking||j.partial);if((es.length||hasLive)&&stick){bottom();wantBottom=false}else if(es.length&&!stick)news.hidden=false;setTimeout(poll,500)}).catch(function(){setTimeout(poll,2000)})}"
             + "var sentAt=0,sentSeq=0;function said(msg){st.textContent=msg;st.style.color='var(--accent)';setTimeout(function(){st.style.color=''},6000)}"
             + "function send(text){wantBottom=true;news.hidden=true;sentAt=Date.now();sentSeq=last;var fd=new URLSearchParams();fd.append('project',proj);fd.append('say',text);"
@@ -624,7 +647,7 @@ public final class WebChat {
             + "inp.addEventListener('keydown',function(ev){if(ev.key==='Enter'&&!ev.shiftKey){ev.preventDefault();form.requestSubmit()}});inp.addEventListener('input',function(){inp.style.height='';inp.style.height=Math.min(inp.scrollHeight,190)+'px';try{sessionStorage.setItem(dkey,inp.value)}catch(e){}});"
             + "try{var d0=sessionStorage.getItem(dkey);if(d0)inp.value=d0}catch(e){}"
             + "document.querySelectorAll('button[data-say]').forEach(function(b){b.addEventListener('click',function(){send(b.dataset.say)})});"
-            + "if(mpick&&!viewer){fetch('/models').then(function(r){return r.ok?r.json():[]}).then(function(ms){if(!Array.isArray(ms))return;mpick.innerHTML='<option value=\"\">switch model\\u2026</option>';var oa=document.createElement('option');oa.value='auto';oa.textContent='auto (best judgement)';mpick.appendChild(oa);ms.forEach(function(m){if(!m||!m.name||m.name==='default')return;var op=document.createElement('option');op.value=m.name;op.textContent=m.name+(m.model?' \\u2014 '+m.model:'');mpick.appendChild(op)})}).catch(function(){});mpick.addEventListener('change',function(){var v=mpick.value;if(!v)return;send('/model '+v);mpick.value=''})}"
+            + "if(mpick&&!viewer){refreshModels();mpick.addEventListener('change',function(){var v=mpick.value;if(!v)return;send('/model '+v);mpick.value=''})}"
             + "document.getElementById('stop').addEventListener('click',function(){var fd=new URLSearchParams();fd.append('project',proj);fetch('/chat/stop',{method:'POST',body:fd,headers:{'Content-Type':'application/x-www-form-urlencoded'}})});"
             + "poll()})();";
 

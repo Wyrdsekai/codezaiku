@@ -168,7 +168,7 @@ public final class FamiliarMain {
     private static final String MODEL = Config.get("CODEZAIKU_MODEL", "local-model");
 
     /** Reported by `codezaiku --version` and by the MCP server handshake. */
-    public static final String VERSION = "0.4.0";
+    public static final String VERSION = "0.4.1";
 
     /**
      * Lucene announces on every start that the vector incubator module is not enabled. It is
@@ -1239,7 +1239,10 @@ public final class FamiliarMain {
                                                 stream live, history persists across turns, and it
                                                 asks before writing or running anything. Type /help
                                                 inside chat for all slash commands (/status, /model,
-                                                /compact, /budget, /add-dir, /full-access, /remote).
+                                                /effort, /web, /compact, /budget, /add-dir,
+                                                /full-access, /remote). You can also ask in chat to
+                                                inspect, switch, load locally, configure, or consult
+                                                another model.
                                                 Modes: plan (never acts) · ask (default) · auto-edit ·
                                                 yolo (never asks).
                 --model NAME                    saved model name or model id for this session
@@ -1379,8 +1382,8 @@ public final class FamiliarMain {
                                                 monthly caps, tiers, a key kept per host; what auto would pick;
                                                 a project marked private (local models only)
               spend                             what the jobs cost, by host and by saved model
-              model serve install|status|stop|uninstall|check
-                                                a model server on this machine, on demand (the row for your card)
+              model serve install|add|models|remove|status|stop|uninstall|check
+                                                manage local on-demand model(s) behind llama-swap (multi-model)
               smoke [drive]                     check the model server answers
               bedrock models|test <model>|use <model> [--region r] [--profile p]
                                                 the models of your own AWS account (Amazon Bedrock) as CodeZaiku's model. Sign in to AWS first

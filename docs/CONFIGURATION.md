@@ -243,7 +243,8 @@ file). See [LIMITATIONS.md](LIMITATIONS.md).
 | `CODEZAIKU_CHAT_MAX_TURNS` | Loop-turn cap per chat turn for unattended runs; `0` = unlimited (the default — interactively, YOU are the cap). Interactive chat runs with `tool_choice="auto"`, so a plain answer ends a turn cleanly. |
 | `CODEZAIKU_CHAT_DIR` | Where sessions, project memory and the undo journal live (default `~/.codezaiku/chat`). |
 | `CODEZAIKU_UNDO_DEPTH` | How many agent steps `/undo` can walk back (default 10, or the turn cap if higher). |
-| `CODEZAIKU_SEARXNG` | SearXNG endpoint for `web_search`. Setting it (or the Brave key) is what puts web tools into chat. |
+| `CODEZAIKU_CHAT_WEB` | Controls `web_search` and `web_fetch` in `chat` and `web`. Unset or `auto`: enabled automatically in non-private projects whenever any search backend (`CODEZAIKU_SERPER_KEY`, `CODEZAIKU_SERPAPI_KEY`, `CODEZAIKU_BRAVE_KEY`, `CODEZAIKU_SEARXNG`) or the built-in Wikipedia/Crossref/OpenAlex fallback is active (off by default in `.codezaiku/private` projects). Set `off` (`false`, `0`) to disable web tools in chat, or toggle per session with `/web on|off`. |
+| `CODEZAIKU_SEARXNG` | SearXNG endpoint for `web_search`. |
 | `CODEZAIKU_SERPER_KEY` | Serper key (serper.dev): Google's own results, used first for web search when set. Paid per search after the free credits, about a tenth of a cent each; a research run makes tens of searches. Google releases only the top three links of a search at once since 2026-10-30; the rest are asked for with Serper's free second call, and an address still unreleased is shown as a Google redirect with the site's readable name. |
 | `CODEZAIKU_SERPAPI_KEY` | SerpApi key (serpapi.com): Google's own results, used first when set and no Serper key is. Paid per search after the free hundred a month, about one and a half cents each; most addresses come as Google's unreleased redirects today, so Serper is the better key. |
 | `CODEZAIKU_FIRECRAWL_KEY` | Firecrawl key (firecrawl.dev): a page a plain fetch cannot read, built by scripts, a bot wall or a 403, is read through Firecrawl's browser instead and the source line says so. Paid per page after the free credits, at most twenty pages a run. |
@@ -304,8 +305,8 @@ better kept as a saved model (`codezaiku model add …`, the rows `model.<name>.
 | `--add-dir <dir>` | `chat` (repeatable) | Allow reading and writing an extra local directory alongside the project. Managed mid-session with `/add-dir [path \| remove <path>]`. |
 | `--full-access` | `chat`, `web` | Start the session with the OS sandbox and project-root file confinement turned off. Session-only and never persisted; toggled with `/full-access on\|off`. On a network-bound `web` server (`--host 0.0.0.0`), requires `--allow-full-access`. |
 | `--remote <host>` | `chat`, `web` (repeatable) | Attach a remote SSH host (`[user@]host[:port]`, bracketed IPv6, or `~/.ssh/config` alias) to the session for brokered remote tools. Managed mid-session with `/remote add\|use\|list\|off`. On a network-bound `web` server, requires `--allow-remote`. |
-| `--allow-full-access` | `web` | Permit `--full-access` and `/full-access` when `web` listens on a non-loopback address (`--host 0.0.0.0`). Disabled by default on network-bound servers. |
-| `--allow-remote` | `web` | Permit `--remote` and `/remote` when `web` listens on a non-loopback address (`--host 0.0.0.0`). Disabled by default on network-bound servers. |
+| `--allow-full-access` | `web` | Permit `--full-access`, `/full-access`, and host local `ModelServer` installs/downloads/unloads when `web` listens on a non-loopback address (`--host 0.0.0.0`). Disabled by default on network-bound servers. |
+| `--allow-remote` | `web` | Permit `--remote`, `/remote`, and probing/switching to unsaved network model endpoints when `web` listens on a non-loopback address (`--host 0.0.0.0`). Disabled by default on network-bound servers. |
 
 **OpenAI's own API.** `CODEZAIKU_DRIVE=https://api.openai.com` (or the host word `openai` in `codezaiku model add`) is spoken to
 through the Responses API, since its current models refuse tools on the chat-completions endpoint. `CODEZAIKU_REASONING_EFFORT`

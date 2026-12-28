@@ -65,6 +65,7 @@ import java.util.regex.Pattern;
 import org.codezaiku.Config;
 import org.codezaiku.AtEnd;
 import org.codezaiku.FamiliarMain;
+import org.codezaiku.ModelServer;
 import org.codezaiku.ResearchZoshoInstall;
 import org.codezaiku.AutoUpdate;
 import org.codezaiku.InstallCount;
@@ -118,6 +119,18 @@ public final class ChatRepl {
     private DriveClient drive;
     /** The saved model the session runs on, when it was chosen by one; its effort and prices apply. */
     private volatile SavedModels.Entry entry;
+    /** Effective reasoning effort for this session (blank/null uses the server/config default). */
+    private volatile String sessionEffort;
+    /** Session-level toggle for chat web_search/web_fetch (null follows config/auto). */
+    private volatile Boolean webOverride;
+    /** Flag set by switch_model to hand off cleanly to the new model within the current turn. */
+    private final AtomicBoolean handoffRequested = new AtomicBoolean();
+    /** Mid-turn handoffs already performed in the currently executing user turn. */
+    private volatile int activeTurnHandoffs;
+    /** Optional version counter bumped when saved models change during chat (so WebChat refreshes pickers). */
+    private final AtomicInteger modelsRevision = new AtomicInteger();
+    /** Unified model controller shared by chat tools and /model / /effort slash commands. */
+    private final ChatModelControl modelControl;
     /** Persistent wire-level conversation state carried across turns and saved to {@code .messages.jsonl}. */
     private volatile FamiliarLoop.Carried conversationState;
     /** Extra local directories explicitly added via {@code --add-dir} or {@code /add-dir}. */
@@ -152,7 +165,11 @@ public final class ChatRepl {
     private final List<String> startupNotices = new ArrayList<>();
 
     /** The saved model this session starts on (codezaiku chat --model <name>). */
-    public ChatRepl entry(SavedModels.Entry e) { this.entry = e; return this; }
+    public ChatRepl entry(SavedModels.Entry e) {
+        this.entry = e;
+        if (e != null && e.effort() != null && !e.effort().isBlank()) this.sessionEffort = e.effort();
+        return this;
+    }
 
     /** Start with session full-access mode enabled (honoured only when {@link #allowFullAccess} permits it). */
     public ChatRepl fullAccess(boolean on) { this.fullAccess = on; return this; }
@@ -213,7 +230,69 @@ public final class ChatRepl {
         return e == null || e.name() == null || e.name().isBlank() ? model : e.name();
     }
     public SavedModels.Entry currentEntry() { return entry; }
+    public String currentEffort() { return sessionEffort == null ? "" : sessionEffort; }
+    public boolean showThinking() { return showThinking; }
+    public int modelsRevision() { return modelsRevision.get(); }
+    ChatModelControl modelControl() { return modelControl; }
     public ChatConsent.Mode currentMode() { return consent.mode(); }
+
+    /** Whether any dedicated web search backend (Serper, SerpApi, Brave, or SearXNG) is configured. */
+    public static boolean webSearchConfigured() {
+        return !blank(Config.get(WebSearchTool.SERPER_KEY))
+                || !blank(Config.get(WebSearchTool.SERPAPI_KEY))
+                || !blank(Config.get("CODEZAIKU_BRAVE_KEY"))
+                || !blank(Config.get("CODEZAIKU_SEARXNG"));
+    }
+
+    /**
+     * Whether chat registers {@code web_search} and {@code web_fetch} for this session.
+     *
+     * <p>Honours {@code /web on|off} first, then explicit {@code CODEZAIKU_CHAT_WEB} ({@code on}/{@code off}),
+     * defaults off for private projects ({@code .codezaiku/private}) so queries never leak out unintentionally,
+     * and otherwise enables web tools automatically whenever any search backend or the built-in keyless
+     * fallback (Wikipedia + Crossref + OpenAlex) is on.
+     */
+    public boolean webEnabled() {
+        Boolean ov = webOverride;
+        if (ov != null) return ov;
+        String explicit = Config.get("CODEZAIKU_CHAT_WEB");
+        if (explicit != null && !explicit.isBlank()) {
+            String low = explicit.strip().toLowerCase(Locale.ROOT);
+            if (!low.equals("auto") && !low.equals("default")) {
+                return Config.isOn("CODEZAIKU_CHAT_WEB", false);
+            }
+        }
+        if (Auto.isPrivate(root)) return false;
+        return webSearchConfigured() || WebSearchTool.fallbackOn();
+    }
+
+    /** One-line description of chat web search/fetch status and configured backend order. */
+    public String webBackendSummary() {
+        if (!webEnabled()) {
+            if (Boolean.FALSE.equals(webOverride)) return "off (/web off)";
+            String explicit = Config.get("CODEZAIKU_CHAT_WEB");
+            if (explicit != null && !explicit.isBlank()) {
+                String low = explicit.strip().toLowerCase(Locale.ROOT);
+                if (!low.equals("auto") && !low.equals("default")) {
+                    return "off (chat.web = " + explicit.strip() + ")";
+                }
+            }
+            if (Auto.isPrivate(root)) return "off (project is private; /web on to enable)";
+            return "off (no search backend and fallback off)";
+        }
+        List<String> chain = new ArrayList<>();
+        if (!blank(Config.get(WebSearchTool.SERPER_KEY))) chain.add("Serper");
+        if (!blank(Config.get(WebSearchTool.SERPAPI_KEY))) chain.add("SerpApi");
+        if (!blank(Config.get("CODEZAIKU_BRAVE_KEY"))) chain.add("Brave");
+        String searx = Config.get("CODEZAIKU_SEARXNG");
+        if (!blank(searx)) chain.add("SearXNG @ " + searx.strip());
+        if (WebSearchTool.fallbackOn()) chain.add("built-in fallback");
+        String detail = chain.isEmpty() ? "web_fetch + SearXNG default" : String.join(" -> ", chain);
+        if (!blank(Config.get("CODEZAIKU_FIRECRAWL_KEY"))) detail += " + Firecrawl";
+        return "on (" + detail + ")";
+    }
+
+    private static boolean blank(String s) { return s == null || s.isBlank(); }
     public Ceiling budget() { return budget; }
     public int lastPromptTokens() { return lastPromptTokens; }
     public int lastContextWindow() { return lastContextWindow; }
@@ -435,8 +514,38 @@ public final class ChatRepl {
         this.consent = new ChatConsent(mode, this::askUser,
                 ChatSession.storeDir(this.root).resolve("consent"),
                 Path.of(System.getProperty("user.home"), ".codezaiku", "chat", "consent"))
+                .strictPrompter(this::askUserStrict)
                 .projectRoot(this.root)
                 .rulings(r -> { if (session != null) session.decided(r); });   // a ruling rides every later turn in the restate
+        this.modelControl = new ChatModelControl(new ChatModelControl.Host() {
+            @Override public Path root() { return root; }
+            @Override public ChatIo io() { return io; }
+            @Override public ChatConsent consent() { return consent; }
+            @Override public String driveUrl() { return driveUrl; }
+            @Override public String model() { return model; }
+            @Override public SavedModels.Entry entry() { return entry; }
+            @Override public String effort() { return sessionEffort; }
+            @Override public boolean showThinking() { return showThinking; }
+            @Override public boolean webEnabled() { return ChatRepl.this.webEnabled(); }
+            @Override public String webBackendSummary() { return ChatRepl.this.webBackendSummary(); }
+            @Override public boolean allowRemote() { return allowRemote; }
+            @Override public boolean allowFullAccess() { return allowFullAccess; }
+            @Override public boolean isFullAccess() { return fullAccess; }
+            @Override public Ceiling budget() { return budget; }
+            @Override public boolean switchModel(String newDriveUrl, String newModel,
+                                                 SavedModels.Entry newEntry, String effortOverride) {
+                return ChatRepl.this.switchModel(io, newDriveUrl, newModel, newEntry, effortOverride);
+            }
+            @Override public void setEffort(String eff) {
+                sessionEffort = eff == null || eff.isBlank() ? null : eff.strip();
+                if (drive != null) drive.effort(sessionEffort);
+            }
+            @Override public void setShowThinking(boolean on) { showThinking = on; }
+            @Override public void setWebEnabled(boolean on) { webOverride = on; }
+            @Override public void requestHandoff() { handoffRequested.set(true); }
+            @Override public boolean canHandoff() { return activeTurnHandoffs < MAX_TURN_HANDOFFS; }
+            @Override public void modelsChanged() { modelsRevision.incrementAndGet(); }
+        });
         if (fromId != null) {
             // --from <id>: onboard before the first message, so even turn one knows the history.
             ChatSession.load(this.root, fromId).ifPresent(old ->
@@ -485,6 +594,30 @@ public final class ChatRepl {
                 case "e", "never"   -> { return ChatConsent.Answer.NO_ALWAYS; }
                 case "" -> io.println("     (nothing is assumed — type y, a, n or e)");
                 default -> io.println("     y, a, n or e");
+            }
+        }
+    }
+
+    /** Strict confirmation prompt (yes / no / stop only — never offers always/all) for model and download actions. */
+    private ChatConsent.Answer askUserStrict(String what, List<String> preview) {
+        io.println("");
+        for (String l : preview) io.println("     " + l);
+        if (!preview.isEmpty()) io.println("");
+        io.println("  ⏸  " + what + "?");
+        while (true) {
+            String a = io.readLine("     [y]es / [n]o / [s]top > ");
+            if (a == null) { abandoned.set(true); return ChatConsent.Answer.NO; }
+            String t = a.strip().toLowerCase(Locale.ROOT);
+            if (t.equals("s") || t.equals("stop") || t.startsWith("/")) {
+                abandoned.set(true);
+                io.println("     stopped — the turn is abandoned");
+                return ChatConsent.Answer.NO;
+            }
+            switch (t) {
+                case "y", "yes" -> { return ChatConsent.Answer.YES; }
+                case "n", "no" -> { return ChatConsent.Answer.NO; }
+                case "" -> io.println("     (nothing is assumed — type y, n or s)");
+                default -> io.println("     y, n or s");
             }
         }
     }
@@ -597,7 +730,9 @@ public final class ChatRepl {
         for (String notice : startupNotices) io.println("  ! " + notice);
         LspClient lsp = null;
         try (LibraryIndex index = new LibraryIndex(FamiliarMain.libraryIndexDir())) {
-            drive = new DriveClient(driveUrl, model).effort(entry == null ? null : entry.effort());
+            String initialEffort = sessionEffort != null ? sessionEffort : (entry == null ? null : entry.effort());
+            sessionEffort = initialEffort == null || initialEffort.isBlank() ? null : initialEffort.strip();
+            drive = new DriveClient(driveUrl, model).effort(sessionEffort);
             if (budget != null) {
                 try {
                     drive.ceiling(budget, Ceiling.pricesFor(entry, model, driveUrl));
@@ -632,9 +767,10 @@ public final class ChatRepl {
                     continue;
                 }
                 GivenAddresses.personSaid(line);   // the person's message: an address in it may be opened (a carried note is not theirs to give)
+                modelControl.noteUserMessage(line);
                 String note = carried;
                 if (note != null) { carried = null; line = "[Carried over, for context: " + note + "]\n\n" + line; }   // once, into this message
-                turn(io, drive, lsp, library, index, line);   // drive is a field: /model swaps it
+                turn(io, lsp, library, index, line);   // uses this.drive directly so mid-turn handoff swaps cleanly
             }
         } finally {
             // A session that never completed a turn leaves NOTHING behind — not a state file and
@@ -702,7 +838,7 @@ public final class ChatRepl {
     }
 
     private static final List<String> SLASH_COMMANDS = List.of(
-            "/help", "/status", "/mode", "/model", "/plan", "/full-access", "/remote",
+            "/help", "/status", "/mode", "/model", "/effort", "/web", "/plan", "/full-access", "/remote",
             "/compact", "/budget", "/add-dir",
             "/undo", "/diff", "/test", "/commit", "/trust", "/trusted", "/forget",
             "/sessions", "/resume", "/onboard", "/handoff", "/new", "/switch", "/carry",
@@ -728,15 +864,51 @@ public final class ChatRepl {
         }
         if (trimmed.startsWith("/model ")) {
             String rest = trimmed.substring("/model ".length());
+            String low = w.toLowerCase(Locale.ROOT);
             if (!rest.contains(" ")) {
-                String low = w.toLowerCase(Locale.ROOT);
                 List<String> out = new ArrayList<>();
-                if ("auto".startsWith(low)) out.add("auto");
+                for (String kw : List.of("auto", "effort", "local", "save", "default")) {
+                    if (kw.startsWith(low)) out.add(kw);
+                }
                 for (String name : SavedModels.all().keySet()) {
                     if (SavedModels.DEFAULT.equals(name)) continue;
                     if (name.toLowerCase(Locale.ROOT).startsWith(low)) out.add(name);
                 }
                 Collections.sort(out);
+                return out;
+            }
+            if (rest.startsWith("effort ")) {
+                String tail = rest.substring("effort ".length());
+                if (!tail.contains(" ")) {
+                    List<String> out = new ArrayList<>();
+                    for (String opt : List.of("default", "off", "on", "low", "medium", "high")) if (opt.startsWith(low)) out.add(opt);
+                    return out;
+                }
+            }
+            if (rest.startsWith("local ")) {
+                String tail = rest.substring("local ".length());
+                if (!tail.contains(" ")) {
+                    List<String> out = new ArrayList<>();
+                    for (String opt : List.of("list", "load", "unload")) if (opt.startsWith(low)) out.add(opt);
+                    return out;
+                }
+            }
+        }
+        if (trimmed.startsWith("/effort ")) {
+            String rest = trimmed.substring("/effort ".length());
+            if (!rest.contains(" ")) {
+                String low = w.toLowerCase(Locale.ROOT);
+                List<String> out = new ArrayList<>();
+                for (String opt : List.of("default", "off", "on", "low", "medium", "high")) if (opt.startsWith(low)) out.add(opt);
+                return out;
+            }
+        }
+        if (trimmed.startsWith("/web ")) {
+            String rest = trimmed.substring("/web ".length());
+            if (!rest.contains(" ")) {
+                String low = w.toLowerCase(Locale.ROOT);
+                List<String> out = new ArrayList<>();
+                for (String opt : List.of("on", "off", "status", "auto")) if (opt.startsWith(low)) out.add(opt);
                 return out;
             }
         }
@@ -845,24 +1017,6 @@ public final class ChatRepl {
                 + String.join(", ", drifted) + "]\n\n";
     }
 
-    /** What {@code /v1/models} at {@code base} serves (comma-joined, may be empty), or null if dead. */
-    private static String probeModels(String base) {
-        try {
-            var req = HttpRequest.newBuilder(URI.create(base + "/v1/models"))
-                    .timeout(Duration.ofSeconds(8)).GET().build();
-            var resp = HttpClient.newHttpClient()
-                    .send(req, HttpResponse.BodyHandlers.ofString());
-            if (resp.statusCode() != 200) return null;
-            var data = new ObjectMapper()
-                    .readTree(resp.body()).path("data");
-            var names = new ArrayList<String>();
-            for (var n : data) names.add(n.path("id").asText(""));
-            return String.join(", ", names);
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
     /** How long one of the chat's own git commands (/diff, /commit) may take: half a minute, which a status or a commit ends well within. */
     public static volatile long GIT_MILLIS = 30_000;   // tests shorten it
 
@@ -946,12 +1100,14 @@ public final class ChatRepl {
         io.println("  session      " + sid + "  (" + root + ")");
         String mLabel = (model != null && !model.isBlank()) ? model : "(server default)";
         boolean streamOn = !"off".equalsIgnoreCase(Config.get("CODEZAIKU_STREAM", "on"));
-        io.println("  model        " + mLabel + "  @ " + driveUrl + (streamOn ? "  (streaming)" : "  (stream off)"));
+        String effLabel = (sessionEffort == null || sessionEffort.isBlank()) ? "" : " · effort=" + sessionEffort;
+        io.println("  model        " + mLabel + "  @ " + driveUrl + effLabel + (streamOn ? "  (streaming)" : "  (stream off)"));
         String faState = fullAccess ? "ON (unsandboxed)"
                 : Sandbox.found().on() ? "off (sandboxed)" : "off (no OS sandbox)";
         io.println("  mode         " + consent.mode()
                 + " · plan=" + planMode
                 + " · full-access=" + faState);
+        io.println("  web          " + webBackendSummary());
         if (lastContextWindow > 0 && lastPromptTokens > 0) {
             int pct = (int) Math.min(100, Math.round(lastPromptTokens * 100.0 / lastContextWindow));
             io.println(String.format(Locale.ROOT, "  context      %,d / %,d tokens (%d%%)",
@@ -1179,6 +1335,7 @@ public final class ChatRepl {
             if (ans.isEmpty() || ans.equalsIgnoreCase("go") || ans.equalsIgnoreCase("y") || ans.equalsIgnoreCase("yes") || ans.equalsIgnoreCase("ok")) return plan;
             if (ans.equalsIgnoreCase("skip")) return "";
             GivenAddresses.personSaid(ans);   // the person's change to the plan is their words
+            modelControl.noteUserMessage(ans);
             changes = changes.isEmpty() ? ans : changes + "\n" + ans;
         }
         return "";
@@ -1262,7 +1419,10 @@ public final class ChatRepl {
                 io.println("    /research · go · status · off    the brief · file the deep run with the daemon · jobs · discard");
                 io.println("    /research read <J-id|I-id|all>   print a finished research result here; all marks every finished run read");
                 io.println("    /commit [msg]                    stage and commit, after showing the command");
-                io.println("    /model [url|name] [id]           show or switch the drive (probes first)");
+                io.println("    /model [name|url|provider id]    show or switch models/servers; also: effort, local, save, default");
+                io.println("    /effort [default|off|on|low|medium|high]  show or set session reasoning effort");
+                io.println("    /web [on|off|status|auto]        show or toggle chat web search & page fetch");
+                io.println("    (you can also ask in chat to inspect, switch, load local, configure, or consult another model)");
                 io.println("  SESSIONS");
                 io.println("    /note [fact] · /unnote <fact>    pin a fact into the context — no model turn needed");
                 io.println("    /remember <fact> · /forget-memory  PROJECT memory: carried into every future session");
@@ -1602,7 +1762,8 @@ public final class ChatRepl {
                     io.println("      /research off    discards it");
                     // orientation: the first turn is the topic itself — the shelves, one general search, a question back
                     GivenAddresses.personSaid(arg);
-                    if (ioRef != null && drive != null) turn(ioRef, drive, lspRef, libraryRef, indexRef, arg);
+                    modelControl.noteUserMessage(arg);
+                    if (ioRef != null && drive != null) turn(ioRef, lspRef, libraryRef, indexRef, arg);
                 }
             }
             case "/setup" -> {
@@ -1849,47 +2010,103 @@ public final class ChatRepl {
                         : session.id()));
                 if (logs.file() != null) io.println("  run log: " + logs.file());
             }
+            case "/effort" -> {
+                if (arg.isEmpty()) {
+                    io.println("  effort: " + (sessionEffort == null || sessionEffort.isBlank() ? "default" : sessionEffort)
+                            + "  (/effort default|off|on|low|medium|high)");
+                    break;
+                }
+                String res = modelControl.executeSwitch(new ChatModelControl.SwitchRequest(
+                        "configure", null, null, arg, null, null, null, false,
+                        null, null, null, null, null, null, null, null, null), true);
+                io.println("  " + res);
+            }
+            case "/web" -> {
+                if (arg.isEmpty() || arg.equalsIgnoreCase("status")) {
+                    io.println("  web: " + webBackendSummary());
+                } else if (arg.equalsIgnoreCase("on")) {
+                    webOverride = true;
+                    if (Auto.isPrivate(root)) {
+                        io.println("  warning: this project is marked private (.codezaiku/private) — web search queries leave your machine");
+                    }
+                    io.println("  web: " + webBackendSummary());
+                } else if (arg.equalsIgnoreCase("off")) {
+                    webOverride = false;
+                    io.println("  web: " + webBackendSummary());
+                } else if (arg.equalsIgnoreCase("auto") || arg.equalsIgnoreCase("default")) {
+                    webOverride = null;
+                    io.println("  web: " + webBackendSummary());
+                } else {
+                    io.println("  usage: /web [on|off|status|auto]");
+                }
+            }
             case "/model" -> {
                 if (arg.isEmpty()) {
-                    io.println("  drive " + driveUrl + "  model " + model + (entry == null || entry.name().isBlank() ? "" : "  (" + entry.name() + ")"));
+                    io.println("  drive " + driveUrl + "  model " + model
+                            + (entry == null || entry.name().isBlank() ? "" : "  (" + entry.name() + ")")
+                            + (sessionEffort == null || sessionEffort.isBlank() ? "" : "  effort=" + sessionEffort));
                     for (SavedModels.Entry e : SavedModels.all().values()) if (!e.name().equals(SavedModels.DEFAULT)) io.println("    " + e.line());
-                    io.println("  /model <saved name>        — the rest of this session runs on it: its own address, id, effort and prices");
-                    io.println("  /model auto                — best judgement picks among the saved models, and says why");
-                    io.println("  /model <url> [modelId]     — switches after a live probe");
+                    io.println("  /model <saved|auto|provider id|url [id]> — switch model/endpoint for this session");
+                    io.println("  /model effort [default|off|on|low|medium|high] — show or set session reasoning effort");
+                    io.println("  /model local [list|load <row|gguf>|unload] — inspect, load, or unload local ModelServer");
+                    io.println("  /model save <name> · /model default      — save active model or make it persistent default");
                     break;
                 }
                 String[] parts = arg.split("\\s+");
+                String sub = parts[0].toLowerCase(Locale.ROOT);
+                if (sub.equals("effort")) {
+                    if (parts.length < 2) {
+                        io.println("  effort: " + (sessionEffort == null || sessionEffort.isBlank() ? "default" : sessionEffort));
+                    } else {
+                        String res = modelControl.executeSwitch(new ChatModelControl.SwitchRequest(
+                                "configure", null, null, parts[1], null, null, null, false,
+                                null, null, null, null, null, null, null, null, null), true);
+                        io.println("  " + res);
+                    }
+                    break;
+                }
+                if (sub.equals("local")) {
+                    String verb = parts.length > 1 ? parts[1].toLowerCase(Locale.ROOT) : "list";
+                    switch (verb) {
+                        case "list", "status" -> {
+                            for (String l : ModelServer.modelsSummary().stripTrailing().split("\n")) io.println("  " + l);
+                        }
+                        case "unload", "stop" -> io.println("  " + modelControl.executeSwitch(
+                                ChatModelControl.SwitchRequest.ofAction("unload_local", null, null), true));
+                        case "load" -> {
+                            String rest = arg.replaceFirst("(?i)^local\\s+load\\s*", "").strip();
+                            if (rest.isEmpty()) { io.println("  usage: /model local load <row-name|gguf-path>"); break; }
+                            io.println("  " + modelControl.executeSwitch(
+                                    ChatModelControl.SwitchRequest.ofAction("load_local", rest, null), true));
+                        }
+                        default -> io.println("  usage: /model local [list|load <row|gguf>|unload]");
+                    }
+                    break;
+                }
+                if (sub.equals("save")) {
+                    if (parts.length < 2) { io.println("  usage: /model save <name>"); break; }
+                    String res = modelControl.executeSwitch(new ChatModelControl.SwitchRequest(
+                            "save", null, null, sessionEffort, null, null, parts[1], false,
+                            null, null, null, null, null, null, null, null, null), true);
+                    io.println("  " + res);
+                    break;
+                }
+                if (sub.equals("default")) {
+                    try {
+                        Config.set("CODEZAIKU_DRIVE", driveUrl);
+                        Config.set("CODEZAIKU_MODEL", model);
+                        modelsRevision.incrementAndGet();
+                        io.println("  default drive = " + driveUrl + "  model = " + model);
+                    } catch (IOException e) {
+                        io.println("  ! could not write config: " + e.getMessage());
+                    }
+                    break;
+                }
                 String target = parts[0];
-                // A saved model (codezaiku model add <name> …) brings its own address, id, effort and prices
-                if (target.equalsIgnoreCase(Auto.NAME)) {
-                    SavedModels.Choice pick = SavedModels.choose(Auto.Job.of("chat", "B", true, root));
-                    if (switchModel(io, pick.drive(), pick.model(), pick.entry())) {
-                        io.println("  " + pick.why());
-                    }
-                    break;
-                }
-                SavedModels.Entry saved = SavedModels.nameOk(target).isEmpty() ? SavedModels.get(target) : null;
-                if (saved != null) {
-                    String why = Spend.capReached(saved);
-                    if (why != null) { io.println("  " + why); break; }
-                    if (switchModel(io, saved.drive(), saved.model(), saved)) {
-                        io.println("  now on " + saved.line());
-                    }
-                    break;
-                }
-                // Probe BEFORE switching — the same rule as `model use`: a dead endpoint is reported
-                // now, not discovered as a confusing failure in the next turn. And it must answer
-                // /v1/models, not merely accept a TCP connection.
-                String serves = probeModels(target);
-                if (serves == null) {
-                    io.println("  nothing answering /v1/models at " + target + " — not switching" + (target.startsWith("http") ? "" : " (and no saved model has that name: `codezaiku model list`)"));
-                    break;
-                }
-                String nextModel = parts.length > 1 ? parts[1] : model;
-                SavedModels.Entry nextEntry = SavedModels.choose(target, nextModel).entry();
-                if (switchModel(io, target, nextModel, nextEntry)) {
-                    io.println("  drive -> " + driveUrl + (serves.isBlank() ? "" : "  (serving " + serves + ")"));
-                }
+                String explicitModel = parts.length > 1 ? parts[1] : null;
+                String res = modelControl.executeSwitch(
+                        ChatModelControl.SwitchRequest.ofAction("switch", target, explicitModel), true);
+                io.println("  " + res);
             }
             case "/undo" -> {
                 if (arg.equalsIgnoreCase("remote")) {
@@ -1986,6 +2203,7 @@ public final class ChatRepl {
                 conversation = null;
                 conversationOf = null;
                 pendingUndoNote = null;
+                modelControl.clearSpokenHosts();
                 if (outputStore != null) outputStore.clear();
                 io.println("  new session");
             }
@@ -1997,9 +2215,14 @@ public final class ChatRepl {
     /**
      * Switch the session's active model/drive cleanly: validate pricing first if a budget is active,
      * settle spend on the old model, normalize conversation history across provider schemas, bind
-     * the new client (including budget), and announce any sandbox change immediately.
+     * the new client (including effort and budget), and announce any sandbox change immediately.
      */
     private boolean switchModel(ChatIo io, String newDriveUrl, String newModel, SavedModels.Entry newEntry) {
+        return switchModel(io, newDriveUrl, newModel, newEntry, null);
+    }
+
+    private boolean switchModel(ChatIo io, String newDriveUrl, String newModel, SavedModels.Entry newEntry,
+                                String effortOverride) {
         double[] newPrices = null;
         if (budget != null) {
             try {
@@ -2031,7 +2254,11 @@ public final class ChatRepl {
         driveUrl = newDriveUrl;
         model = newModel;
         entry = newEntry;
-        drive = new DriveClient(driveUrl, model).effort(entry == null ? null : entry.effort());
+        String eff = effortOverride != null
+                ? (effortOverride.isBlank() ? null : effortOverride.strip())
+                : (entry == null || entry.effort() == null || entry.effort().isBlank() ? null : entry.effort().strip());
+        sessionEffort = eff;
+        drive = new DriveClient(driveUrl, model).effort(sessionEffort);
         if (budget != null) drive.ceiling(budget, newPrices);
         lastContextWindow = 0;
         saySandbox(io);
@@ -2106,37 +2333,38 @@ public final class ChatRepl {
         }
     }
 
-    private void turn(ChatIo io, DriveClient drive, LspClient lsp, Library library,
-                      LibraryIndex index, String text) {
-        turnOpen.set(true);
-        if (session == null) {
-            session = ChatSession.start(root, text);
-            // Into the RUN LOG, so a log file can always be joined back to its session files.
-            LoggerFactory.getLogger(ChatRepl.class)
-                    .info("chat session {} in {}", session.id(), root);
+    /** Maximum mid-turn model handoffs per user message (prevents switch loops). */
+    private static final int MAX_TURN_HANDOFFS = 2;
+
+    /**
+     * Trims trailing unanswered user turns and closes any dangling {@code role: "tool"} message (e.g.
+     * if Ctrl-C or a drive failure interrupted a mid-turn model handoff before the new model answered)
+     * so Turn N+1 never sends {@code tool -> user} or {@code user -> user} to strict chat templates.
+     */
+    private static ArrayNode closeOpenHistory(ArrayNode history) {
+        ArrayNode trimmed = history.deepCopy();
+        while (!trimmed.isEmpty() && "user".equals(trimmed.get(trimmed.size() - 1).path("role").asText())) {
+            trimmed.remove(trimmed.size() - 1);
         }
-        if (conversationOf != session) { conversationOf = session; conversation = new PathScope.Job(); }   // one conversation, one job: a file an earlier turn wrote gives no address
-        session.log("user", text);
-        session.topic(session.turns() == 0 ? text : null);
+        if (!trimmed.isEmpty() && "tool".equals(trimmed.get(trimmed.size() - 1).path("role").asText())) {
+            trimmed.addObject().put("role", "assistant").put("content", "(stopped before answering)");
+        }
+        return trimmed;
+    }
 
-        // Detect external changes to previously read files BEFORE @file attachments refresh them.
-        String drift = externalDriftNotes();
-        // @file: the person names the evidence, the harness injects it. Deterministic context beats
-        // hoping the model reads the right file — the house rule about machine-computed evidence,
-        // applied to chat — and it saves the read turns, which on a small local drive is the
-        // difference between seconds and half a minute to the first useful token.
-        String attachments = expandAtFiles(text);
-        saySandbox(io);   // the model may have changed since the last message: the tools below are made for the one it is on
+    private void closeOpenConversationState() {
+        FamiliarLoop.Carried cs = conversationState;
+        if (cs == null || cs.history() == null || cs.history().isEmpty()) return;
+        String lastRole = cs.history().get(cs.history().size() - 1).path("role").asText();
+        if ("tool".equals(lastRole) || "user".equals(lastRole)) {
+            ArrayNode closed = closeOpenHistory(cs.history());
+            conversationState = closed.isEmpty() ? null : new FamiliarLoop.Carried(
+                    closed, cs.checkpoint(), cs.planSteps(), cs.planFiles(), cs.reviewFocus(),
+                    cs.completedSteps(), cs.doneCheck(), cs.filesModified(), cs.filesRead());
+        }
+    }
 
-
-        // Full tool set, always. What the agent may DO is decided in the moment by the person,
-        // not up front by a mode — except PLAN, which removes the write path entirely so the
-        // question never arises and the guarantee is structural rather than a promise to ask.
-        var seen = new LinkedHashSet<String>();
-        PathScope scope = new PathScope(root);
-        for (Path extra : extraDirs) scope.allowDir(extra);
-        scope.fullAccess(fullAccess);
-        scope.job(conversation);
+    private ToolRegistry buildTurnTools(ChatIo io, LspClient lsp, String text, PathScope scope, Narrator narrator) {
         ToolRegistry tools = consent.mode() == ChatConsent.Mode.PLAN
                 ? ToolRegistry.readOnly(scope, lsp)
                 : ToolRegistry.standard(scope, lsp).withGit(root, true);    // push, fetch and pull requests, done by CodeZaiku on the person's yes
@@ -2148,27 +2376,23 @@ public final class ChatRepl {
         if (tools.find("shell") instanceof ShellTool shellTool) {
             shellTool.liveOutput(io::printToolOut).outputStore(outputStore);
         }
-        // Web joins CHAT's registries only — the coding/run verbs keep their measured tool set
-        // (adding tools there would silently change every benchmark). Both web tools are
-        // read-shaped (searching is looking), so they ride at every rung including plan; what a
-        // page RETURNS is untrusted text, which the loop already fences. Off unless the operator
-        // set a search endpoint: an advertised tool that always fails teaches the model to stop
-        // calling tools (the FindSymbolTool rule).
-        if (Config.get("CODEZAIKU_SEARXNG") != null
-                || Config.get("CODEZAIKU_CHAT_WEB") != null) {
+        // Chat-only conversational model control: inspect, switch/load/configure/save/remove, and one-off consult.
+        tools.add(new InspectModelsTool(modelControl))
+             .add(new SwitchModelTool(modelControl))
+             .add(new ConsultModelTool(modelControl));
+        // Web joins CHAT's registries only — coding/run verbs keep their measured tool set.
+        // Enabled when any search backend key, SearXNG, built-in fallback, or /web on is active;
+        // cleanly disabled by CODEZAIKU_CHAT_WEB=off or /web off.
+        if (webEnabled()) {
             tools.add(new WebSearchTool().focus(text))
-                 .add(new WebFetchTool());
+                 .add(new WebFetchTool().focus(text));
         }
         if (consent.mode() != ChatConsent.Mode.PLAN) {
             tools.add(new RememberTool(memory));
-            // Long work without holding the conversation. Consent-wise this IS shell (canonical
-            // in ChatConsent); journal-wise the step is declared not-coverable (see Narrator).
             if (Sandbox.commandsRun(root)) tools.add(new RunBackgroundTool(tasks));
-            tools.add(new DelegateTool(tasks, root, driveUrl, model));
+            tools.add(new DelegateTool(tasks, root, driveUrl, model, budget));
         }
         for (var mc : mcpClients) {
-            // Remote tools ride at every rung ABOVE plan: their consent is per-call (fail closed
-            // in ChatConsent — nothing local knows whether a remote tool mutates).
             if (consent.mode() == ChatConsent.Mode.PLAN) break;
             try {
                 for (var rt : mc.listTools()) {
@@ -2178,33 +2402,11 @@ public final class ChatRepl {
                 io.println("  ! mcp: " + mc.serverName() + " tools/list failed: " + e.getMessage());
             }
         }
-        var streamed = new StringBuilder();
-        Narrator narrator = new Narrator(io, seen, consent, journal,
-                rel -> recordReadStamp(scope, rel),
-                () -> { synchronized (streamed) { streamed.setLength(0); } },
-                () -> RemoteOutside.active(root));
         tools.listener(narrator);
-        Ticker ticker = new Ticker(io, narrator);
-        narrator.ticker(ticker);
+        return tools;
+    }
 
-        String digest = tasks == null ? "" : tasks.digestInto();
-        // The library's push: relevant holdings ride into the turn's context (push before pull —
-        // the model never has to call a recall tool to benefit). "" when absent or irrelevant.
-        String refused = LibraryBridge.refusedOnce(LibraryBridge.keptHere());   // a library that refuses CodeZaiku is said once, not at every turn
-        if (!refused.isEmpty()) io.println("  " + refused);
-        String stacks = LibraryBridge.push(text, 4);
-        // Research mode rides as context, not as a different loop: the map shows what is already
-        // organized so the model extends it instead of re-gathering (same push-not-pull logic).
-        String mapBlock = brief == null ? ""
-                : "RESEARCH REFINE MODE — you are The Librarian helping the person write a research brief on: "
-                  + brief.topic() + "\nTHE BRIEF SO FAR:\n" + brief.render()
-                  + "\nYOUR JOB THIS TURN: orient and refine, never research in depth. First use what the LIBRARY block above holds "
-                  + "(say so if it holds nothing). If the topic is unfamiliar or ambiguous, run ONE or TWO general web searches "
-                  + "(an encyclopedia-level overview is enough) to make sure you and the person mean the same thing. Then answer "
-                  + "briefly and ask ONE clarifying question that sharpens the brief — scope, sub-questions, sources, exclusions, "
-                  + "what a good result would contain. Reflect back what you now understand the ask to be. The deep research "
-                  + "runs later, from the finished brief.\n";
-        // Standing session context pinned in systemNow() on every step of the turn.
+    private String buildStandingContext(String mapBlock, String approvedPlan) {
         StringBuilder standing = new StringBuilder();
         String memRecall = memory.recall();
         if (!memRecall.isEmpty()) standing.append(memRecall);
@@ -2241,7 +2443,69 @@ public final class ChatRepl {
                     .append("remote_write, and remote_transfer without exposing SSH keys to the sandbox), or ")
                     .append("`/full-access on` for unrestricted local shell access.]\n\n");
         }
+        standing.append("[active session model: ").append(model == null || model.isBlank() ? "(default)" : model)
+                .append(" @ ").append(driveUrl)
+                .append(SavedModels.hosted(driveUrl) ? " (hosted)" : " (local)");
+        if (sessionEffort != null && !sessionEffort.isBlank()) standing.append(" · effort=").append(sessionEffort);
+        standing.append(" · web=").append(webEnabled() ? "on" : "off")
+                .append(" — when the user asks to list, switch, load locally, configure, save, or consult models, use inspect_models, switch_model, or consult_model.]\n\n");
         if (!mapBlock.isEmpty()) standing.append(mapBlock).append('\n');
+        if (approvedPlan != null && !approvedPlan.isEmpty()) {
+            standing.append("[THE PLAN THE PERSON APPROVED — do exactly this; anything not in it, such as installing a package or starting a server, asks first]\n")
+                    .append(approvedPlan).append('\n');
+        }
+        return standing.toString();
+    }
+
+    private void turn(ChatIo io, LspClient lsp, Library library,
+                      LibraryIndex index, String text) {
+        turnOpen.set(true);
+        if (session == null) {
+            session = ChatSession.start(root, text);
+            // Into the RUN LOG, so a log file can always be joined back to its session files.
+            LoggerFactory.getLogger(ChatRepl.class)
+                    .info("chat session {} in {}", session.id(), root);
+        }
+        if (conversationOf != session) { conversationOf = session; conversation = new PathScope.Job(); }   // one conversation, one job: a file an earlier turn wrote gives no address
+        session.log("user", text);
+        session.topic(session.turns() == 0 ? text : null);
+
+        // Detect external changes to previously read files BEFORE @file attachments refresh them.
+        String drift = externalDriftNotes();
+        // @file: the person names the evidence, the harness injects it. Deterministic context beats
+        // hoping the model reads the right file — the house rule about machine-computed evidence,
+        // applied to chat — and it saves the read turns, which on a small local drive is the
+        // difference between seconds and half a minute to the first useful token.
+        String attachments = expandAtFiles(text);
+        saySandbox(io);   // the model may have changed since the last message: the tools below are made for the one it is on
+
+        var seen = new LinkedHashSet<String>();
+        PathScope[] scopeRef = { new PathScope(root) };
+        for (Path extra : extraDirs) scopeRef[0].allowDir(extra);
+        scopeRef[0].fullAccess(fullAccess);
+        scopeRef[0].job(conversation);
+        var streamed = new StringBuilder();
+        Narrator narrator = new Narrator(io, seen, consent, journal,
+                rel -> recordReadStamp(scopeRef[0], rel),
+                () -> { synchronized (streamed) { streamed.setLength(0); } },
+                () -> RemoteOutside.active(root));
+        ToolRegistry tools = buildTurnTools(io, lsp, text, scopeRef[0], narrator);
+        Ticker ticker = new Ticker(io, narrator);
+        narrator.ticker(ticker);
+
+        String digest = tasks == null ? "" : tasks.digestInto();
+        String refused = LibraryBridge.refusedOnce(LibraryBridge.keptHere());   // a library that refuses CodeZaiku is said once, not at every turn
+        if (!refused.isEmpty()) io.println("  " + refused);
+        String stacks = LibraryBridge.push(text, 4);
+        String mapBlock = brief == null ? ""
+                : "RESEARCH REFINE MODE — you are The Librarian helping the person write a research brief on: "
+                  + brief.topic() + "\nTHE BRIEF SO FAR:\n" + brief.render()
+                  + "\nYOUR JOB THIS TURN: orient and refine, never research in depth. First use what the LIBRARY block above holds "
+                  + "(say so if it holds nothing). If the topic is unfamiliar or ambiguous, run ONE or TWO general web searches "
+                  + "(an encyclopedia-level overview is enough) to make sure you and the person mean the same thing. Then answer "
+                  + "briefly and ask ONE clarifying question that sharpens the brief — scope, sub-questions, sources, exclusions, "
+                  + "what a good result would contain. Reflect back what you now understand the ask to be. The deep research "
+                  + "runs later, from the finished brief.\n";
 
         // A correction is verified before it is applied (Superpowers' receiving-feedback rule, 2026-10-17): both tested models obeyed
         // corrections and neither looked first. Said as what to do; and the correction itself is written down so it sticks.
@@ -2259,7 +2523,7 @@ public final class ChatRepl {
             if (!restate.isBlank()) {
                 seedPrefix = restate;
                 if (session.turns() > 0) {
-                    int window = lastContextWindow > 0 ? lastContextWindow : drive.contextWindow();
+                    int window = lastContextWindow > 0 ? lastContextWindow : this.drive.contextWindow();
                     int exchangeChars = Math.max(2_000, (int) (window / 16 * 2.5));
                     seedPrefix += session.lastExchange(exchangeChars);
                 }
@@ -2273,12 +2537,14 @@ public final class ChatRepl {
         }
         String userTurn = seedPrefix + undoBlock + drift + attachments + stacks + digest + correction + text;
         abandoned.set(false);
+        handoffRequested.set(false);
         // THE PLAN STEP (opt-in via /plan on or /plan auto; off by default).
         String approvedPlan = "";
         if (planMode == PlanMode.on || (planMode == PlanMode.auto && looksLikeBuild(text))) {
+            String preStanding = buildStandingContext(mapBlock, "");
             while (true) {
                 try {
-                    approvedPlan = planStep(io, drive, standing + userTurn, text, planMode == PlanMode.on);
+                    approvedPlan = planStep(io, this.drive, preStanding + userTurn, text, planMode == PlanMode.on);
                     break;
                 } catch (Ceiling.Reached e) {
                     if (!handleBudgetReached(io, e)) {
@@ -2288,19 +2554,18 @@ public final class ChatRepl {
                 }
             }
             if (approvedPlan == null) { turnOpen.set(false); return; }           // the person cancelled the turn at the plan
-            if (!approvedPlan.isEmpty()) {
-                standing.append("[THE PLAN THE PERSON APPROVED — do exactly this; anything not in it, such as installing a package or starting a server, asks first]\n")
-                        .append(approvedPlan).append('\n');
-            }
         }
         consent.plan(approvedPlan);
-        String standingContext = standing.toString();
+        String standingContext = buildStandingContext(mapBlock, approvedPlan);
 
         var thinking = new AtomicBoolean();
         FamiliarLoop.Result result;
         String currentUserTurn = userTurn;
+        boolean continueCarriedMidTurn = false;
+        activeTurnHandoffs = 0;
         // research mode: a bounded turn (a few searches, then answer); otherwise the person is the cap
         int turnBudget = brief != null ? Math.min(maxTurns, RESEARCH_TURN_STEPS) : maxTurns;
+        try {
         while (true) {
             int priorHistorySize = conversationState == null || conversationState.history() == null
                     ? 0 : conversationState.history().size();
@@ -2335,13 +2600,15 @@ public final class ChatRepl {
                         io.println("  (the reply broke off here; asking for it again)");
                     });
 
-            FamiliarLoop loop = new FamiliarLoop(drive, tools, root, currentUserTurn, turnBudget, library, index)
+            FamiliarLoop loop = new FamiliarLoop(this.drive, tools, root, currentUserTurn, turnBudget, library, index)
                     .conversational()
                     .sessionContext(standingContext)
                     .lsp(lsp)
-                    .cancelIf(abandoned::get);
+                    .cancelIf(abandoned::get)
+                    .handoffIf(() -> handoffRequested.get());
             if (conversationState != null) {
-                loop.carryOn(conversationState, currentUserTurn);
+                if (continueCarriedMidTurn) loop.continueCarried(conversationState);
+                else loop.carryOn(conversationState, currentUserTurn);
             }
             // ctrl-C (or SIGINT from a program, with the input a pipe or a file) stops the turn and keeps the conversation: the model's
             // answer in flight is ended and the command running is ended with what it started, so the turn ends within a second or so.
@@ -2380,6 +2647,7 @@ public final class ChatRepl {
                 }
                 DriveClient.streamTo(null);
                 if (handleBudgetReached(io, e)) continue;
+                closeOpenConversationState();
                 session.log("budget", e.getMessage());
                 synchronized (turnWriting) { turnOpen.set(false); }
                 if (session.turns() > 0) {
@@ -2390,12 +2658,14 @@ public final class ChatRepl {
             } catch (RuntimeException e) {
                 // A drive that is down, or a request that will not fit, must not end the conversation —
                 // the person can change the rung, or start the server, and carry on.
+                closeOpenConversationState();
                 io.println("  ! " + e.getMessage());
                 session.log("error", String.valueOf(e.getMessage()));
                 synchronized (turnWriting) { turnOpen.set(false); }
                 return;
             } catch (Exception e) {
                 // onInterrupt's close() is declared to throw; nothing here actually does.
+                closeOpenConversationState();
                 io.println("  ! " + e);
                 synchronized (turnWriting) { turnOpen.set(false); }
                 return;
@@ -2407,11 +2677,9 @@ public final class ChatRepl {
             if (loop.lastPromptTokens() > 0) lastPromptTokens = loop.lastPromptTokens();
             FamiliarLoop.Carried nextState = loop.carried();
             if (abandoned.get() && nextState != null && nextState.history() != null) {
-                // Trim any trailing unanswered user message so Ctrl-C before a reply never creates user -> user on turn N+1.
-                ArrayNode trimmed = nextState.history().deepCopy();
-                while (!trimmed.isEmpty() && "user".equals(trimmed.get(trimmed.size() - 1).path("role").asText())) {
-                    trimmed.remove(trimmed.size() - 1);
-                }
+                // Trim trailing unanswered user messages and close any dangling tool output so Turn N+1 never
+                // sends user -> user or tool -> user to strict chat templates.
+                ArrayNode trimmed = closeOpenHistory(nextState.history());
                 if (!trimmed.isEmpty()) {
                     conversationState = new FamiliarLoop.Carried(
                             trimmed, nextState.checkpoint(),
@@ -2424,7 +2692,32 @@ public final class ChatRepl {
             } else if (nextState != null) {
                 conversationState = nextState;
             }
+            if (!abandoned.get() && handoffRequested.getAndSet(false) && activeTurnHandoffs < MAX_TURN_HANDOFFS) {
+                activeTurnHandoffs++;
+                if (turnBudget < 1_000_000) turnBudget = Math.max(1, turnBudget - Math.max(1, result.turns()));
+                if (conversationState != null) {
+                    conversationState = new FamiliarLoop.Carried(
+                            FamiliarLoop.normalizeForProvider(conversationState.history()),
+                            conversationState.checkpoint(),
+                            conversationState.planSteps(), conversationState.planFiles(),
+                            conversationState.reviewFocus(), conversationState.completedSteps(),
+                            conversationState.doneCheck(), conversationState.filesModified(),
+                            conversationState.filesRead());
+                }
+                scopeRef[0] = new PathScope(root);
+                for (Path extra : extraDirs) scopeRef[0].allowDir(extra);
+                scopeRef[0].fullAccess(fullAccess);
+                scopeRef[0].job(conversation);
+                tools = buildTurnTools(io, lsp, text, scopeRef[0], narrator);
+                standingContext = buildStandingContext(mapBlock, approvedPlan);
+                continueCarriedMidTurn = true;
+                io.println("  ↻ handing off to " + model + " @ " + driveUrl + "…");
+                continue;
+            }
             break;
+        }
+        } finally {
+            activeTurnHandoffs = 0;
         }
         io.println("");
         String continueWith = null;
@@ -2482,9 +2775,10 @@ public final class ChatRepl {
         for (Outbound.Refusal r : tools.refused()) session.log("refused", r.line());   // a request not sent, with the tool, the host and the rule
         if (continueWith != null) {
             GivenAddresses.personSaid(continueWith);
+            modelControl.noteUserMessage(continueWith);
             if (conversationState != null) session.saveMessages(conversationState.history(), conversationState.checkpoint());
             session.save();
-            turn(io, drive, lsp, library, index, "Continue the work you were doing, with this change: " + continueWith
+            turn(io, lsp, library, index, "Continue the work you were doing, with this change: " + continueWith
                     + "\nKeep what is already done and fits; redo only what the change touches.");
             return;
         }
@@ -2799,6 +3093,15 @@ public final class ChatRepl {
                 } else {
                     detail = hostTag + (path == null || path.isEmpty() ? "" : " " + path);
                 }
+            } else if ("switch_model".equals(tool)) {
+                String act = args != null ? args.path("action").asText("switch") : "switch";
+                String tgt = args != null ? args.path("target").asText("") : "";
+                detail = (act + (tgt.isEmpty() ? "" : " " + tgt)).strip();
+            } else if ("consult_model".equals(tool)) {
+                detail = args != null ? args.path("target").asText("") : "";
+            } else if ("inspect_models".equals(tool)) {
+                String pu = args != null ? args.path("probe_url").asText("") : "";
+                detail = !pu.isEmpty() ? pu : (args != null && args.path("scan_local").asBoolean(false) ? "scan local" : "");
             } else {
                 detail = path != null ? path
                         : args != null && args.hasNonNull("command") ? args.get("command").asText()

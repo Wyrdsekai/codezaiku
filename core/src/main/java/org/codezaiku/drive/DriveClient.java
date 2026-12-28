@@ -389,12 +389,24 @@ public final class DriveClient {
      * with --drive or by an MCP caller), the rule ResearchZosho has had since 2026-09-07.
      */
     public static String keyFor(String endpoint) {
-        String host = hostOf(endpoint == null ? null : SavedModels.hostAddress(endpoint));   // a host word (openai) is its address's host
+        String resolved = endpoint == null ? null : SavedModels.hostAddress(endpoint);
+        // Never hand a hosted API key to a plaintext http:// request (blocks downgrade key theft).
+        if (resolved != null && resolved.toLowerCase(Locale.ROOT).startsWith("http://") && SavedModels.hosted(resolved)) {
+            return null;
+        }
+        String host = hostOf(resolved);   // a host word (openai) is its address's host
         if (host == null) return null;
         String own = hostKey(host);
         if (own != null) return own;
         String drive = Config.get("CODEZAIKU_DRIVE");
-        return drive != null && host.equals(hostOf(SavedModels.hostAddress(drive))) ? apiKey() : null;
+        if (drive != null && host.equals(hostOf(SavedModels.hostAddress(drive)))) {
+            String driveAddr = SavedModels.hostAddress(drive).toLowerCase(Locale.ROOT);
+            if (driveAddr.startsWith("https://") && resolved != null && resolved.toLowerCase(Locale.ROOT).startsWith("http://")) {
+                return null;
+            }
+            return apiKey();
+        }
+        return null;
     }
 
     /** The key kept for one host, from the setting {@code key.<host>} (dots as in the host name); null when none is kept. */
@@ -427,8 +439,12 @@ public final class DriveClient {
     /** The decision itself, separated so it can be exercised without the process environment. */
     static HttpRequest.Builder auth(HttpRequest.Builder b, String key) {
         if (key == null || key.isBlank()) return b;          // a local server wants no header at all
+        String addr = address(b);
+        if (addr.toLowerCase(Locale.ROOT).startsWith("http://") && SavedModels.hosted(addr)) {
+            return b;   // never send a hosted API credential over plaintext HTTP
+        }
         String k = key.trim();
-        if (Claude.is(address(b))) return Claude.auth(b, k);  // the Claude API takes its key in a header of its own
+        if (Claude.is(addr)) return Claude.auth(b, k);  // the Claude API takes its key in a header of its own
         // Accept a key given either bare or already prefixed, because both are in circulation and a
         // doubled "Bearer Bearer sk-..." fails in a way that looks like a bad key rather than a typo.
         return b.header("Authorization", k.regionMatches(true, 0, "Bearer ", 0, 7) ? k : "Bearer " + k);
@@ -1033,6 +1049,20 @@ public final class DriveClient {
         onDelta.set(sink);
         if (thinking == null) onThink.remove(); else onThink.set(thinking);
         if (broken == null) onBroken.remove(); else onBroken.set(broken);
+    }
+
+    /**
+     * Temporarily suspend thread-local streaming callbacks (e.g. for an isolated secondary call like
+     * {@code consult_model} running inside a streaming chat turn) and restore them on close.
+     */
+    public static AutoCloseable suspendStreaming() {
+        Consumer<String> prevDelta = onDelta.get();
+        Consumer<String> prevThink = onThink.get();
+        Consumer<String> prevBroken = onBroken.get();
+        onDelta.remove();
+        onThink.remove();
+        onBroken.remove();
+        return () -> streamTo(prevDelta, prevThink, prevBroken);
     }
 
     /**

@@ -257,11 +257,18 @@ existing project instruction file among `FAMILIAR.md`, `CLAUDE.md`, `AGENTS.md` 
 By default it asks before changing or running anything, and shows you the exact change first.
 You answer once, or "always" for that command. `/undo` reverses local steps one by one.
 `/compact [focus]` summarizes older turns into a structured checkpoint when a session grows long.
-`/status` prints the current model, mode, context usage, spend/budget, extra directories and attached remotes.
+`/status` prints the current model, effort, mode, web search status, context usage, spend/budget, extra directories and attached remotes.
 `/budget <dollars>` (or `--max-usd`) sets a per-session spending limit and pauses to ask whether
 to raise, disable or stop when reached; it is off by default. `/add-dir <path>` (or `--add-dir`)
-opens an extra local directory alongside the project. `/model` switches mid-session across local
-servers and hosted providers, normalizing the conversation history between provider schemas.
+opens an extra local directory alongside the project. `/model` (and `/effort`) switches mid-session
+across saved models, hosted providers, LAN/Tailscale endpoints, and local `llama-swap`/Ollama models,
+normalizing conversation history between provider schemas — and you can also just ask in chat
+(*"what models are available?"*, *"switch to Claude and check this diff"*, *"point to host:8212"*,
+*"load gemma-4-e4b locally"*, *"ask deepseek for a second opinion"*). Model switches, local downloads,
+and consultations always ask for explicit confirmation, stay session-only by default (with optional
+save or make-default), prompt out-of-band for any missing API key, and respect `.codezaiku/private`.
+`/web [on|off|status]` toggles chat web search and page fetch (`web_search` and `web_fetch` turn on
+automatically when any search backend or the built-in Wikipedia/Crossref/OpenAlex fallback is active).
 `/remember` keeps a fact available in every future conversation in that project. It can push a
 branch, bring in a remote's new commits, and read or open the project's pull requests on GitHub:
 CodeZaiku does these itself with your own git credentials and `gh`, after you say yes to a question
@@ -333,8 +340,9 @@ codezaiku config set CODEZAIKU_SEARXNG http://host:8888   # or: your own SearXNG
 The [Brave Search API](https://brave.com/search/api/) has a free tier (2,000 queries/month) and
 gives markedly better results — a search tool is only as good as what it searches. SearXNG is
 fully self-hosted and needs no account, but it aggregates public engines that rate-limit under
-sustained use. With both configured, Brave is used first and SearXNG is the fallback. Setting
-either one is also what enables web search inside `chat`.
+sustained use. Chat uses whichever search backend is configured (Serper, SerpApi, Brave, SearXNG, or
+the built-in Wikipedia/Crossref/OpenAlex fallback) and can be toggled mid-session with `/web on|off`
+or disabled persistently with `CODEZAIKU_CHAT_WEB=off`.
 
 What a research run finds is kept. The research memory in `~/.codezaiku/research` holds each
 finding with its source, and the next run on a related question starts from it instead of from

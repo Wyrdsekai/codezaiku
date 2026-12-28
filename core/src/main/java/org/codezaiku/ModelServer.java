@@ -152,6 +152,222 @@ public final class ModelServer {
         return null;
     }
 
+    /** A curated row by name or filename (tolerant of separators such as {@code qwen3.5:9b} or {@code gemma4-e4b}); null if none matches. */
+    public static Row rowByName(String name) {
+        if (name == null || name.isBlank()) return null;
+        String t = name.strip().toLowerCase(Locale.ROOT);
+        for (Row r : ROWS) {
+            if (r.name().equalsIgnoreCase(t) || r.file().equalsIgnoreCase(t)) return r;
+        }
+        String norm = t.replaceAll("[^a-z0-9]", "");
+        if (norm.isEmpty()) return null;
+        for (Row r : ROWS) {
+            if (r.name().replaceAll("[^a-z0-9]", "").equals(norm)) return r;
+        }
+        return null;
+    }
+
+    /** Curated row whose filename matches {@code file}, or null for an arbitrary GGUF. */
+    public static Row rowForFile(Path file) {
+        if (file == null || file.getFileName() == null) return null;
+        String fn = file.getFileName().toString();
+        for (Row r : ROWS) if (r.file().equalsIgnoreCase(fn)) return r;
+        return null;
+    }
+
+    /** Sanitized slug for filenames ({@code run-cz-<slug>.sh}) and YAML model keys. */
+    static String slug(String raw) {
+        String s = raw == null ? "" : raw.strip().toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9._-]+", "-")
+                .replaceAll("^-+|-+$", "");
+        if (s.length() > 64) s = s.substring(0, 64).replaceAll("-+$", "");
+        return s;
+    }
+
+    /** Validates GPU selector: {@code "all"} or comma-separated non-negative GPU indices (e.g. {@code "0"} or {@code "0,1"}). */
+    public static boolean validGpus(String raw) {
+        return raw != null && raw.strip().matches("(?i)^(all|[0-9]+(,[0-9]+)*)$");
+    }
+
+    static String normalizeGpus(String raw) {
+        if (raw == null || raw.isBlank()) return "all";
+        String g = raw.strip();
+        if (!validGpus(g)) return null;
+        return g.equalsIgnoreCase("all") ? "all" : g;
+    }
+
+    /** Rejects characters that could break YAML keys, POSIX/Windows shell commands, or globs in a model path. */
+    static boolean safeModelPath(Path p) {
+        if (p == null) return false;
+        String s = p.toString();
+        if (s.isBlank()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7f || c == '\u0085' || c == '\u2028' || c == '\u2029') return false;
+            if (c == '"' || c == '\'' || c == '`' || c == '$'
+                    || c == ';' || c == '|' || c == '&' || c == '<' || c == '>'
+                    || c == '#' || c == '(' || c == ')' || c == '*' || c == '?'
+                    || c == '[' || c == ']' || c == '%' || c == '{' || c == '}' || c == '!') return false;
+            if (c == '\\' && os != Os.windows) return false;
+            if (c == ':' && !(os == Os.windows && i == 1 && Character.isLetter(s.charAt(0)))) return false;
+        }
+        return true;
+    }
+
+    /** One entry registered under {@code models:} in {@code config.yaml}. */
+    public record ConfiguredModel(String name, String cmd, boolean ours) { }
+
+    /** One local {@code .gguf} file found under {@link #modelsDir()}. */
+    public record LocalFile(Path path, String name, long bytes, String knownRow) { }
+
+    /**
+     * Read-only pre-flight summary for loading a curated row or local {@code .gguf} file via {@link ModelServer},
+     * so callers (CLI and chat consent previews) can report exact download size, hardware fit, and install work
+     * before changing disk or downloading anything.
+     */
+    public record LocalLoadPlan(String targetName, Path modelFile, Row row, boolean alreadyConfigured,
+                                boolean fileExists, long downloadBytes, boolean proxyInstalled,
+                                boolean proxyRunning, double budgetGb, int minGb, String unsupportedReason,
+                                String error) { }
+
+    /** Configured model entries in {@code ~/.codezaiku/model/config.yaml}, in declaration order. */
+    public static List<ConfiguredModel> configuredModels() {
+        Path d = dir(), cfg = d.resolve("config.yaml");
+        if (!Files.isRegularFile(cfg)) return List.of();
+        try {
+            return parseConfiguredModels(Files.readString(cfg, StandardCharsets.UTF_8), d);
+        } catch (IOException e) {
+            return List.of();
+        }
+    }
+
+    /** Span {@code [start, end)} of the body of the top-level {@code models:} section, or null if absent. */
+    static int[] modelsSectionSpan(String yaml) {
+        if (yaml == null || yaml.isEmpty()) return null;
+        Matcher models = Pattern.compile("(?m)^models:[ \\t]*\\R").matcher(yaml);
+        if (!models.find()) return null;
+        Matcher nextTop = Pattern.compile("(?m)^[A-Za-z_][^\\n]*:").matcher(yaml);
+        int end = nextTop.find(models.end()) ? nextTop.start() : yaml.length();
+        return new int[]{models.end(), end};
+    }
+
+    static List<ConfiguredModel> parseConfiguredModels(String yaml, Path d) {
+        if (yaml == null || yaml.isBlank()) return List.of();
+        int[] span = modelsSectionSpan(yaml);
+        String body = span == null ? yaml : yaml.substring(span[0], span[1]);
+        List<ConfiguredModel> out = new ArrayList<>();
+        Matcher m = Pattern.compile("(?m)^  \"([^\"\\n]+)\":[ \\t]*\\R\\s*cmd:\\s*([^\\n]+)").matcher(body);
+        while (m.find()) {
+            String name = m.group(1);
+            String cmd = m.group(2).strip();
+            boolean ours = isOurCmd(cmd, d);
+            out.add(new ConfiguredModel(name, cmd, ours));
+        }
+        return out;
+    }
+
+    private static boolean isOurCmd(String cmd, Path d) {
+        if (cmd == null || cmd.isBlank()) return false;
+        String first = cmd.startsWith("\"") && cmd.indexOf('"', 1) > 1
+                ? cmd.substring(1, cmd.indexOf('"', 1))
+                : cmd.split("\\s+", 2)[0];
+        try {
+            Path p = Path.of(first);
+            if (p.getParent() != null && p.getParent().equals(d) && p.getFileName() != null) {
+                return ownName(p.getFileName().toString());
+            }
+            Path llamaDir = d.resolve("llama");
+            if (p.startsWith(llamaDir)) return true;
+        } catch (RuntimeException ignored) { }
+        return false;
+    }
+
+    /** Regular {@code .gguf} files under {@link #modelsDir()} (up to depth 2, skipping {@code .part} downloads). */
+    public static List<LocalFile> localGgufFiles() {
+        Path root = modelsDir();
+        if (!Files.isDirectory(root)) return List.of();
+        List<LocalFile> out = new ArrayList<>();
+        try (Stream<Path> s = Files.walk(root, 2)) {
+            for (Path p : s.sorted().toList()) {
+                if (Files.isSymbolicLink(p) || !Files.isRegularFile(p)) continue;
+                String fn = p.getFileName().toString();
+                String low = fn.toLowerCase(Locale.ROOT);
+                if (!low.endsWith(".gguf") || low.endsWith(".part")) continue;
+                long size = 0;
+                try { size = Files.size(p); } catch (IOException ignored) { }
+                Row known = rowForFile(p);
+                out.add(new LocalFile(p.toAbsolutePath().normalize(), fn, size, known == null ? null : known.name()));
+            }
+        } catch (IOException ignored) { }
+        return out;
+    }
+
+    /** Resolve a local GGUF path (accepting {@code ~/}, absolute paths, or bare filenames under {@link #modelsDir()}). */
+    static Path resolveLocalGguf(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String s = raw.strip();
+        Path p;
+        if (s.equals("~") || s.startsWith("~/") || s.startsWith("~\\")) {
+            p = Path.of(home()).resolve(s.length() <= 2 ? "" : s.substring(2)).normalize();
+        } else {
+            p = Path.of(s);
+            if (!p.isAbsolute() && !Files.isRegularFile(p)) {
+                Path inModels = modelsDir().resolve(s).normalize();
+                if (Files.isRegularFile(inModels)) p = inModels;
+            }
+        }
+        return p.toAbsolutePath().normalize();
+    }
+
+    /** Compute what loading {@code target} (curated row name or {@code .gguf} file path) on {@link ModelServer} would do. */
+    public static LocalLoadPlan planLocalLoad(String target, String alias) {
+        boolean installed = Files.isRegularFile(dir().resolve("config.yaml"));
+        boolean running = health.test(URL);
+        double gb = budgetGb();
+        String unsup = installed ? null : unsupported();
+        if (target == null || target.isBlank()) {
+            return new LocalLoadPlan("", null, null, false, false, 0, installed, running, gb, 0, unsup, "no local model name or .gguf file specified");
+        }
+        Row row = rowByName(target);
+        Path modelFile;
+        String name;
+        if (row != null) {
+            modelFile = modelsDir().resolve(row.file()).toAbsolutePath().normalize();
+            name = (alias != null && !alias.isBlank()) ? slug(alias) : row.name();
+        } else {
+            // Also check if an already-configured model in config.yaml matches by exact name.
+            for (ConfiguredModel cm : configuredModels()) {
+                if (cm.name().equalsIgnoreCase(target.strip())) {
+                    return new LocalLoadPlan(cm.name(), null, rowByName(cm.name()), true, true, 0, installed, running, gb, 0, null, null);
+                }
+            }
+            Path p = resolveLocalGguf(target);
+            if (p == null || !safeModelPath(p)) {
+                return new LocalLoadPlan("", null, null, false, false, 0, installed, running, gb, 0, unsup, "invalid model path: " + target);
+            }
+            if (!Files.isRegularFile(p) || !p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gguf")) {
+                return new LocalLoadPlan("", p, null, false, false, 0, installed, running, gb, 0, unsup,
+                        "not a curated row or existing .gguf file: " + target);
+            }
+            modelFile = p;
+            row = rowForFile(p);
+            name = (alias != null && !alias.isBlank()) ? slug(alias)
+                    : row != null ? row.name() : slug(stem(p.getFileName().toString()));
+        }
+        if (name.isEmpty()) {
+            return new LocalLoadPlan("", modelFile, row, false, Files.isRegularFile(modelFile), 0, installed, running, gb,
+                    row == null ? 0 : row.minGb(), unsup, "could not derive a valid model name from: " + target);
+        }
+        boolean configured = false;
+        for (ConfiguredModel cm : configuredModels()) {
+            if (cm.name().equalsIgnoreCase(name)) { configured = true; break; }
+        }
+        boolean exists = Files.isRegularFile(modelFile);
+        long dlBytes = (!exists && row != null) ? row.bytes() : 0;
+        return new LocalLoadPlan(name, modelFile, row, configured, exists, dlBytes, installed, running, gb,
+                row == null ? 0 : row.minGb(), unsup, null);
+    }
+
     // ---- seams ----
 
     public interface Runner { Result run(List<String> cmd) throws Exception; }
@@ -410,10 +626,15 @@ public final class ModelServer {
         };
     }
 
+    /** Quote a path for a shell or command line only when it contains whitespace (keeps single-token paths identical). */
+    private static String quoteIfSpaces(String s) {
+        return s.indexOf(' ') >= 0 || s.indexOf('\t') >= 0 ? "\"" + s + "\"" : s;
+    }
+
     /** llama.cpp's flags for a row on a bare server, with the port the proxy assigns and quoting the platform's shell reads. */
     static String serverArgs(Row row, Path modelFile, Os os) {
         String extra = os == Os.windows ? windowsQuoted(row.extra()) : row.extra();
-        return "-m " + modelFile + " --host 127.0.0.1 --port ${PORT} --jinja -c " + row.ctx() + " --parallel " + row.parallel() + " -ngl 99 --flash-attn on" + (extra.isEmpty() ? "" : " " + extra);
+        return "-m " + quoteIfSpaces(modelFile.toString()) + " --host 127.0.0.1 --port ${PORT} --jinja -c " + row.ctx() + " --parallel " + row.parallel() + " -ngl 99 --flash-attn on" + (extra.isEmpty() ? "" : " " + extra);
     }
 
     /** {@code --chat-template-kwargs '{"k":"v"}'} in the form a Windows command line reads: double quotes, the inner ones escaped. */
@@ -440,10 +661,13 @@ public final class ModelServer {
      * reaches it ({@link Shut}); null writes the lines earlier versions wrote, a port of this machine's own published for it.
      */
     public static Plan plan(Os os, Row row, Path modelFile, Path dir, Path unit, String gpus, int idleMinutes, boolean share, String build, Shut shut) {
+        String safeGpus = normalizeGpus(gpus);
+        if (safeGpus == null) throw new IllegalArgumentException("invalid gpu selector: " + gpus + " (use 'all' or GPU index like '0' or '0,1')");
+        gpus = safeGpus;
         String cmd = switch (os) {
-            case linux -> dir.resolve("run.sh") + " ${PORT}";
-            case macos -> dir.resolve("llama").resolve("llama-server") + " " + serverArgs(row, modelFile, os);
-            case windows -> dir.resolve("llama").resolve("llama-server.exe") + " " + serverArgs(row, modelFile, os);
+            case linux -> quoteIfSpaces(dir.resolve("run.sh").toString()) + " ${PORT}";
+            case macos -> quoteIfSpaces(dir.resolve("llama").resolve("llama-server").toString()) + " " + serverArgs(row, modelFile, os);
+            case windows -> quoteIfSpaces(dir.resolve("llama").resolve("llama-server.exe").toString()) + " " + serverArgs(row, modelFile, os);
         };
         String cfg = "# CodeZaiku: the model server on demand. llama-swap listens on " + PORT + "; the server starts on the first request\n"
                 + "# and stops after ttl seconds idle. `codezaiku model serve status` reads it.\n"
@@ -752,45 +976,83 @@ public final class ModelServer {
         return next.find(from) ? next.start() : cfg.length();
     }
 
+    /** Our Linux start scripts in {@code dir}: {@code run.sh} (if present) plus any extra {@code run-cz-*.sh}. */
+    static List<String> ownScripts(Path dir) {
+        List<String> out = new ArrayList<>();
+        if (Files.isRegularFile(dir.resolve("run.sh"))) out.add("run.sh");
+        if (Files.isDirectory(dir)) {
+            try (Stream<Path> s = Files.list(dir)) {
+                s.map(p -> p.getFileName().toString())
+                 .filter(n -> n.startsWith("run-cz-") && n.endsWith(".sh") && n.length() > 10)
+                 .sorted()
+                 .forEach(out::add);
+            } catch (IOException ignored) { }
+        }
+        return out;
+    }
+
     /**
-     * The files of an install set up the earlier way, turned into the ones with no way out. The start script loses its published port
-     * and gains the network, its fixed address there and the right it gives up, with the lines that say so and make the network again
-     * when it is gone; the config stops handing the script a port and passes the model's requests to the address. Everything else in
-     * them stays as it was written, by whichever version or by the person, and so does whatever another program added to the
-     * config (an embeddings server beside the model is that program's). Null when a file is not of the shape this program writes.
+     * The files of an install set up the earlier way, turned into the ones with no way out. Every start script of ours
+     * ({@code run.sh} and any extra {@code run-cz-*.sh}) loses its published port and gains the network, its fixed address
+     * there and the right it gives up, with the lines that say so and make the network again when it is gone; the config
+     * stops handing each script a port and passes the model's requests to the address. Everything else in them stays as it
+     * was written, by whichever version or by the person, and so does whatever another program added to the config (an
+     * embeddings server beside the model is that program's). Null when a file is not of the shape this program writes.
      */
     static Map<String, String> toShut(Path dir, Map<String, String> files, Shut shut) {
-        String cfg = files.get("config.yaml"), script = files.get("run.sh"), cmd = "    cmd: " + dir.resolve("run.sh");
-        if (cfg == null || script == null) return null;
-        int at = cfg.indexOf(cmd + " ${PORT}\n");
-        if (at < 0) return null;
-        Matcher exec = Pattern.compile("(?m)^exec docker run ").matcher(script);
-        int end = blockEnd(cfg, at + cmd.length());
-        String block = cfg.substring(at, end);
-        if (script.split(Pattern.quote(PUBLISHED), -1).length != 2 || !exec.find() || block.split(Pattern.quote(PROXY_OPEN), -1).length != 2) return null;
+        String cfg = files.get("config.yaml");
+        if (cfg == null || !files.containsKey("run.sh")) return null;
         Map<String, String> out = new LinkedHashMap<>();
-        out.put("config.yaml", cfg.substring(0, at) + block.replace(cmd + " ${PORT}\n", cmd + "\n").replace(PROXY_OPEN, "    proxy: http://" + shut.modelAt() + ":8080\n") + cfg.substring(end));
-        out.put("run.sh", script.substring(0, exec.start()) + shut.said(shut.modelAt() + ":8080") + script.substring(exec.start()).replace(PUBLISHED, shut.flags(shut.modelAt()) + " "));
-        return out;
+        String curCfg = cfg;
+        for (var entry : files.entrySet()) {
+            String key = entry.getKey();
+            if (!key.equals("run.sh") && !(key.startsWith("run-cz-") && key.endsWith(".sh"))) continue;
+            String script = entry.getValue();
+            if (script == null) return null;
+            String cmd = "    cmd: " + quoteIfSpaces(dir.resolve(key).toString());
+            int at = curCfg.indexOf(cmd + " ${PORT}\n");
+            if (at < 0) return null;
+            Matcher exec = Pattern.compile("(?m)^exec docker run ").matcher(script);
+            int end = blockEnd(curCfg, at + cmd.length());
+            String block = curCfg.substring(at, end);
+            if (script.split(Pattern.quote(PUBLISHED), -1).length != 2 || !exec.find() || block.split(Pattern.quote(PROXY_OPEN), -1).length != 2) return null;
+            curCfg = curCfg.substring(0, at) + block.replace(cmd + " ${PORT}\n", cmd + "\n").replace(PROXY_OPEN, "    proxy: http://" + shut.modelAt() + ":8080\n") + curCfg.substring(end);
+            out.put(key, script.substring(0, exec.start()) + shut.said(shut.modelAt() + ":8080") + script.substring(exec.start()).replace(PUBLISHED, shut.flags(shut.modelAt()) + " "));
+        }
+        Map<String, String> ordered = new LinkedHashMap<>();
+        ordered.put("config.yaml", curCfg);
+        ordered.putAll(out);
+        return ordered;
     }
 
     /** The other way: the files of an install with no way out, turned into the earlier way's. Null when a file is not of the shape {@link #toShut} leaves. */
     static Map<String, String> toOpen(Path dir, Map<String, String> files) {
-        String cfg = files.get("config.yaml"), script = files.get("run.sh"), cmd = "    cmd: " + dir.resolve("run.sh");
-        if (cfg == null || script == null) return null;
-        int at = cfg.indexOf(cmd + "\n");
-        if (at < 0) return null;
-        Matcher flags = Pattern.compile(" --network " + Pattern.quote(NETWORK) + " --ip (\\S+) --cap-drop NET_RAW ").matcher(script);
-        if (!flags.find()) return null;
-        String proxy = "    proxy: http://" + flags.group(1) + ":8080\n";
-        int end = blockEnd(cfg, at + cmd.length());
-        String block = cfg.substring(at, end);
-        if (!block.contains(proxy)) return null;
+        String cfg = files.get("config.yaml");
+        if (cfg == null || !files.containsKey("run.sh")) return null;
         Map<String, String> out = new LinkedHashMap<>();
-        out.put("config.yaml", cfg.substring(0, at) + block.replace(cmd + "\n", cmd + " ${PORT}\n").replace(proxy, PROXY_OPEN) + cfg.substring(end));
-        out.put("run.sh", script.replaceFirst("(?m)^# No way out: .*\\n# may not write raw packets.*\\n", "").replaceFirst("(?m)^docker network inspect \\S+ >/dev/null 2>&1 \\|\\| docker network create .*\\n", "")
-                .replace(flags.group(), PUBLISHED));
-        return out;
+        String curCfg = cfg;
+        for (var entry : files.entrySet()) {
+            String key = entry.getKey();
+            if (!key.equals("run.sh") && !(key.startsWith("run-cz-") && key.endsWith(".sh"))) continue;
+            String script = entry.getValue();
+            if (script == null) return null;
+            String cmd = "    cmd: " + quoteIfSpaces(dir.resolve(key).toString());
+            int at = curCfg.indexOf(cmd + "\n");
+            if (at < 0) return null;
+            Matcher flags = Pattern.compile(" --network " + Pattern.quote(NETWORK) + " --ip (\\S+) --cap-drop NET_RAW ").matcher(script);
+            if (!flags.find()) return null;
+            String proxy = "    proxy: http://" + flags.group(1) + ":8080\n";
+            int end = blockEnd(curCfg, at + cmd.length());
+            String block = curCfg.substring(at, end);
+            if (!block.contains(proxy)) return null;
+            curCfg = curCfg.substring(0, at) + block.replace(cmd + "\n", cmd + " ${PORT}\n").replace(proxy, PROXY_OPEN) + curCfg.substring(end);
+            out.put(key, script.replaceFirst("(?m)^# No way out: .*\\n# may not write raw packets.*\\n", "").replaceFirst("(?m)^docker network inspect \\S+ >/dev/null 2>&1 \\|\\| docker network create .*\\n", "")
+                    .replace(flags.group(), PUBLISHED));
+        }
+        Map<String, String> ordered = new LinkedHashMap<>();
+        ordered.put("config.yaml", curCfg);
+        ordered.putAll(out);
+        return ordered;
     }
 
     static void writeFiles(Path dir, Map<String, String> files) throws IOException {
@@ -851,9 +1113,20 @@ public final class ModelServer {
         return Proof.fails(why, false);
     }
 
-    /** The proxy started again, so it reads its config. Only a Linux install changes its way out. */
+    /** The proxy started again so it reads its config, across Linux, macOS, and Windows. */
     static void restartProxy() throws Exception {
-        if (os == Os.linux) runner.run(List.of("systemctl", "--user", "restart", proxyUnit()));
+        switch (os) {
+            case linux -> runner.run(List.of("systemctl", "--user", "restart", proxyUnit()));
+            case macos -> {
+                String uid = uid();
+                runner.run(List.of("launchctl", "bootout", "gui/" + uid + "/" + LABEL));
+                runner.run(List.of("launchctl", "bootstrap", "gui/" + uid, unitPath(Os.macos).toString()));
+            }
+            case windows -> {
+                runner.run(List.of("taskkill", "/im", "llama-swap.exe", "/f"));
+                detach.start(List.of("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", unitPath(Os.windows).toString()));
+            }
+        }
     }
 
     /**
@@ -919,7 +1192,8 @@ public final class ModelServer {
         Path dir = dir(), props = dir.resolve("plan.properties");
         if (!Files.isRegularFile(dir.resolve("run.sh")) || !Files.isRegularFile(dir.resolve("config.yaml")) || !ours(dir)) return "";
         Map<String, String> earlier = new LinkedHashMap<>();
-        for (String f : List.of("config.yaml", "run.sh")) earlier.put(f, Files.readString(dir.resolve(f), StandardCharsets.UTF_8));
+        earlier.put("config.yaml", Files.readString(dir.resolve("config.yaml"), StandardCharsets.UTF_8));
+        for (String f : ownScripts(dir)) earlier.put(f, Files.readString(dir.resolve(f), StandardCharsets.UTF_8));
         String name = modelOf(earlier.get("config.yaml"));
         if (name == null) return "";
         Map<String, String> m = readPlan(dir);
@@ -987,7 +1261,16 @@ public final class ModelServer {
             Shut shut = shutOf(m);
             if (shut != null) {
                 Result net = runner.run(List.of("docker", "network", "inspect", NETWORK, "--format", "{{.Internal}}"));
-                if (!run.contains("--network " + NETWORK + " ") || (net.code() == 0 && !net.out().strip().equals("true")))
+                boolean allShut = run.contains("--network " + NETWORK + " ") && !run.contains(" -p ");
+                for (String scriptName : ownScripts(dir)) {
+                    if (scriptName.equals("run.sh")) continue;
+                    String extraRun = Files.readString(dir.resolve(scriptName), StandardCharsets.UTF_8);
+                    if (!extraRun.contains("--network " + NETWORK + " ") || extraRun.contains(" -p ")) {
+                        allShut = false;
+                        break;
+                    }
+                }
+                if (!allShut || (net.code() == 0 && !net.out().strip().equals("true")))
                     return "The model server can reach the network: it was set up with no way out, and its start script or its Docker network (" + NETWORK + ") is no longer as CodeZaiku made it. " + again;
                 if (!m.containsKey("network_tried")) return "The model server is set up with no way out to the network, but setting it up stopped before that was tried. codezaiku model serve install tries it.";
                 String said = "The model server has no way out to the network: its container is on a Docker network with no route to anything but this machine (" + NETWORK + "). Tried on " + m.get("network_tried") + ": the model answered through it, and an outside address could not be reached from inside.";
@@ -1013,7 +1296,7 @@ public final class ModelServer {
         List<String> open = new ArrayList<>();
         while (e.find()) {
             Path script = Path.of(e.group(2));
-            if (script.equals(dir.resolve("run.sh")) || !Files.isRegularFile(script)) continue;
+            if (script.getFileName() != null && ownName(script.getFileName().toString()) || !Files.isRegularFile(script)) continue;
             if (Files.readString(script, StandardCharsets.UTF_8).contains(" -p ")) open.add(e.group(1));
         }
         return open.isEmpty() ? "" : " The proxy also starts " + String.join(", ", open) + ", which another program added; it can reach the network, and CodeZaiku leaves it as it is.";
@@ -1118,24 +1401,322 @@ public final class ModelServer {
      * without it, and with no file named, CodeZaiku uses that server and downloads nothing.
      */
     public static String install(Path file, String gpus, int idleMinutes, boolean share, boolean own, PrintStream out) {
+        return installInternal(null, file, null, gpus, idleMinutes, share, own, true, out);
+    }
+
+    /**
+     * Install or add a curated row or local {@code .gguf} file to CodeZaiku's {@code llama-swap} model server so it can be
+     * loaded on demand by name. When {@link ModelServer} is not installed yet, performs a full install with the chosen model;
+     * when it is already installed, registers the model beside existing entries in {@code config.yaml} (preserving Linux
+     * shut-in network isolation and any other program's entries) and reloads the proxy. {@code setDefault} controls whether
+     * {@code CODEZAIKU_DRIVE} / {@code CODEZAIKU_MODEL} are updated persistently (session-only chat loads pass {@code false}).
+     */
+    public static String addModel(String rowOrFile, String alias, Integer ctxOverride, Integer parallelOverride,
+                                  String gpuOverride, Integer idleMinutesOverride, boolean setDefault, PrintStream out) {
+        try {
+            if (rowOrFile == null || rowOrFile.isBlank()) return "!name a curated model (e.g. qwen3.5-9b) or a local .gguf file";
+            Row curated = rowByName(rowOrFile);
+            Path modelFile;
+            Row baseRow;
+            String entryName;
+            if (curated != null) {
+                Files.createDirectories(modelsDir());
+                modelFile = modelsDir().resolve(curated.file()).toAbsolutePath().normalize();
+                if (!Files.isRegularFile(modelFile)) {
+                    out.println("  downloading " + curated.file() + sizeNote(curated) + " into " + modelsDir());
+                    fetchChecked(curated.url(), modelFile);
+                } else {
+                    out.println("  " + curated.file() + " is already in " + modelsDir());
+                }
+                baseRow = curated;
+                entryName = (alias != null && !alias.isBlank()) ? slug(alias) : curated.name();
+            } else {
+                Path p = resolveLocalGguf(rowOrFile);
+                if (p == null || !safeModelPath(p)) return "!invalid model path: " + rowOrFile;
+                if (!Files.isRegularFile(p) || !p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gguf")) {
+                    return "!no such curated row or .gguf file: " + rowOrFile;
+                }
+                modelFile = p;
+                Row known = rowForFile(p);
+                Row sized = rowFor(budgetGb());
+                int defCtx = known != null ? known.ctx() : (sized != null ? sized.ctx() : 16384);
+                int defPar = known != null ? known.parallel() : (sized != null ? sized.parallel() : 1);
+                String defExtra = known != null ? known.extra() : "";
+                entryName = (alias != null && !alias.isBlank()) ? slug(alias)
+                        : (known != null ? known.name() : slug(stem(p.getFileName().toString())));
+                baseRow = new Row(entryName, 0, "", "", p.getFileName().toString(), "", 0, defCtx, defPar, defExtra);
+            }
+            if (entryName.isEmpty()) return "!could not derive a valid model name from: " + rowOrFile;
+            if (entryName.equalsIgnoreCase("local-model")) return "!the name 'local-model' is reserved as the primary model alias";
+            if (gpuOverride != null && !gpuOverride.isBlank() && !validGpus(gpuOverride)) {
+                return "!invalid --gpu value '" + gpuOverride + "' — use 'all' or GPU index like '0' or '0,1'";
+            }
+            if (ctxOverride != null && (ctxOverride < 512 || ctxOverride > 2_097_152)) {
+                return "!invalid --ctx value " + ctxOverride + " (must be between 512 and 2097152)";
+            }
+            if (parallelOverride != null && (parallelOverride < 1 || parallelOverride > 64)) {
+                return "!invalid --parallel value " + parallelOverride + " (must be between 1 and 64)";
+            }
+            if (idleMinutesOverride != null && (idleMinutesOverride < 1 || idleMinutesOverride > 1440)) {
+                return "!invalid --idle-minutes value " + idleMinutesOverride + " (must be between 1 and 1440)";
+            }
+            int ctx = ctxOverride != null ? ctxOverride : baseRow.ctx();
+            int parallel = parallelOverride != null ? parallelOverride : baseRow.parallel();
+            Row row = new Row(entryName, baseRow.minGb(), baseRow.hf(), baseRow.revision(),
+                    modelFile.getFileName().toString(), baseRow.sha256(), baseRow.bytes(), ctx, parallel, baseRow.extra());
+
+            Path dir = dir(), cfg = dir.resolve("config.yaml");
+            if (!Files.isRegularFile(cfg)) {
+                String gpus = normalizeGpus(gpuOverride);
+                int idle = idleMinutesOverride != null ? idleMinutesOverride : DEFAULT_IDLE_MINUTES;
+                return installInternal(row, modelFile, entryName, gpus, idle, false, true, setDefault, out);
+            }
+            // Already installed: register/update this model alongside existing entries in config.yaml.
+            String yaml = Files.readString(cfg, StandardCharsets.UTF_8);
+            for (ConfiguredModel cm : parseConfiguredModels(yaml, dir)) {
+                if (cm.name().equalsIgnoreCase(entryName) && !cm.ours()) {
+                    return "!'" + cm.name() + "' belongs to another program and cannot be overwritten";
+                }
+            }
+            Map<String, String> planMap = readPlan(dir);
+            String gpus = (gpuOverride != null && !gpuOverride.isBlank()) ? normalizeGpus(gpuOverride)
+                    : normalizeGpus(planMap.getOrDefault("gpus", "all"));
+            if (gpus == null) gpus = "all";
+            int idle = idleMinutesOverride != null ? idleMinutesOverride
+                    : parseIntOr(planMap.get("idle_minutes"), DEFAULT_IDLE_MINUTES);
+            String existingPrimary = modelOf(yaml);
+            boolean updatingPrimary = entryName.equals(existingPrimary);
+
+            String build = os == Os.linux ? (Files.isRegularFile(dir.resolve("run.sh")) ? buildOf(dir) : gpu().build()) : "";
+            // Only attach to our shut-in network when this model folder is ours (never reuse a foreign folder's subnet).
+            Shut shut = (os == Os.linux && ours(dir)) ? shutOf(planMap) : null;
+            String scriptName = updatingPrimary ? "run.sh" : "run-cz-" + slug(entryName) + ".sh";
+            Path scriptPath = dir.resolve(scriptName);
+            String prevScript = (os == Os.linux && Files.isRegularFile(scriptPath))
+                    ? Files.readString(scriptPath, StandardCharsets.UTF_8) : null;
+            if (os == Os.linux) {
+                String run = buildLinuxRunScript(row, modelFile, gpus, build, shut);
+                Files.writeString(scriptPath, run, StandardCharsets.UTF_8);
+                scriptPath.toFile().setExecutable(true);
+            }
+            String block = buildModelYamlBlock(os, row, modelFile, dir, scriptPath, idle, shut, updatingPrimary, yaml);
+            String updated = stopsWhatStarts(upsertModelBlock(yaml, entryName, block));
+            Files.writeString(cfg, updated, StandardCharsets.UTF_8);
+            restartProxy();
+            if (!answersWithin(15)) {
+                // Roll back config.yaml and run script so a failed reload never leaves the proxy broken.
+                Files.writeString(cfg, yaml, StandardCharsets.UTF_8);
+                if (os == Os.linux) {
+                    if (prevScript != null) {
+                        Files.writeString(scriptPath, prevScript, StandardCharsets.UTF_8);
+                        scriptPath.toFile().setExecutable(true);
+                    } else {
+                        Files.deleteIfExists(scriptPath);
+                    }
+                }
+                restartProxy();
+                return "!reloading the proxy failed after adding " + entryName + "; restored previous config.yaml (" + logHint() + ")";
+            }
+            if (setDefault) {
+                Config.set("CODEZAIKU_DRIVE", URL);
+                Config.set("CODEZAIKU_MODEL", entryName);
+            }
+            out.println("  registered " + entryName + " (" + modelFile.getFileName() + ") on " + URL);
+            return entryName;
+        } catch (Exception e) {
+            return "!" + e.getMessage();
+        }
+    }
+
+    /** Remove an extra CodeZaiku model entry from {@code config.yaml} and reload the proxy; leaves foreign and primary entries safe. */
+    public static String removeModel(String name) {
+        if (name == null || name.isBlank()) return "!specify a model name to remove";
+        Path dir = dir(), cfg = dir.resolve("config.yaml");
+        if (!Files.isRegularFile(cfg)) return "!no local model server config at " + cfg;
+        try {
+            String target = name.strip();
+            String yaml = Files.readString(cfg, StandardCharsets.UTF_8);
+            List<ConfiguredModel> all = parseConfiguredModels(yaml, dir);
+            ConfiguredModel found = null;
+            for (ConfiguredModel cm : all) if (cm.name().equalsIgnoreCase(target)) { found = cm; break; }
+            if (found == null) return "!no configured model named '" + target + "' in " + cfg;
+            if (!found.ours()) return "!'" + found.name() + "' belongs to another program and is left as it is";
+            String primary = modelOf(yaml);
+            if (found.name().equals(primary)) {
+                return "!'" + found.name() + "' is the primary model (run.sh); use `codezaiku model serve uninstall` to remove the server, or add another model alongside it";
+            }
+            String next = removeModelBlock(yaml, found.name());
+            if (next.equals(yaml)) return "!could not locate '" + found.name() + "' in " + cfg;
+            Files.writeString(cfg, next, StandardCharsets.UTF_8);
+            Path script = dir.resolve("run-cz-" + slug(found.name()) + ".sh");
+            Files.deleteIfExists(script);
+            restartProxy();
+            answersWithin(15);
+            return "removed " + found.name() + " from " + URL + " (the .gguf file in " + modelsDir() + " stays)";
+        } catch (Exception e) {
+            return "!" + e.getMessage();
+        }
+    }
+
+    private static int parseIntOr(String s, int fallback) {
+        if (s == null || s.isBlank()) return fallback;
+        try { return Integer.parseInt(s.strip()); } catch (NumberFormatException e) { return fallback; }
+    }
+
+    private static String buildLinuxRunScript(Row row, Path modelFile, String gpus, String build, Shut shut) {
+        String image = imageOf(build);
+        String devices = switch (build) {
+            case "rocm" -> "--device /dev/kfd --device /dev/dri --group-add video" + (gpus.equals("all") ? "" : " -e HIP_VISIBLE_DEVICES=" + gpus);
+            case "vulkan" -> "--device /dev/dri --group-add video" + (gpus.equals("all") ? "" : " -e GGML_VK_VISIBLE_DEVICES=" + gpus);
+            default -> "--gpus " + (gpus.equals("all") ? "all" : "'\"device=" + gpus + "\"'");
+        };
+        String mountDir = quoteIfSpaces(modelFile.getParent().toString());
+        String modelArg = quoteIfSpaces("/m/" + modelFile.getFileName());
+        String netFlags = shut == null ? " -p 127.0.0.1:$1:8080 " : shut.flags(shut.modelAt()) + " ";
+        String shutHead = shut == null ? "" : shut.said(shut.modelAt() + ":8080");
+        return "#!/bin/sh\n"
+                + "# " + row.name() + " in llama.cpp, started by llama-swap on demand; $1 is the port it assigned. The flags are the measured ones.\n"
+                + shutHead
+                + "exec docker run --rm --name " + CONTAINER + " " + devices
+                + netFlags + "-v " + mountDir + ":/m ghcr.io/ggml-org/llama.cpp:" + image + " \\\n"
+                + "  -m " + modelArg + " --host 0.0.0.0 --port 8080 --jinja -c " + row.ctx() + " --parallel " + row.parallel() + " -ngl 99 --flash-attn on"
+                + (row.extra().isEmpty() ? "" : " \\\n  " + row.extra()) + "\n";
+    }
+
+    private static String buildModelYamlBlock(Os os, Row row, Path modelFile, Path dir, Path linuxScript,
+                                              int idleMinutes, Shut shut, boolean includeLocalAlias, String existingYaml) {
+        String cmd = switch (os) {
+            case linux -> quoteIfSpaces(linuxScript.toString()) + (shut == null ? " ${PORT}" : "");
+            case macos -> quoteIfSpaces(dir.resolve("llama").resolve("llama-server").toString()) + " " + serverArgs(row, modelFile, os);
+            case windows -> quoteIfSpaces(dir.resolve("llama").resolve("llama-server.exe").toString()) + " " + serverArgs(row, modelFile, os);
+        };
+        String proxy = (os == Os.linux && shut != null) ? "http://" + shut.modelAt() + ":8080" : "http://127.0.0.1:${PORT}";
+        List<String> aliases = new ArrayList<>();
+        if (includeLocalAlias) aliases.add("local-model");
+        String fn = modelFile.getFileName().toString();
+        String existingWithoutSelf = existingYaml == null ? "" : removeModelBlock(existingYaml, row.name());
+        if (!existingWithoutSelf.contains("\"" + fn + "\"")) aliases.add(fn);
+        if (!existingWithoutSelf.contains("\"/m/" + fn + "\"")) aliases.add("/m/" + fn);
+        StringBuilder b = new StringBuilder();
+        b.append("  \"").append(row.name()).append("\":\n");
+        b.append("    cmd: ").append(cmd).append('\n');
+        if (os == Os.linux) b.append("    cmdStop: docker stop ").append(CONTAINER).append('\n');
+        b.append("    proxy: ").append(proxy).append('\n');
+        b.append("    ttl: ").append(idleMinutes * 60).append('\n');
+        if (!aliases.isEmpty()) {
+            b.append("    aliases: [");
+            for (int i = 0; i < aliases.size(); i++) {
+                if (i > 0) b.append(", ");
+                b.append('"').append(aliases.get(i)).append('"');
+            }
+            b.append("]\n");
+        }
+        return b.toString();
+    }
+
+    /** Insert or replace a {@code "name":} entry strictly inside {@code models:} while preserving all other entries and {@code groups:}. */
+    static String upsertModelBlock(String yaml, String name, String block) {
+        int[] span = modelsSectionSpan(yaml);
+        if (span == null) {
+            return (yaml.endsWith("\n") ? yaml : yaml + "\n") + "models:\n" + block;
+        }
+        String modelsBody = yaml.substring(span[0], span[1]);
+        Matcher existing = Pattern.compile("(?m)^  \"" + Pattern.quote(name) + "\":[ \\t]*\\R").matcher(modelsBody);
+        if (existing.find()) {
+            int start = span[0] + existing.start();
+            int end = span[0] + blockEnd(modelsBody, existing.end());
+            return yaml.substring(0, start) + block + yaml.substring(end);
+        }
+        String head = yaml.substring(0, span[1]);
+        if (!head.isEmpty() && !head.endsWith("\n")) head += "\n";
+        return head + block + yaml.substring(span[1]);
+    }
+
+    /** Remove a {@code "name":} entry strictly inside {@code models:}, leaving surrounding entries and {@code groups:} intact. */
+    static String removeModelBlock(String yaml, String name) {
+        int[] span = modelsSectionSpan(yaml);
+        if (span == null) return yaml;
+        String modelsBody = yaml.substring(span[0], span[1]);
+        Matcher existing = Pattern.compile("(?m)^  \"" + Pattern.quote(name) + "\":[ \\t]*\\R").matcher(modelsBody);
+        if (!existing.find()) return yaml;
+        int start = span[0] + existing.start();
+        int end = span[0] + blockEnd(modelsBody, existing.end());
+        return yaml.substring(0, start) + yaml.substring(end);
+    }
+
+    /** Human- and tool-readable catalog of local proxy models, on-disk GGUFs, and curated downloadable rows. */
+    public static String modelsSummary() {
+        StringBuilder b = new StringBuilder();
+        double gb = budgetGb();
+        boolean up = health.test(URL);
+        b.append("local model server (").append(URL).append("): ")
+         .append(up ? "running" : Files.isRegularFile(dir().resolve("config.yaml")) ? "installed, not answering" : "not installed")
+         .append(" · backend: ").append(backend())
+         .append(gb > 0 ? String.format(Locale.ROOT, " · memory budget: %.0f GB", gb) : "")
+         .append('\n');
+        List<ConfiguredModel> cfg = configuredModels();
+        if (!cfg.isEmpty()) {
+            b.append("configured in llama-swap:\n");
+            for (ConfiguredModel cm : cfg) {
+                b.append("  - ").append(cm.name()).append(cm.ours() ? "" : " (managed by another program)").append('\n');
+            }
+        }
+        if (up) {
+            String running = loaded.apply(URL);
+            if (!running.isEmpty()) {
+                List<String> upNames = new ArrayList<>();
+                Matcher m = Pattern.compile("\"model\"\\s*:\\s*\"([^\"]+)\"").matcher(running);
+                while (m.find()) if (!upNames.contains(m.group(1))) upNames.add(m.group(1));
+                b.append("loaded right now: ").append(upNames.isEmpty() ? "none (memory free)" : String.join(", ", upNames)).append('\n');
+            }
+        }
+        List<LocalFile> files = localGgufFiles();
+        if (!files.isEmpty()) {
+            b.append("local .gguf files in ").append(modelsDir()).append(":\n");
+            for (LocalFile f : files) {
+                b.append(String.format(Locale.ROOT, "  - %s (%.1f GB)%s%n",
+                        f.path(), f.bytes() / 1e9, f.knownRow() == null ? "" : "  [curated: " + f.knownRow() + "]"));
+            }
+        }
+        b.append("curated downloadable rows (pinned SHA-256):\n");
+        for (Row r : ROWS) {
+            boolean have = Files.isRegularFile(modelsDir().resolve(r.file()));
+            boolean fits = gb >= r.minGb();
+            b.append(String.format(Locale.ROOT, "  - %-14s min %2d GB · ~%.1f GB · %s · %s%n",
+                    r.name(), r.minGb(), r.bytes() / 1e9,
+                    have ? "downloaded" : "needs download",
+                    gb <= 0 ? "memory unknown" : (fits ? "fits" : "exceeds " + (int) gb + " GB budget")));
+        }
+        return b.toString();
+    }
+
+    private static String installInternal(Row explicitRow, Path file, String alias, String gpus, int idleMinutes,
+                                          boolean share, boolean own, boolean setDefault, PrintStream out) {
         try {
             if (health.test(URL)) {
                 // this program's own install on Linux, set up the other way than the one wanted now: it changes over, proven or stepped back
                 String over = changeOver(out);
                 if (over.isEmpty()) out.println("  a model proxy already answers at " + URL + "; using it");
-                Config.set("CODEZAIKU_DRIVE", URL);
+                if (setDefault) Config.set("CODEZAIKU_DRIVE", URL);
                 return over.isEmpty() ? "local-model" : over;
             }
-            Shared there = own || file != null ? null : shared();
+            Shared there = own || file != null || explicitRow != null ? null : shared();
             if (there != null) return useShared(there, out);
             String why = unsupported();
             if (why != null) return "!" + why;
-            Row row = rowFor(budgetGb());
+            Row row = explicitRow != null ? explicitRow : rowFor(budgetGb());
             Path modelFile;
+            String safeGpus = normalizeGpus(gpus);
+            if (safeGpus == null) return "!invalid --gpu value '" + gpus + "' — use 'all' or GPU index like '0' or '0,1'";
+            gpus = safeGpus;
             if (file != null) {
                 if (!Files.isRegularFile(file)) return "!no such file: " + file;
                 modelFile = file.toAbsolutePath();
-                row = new Row(stem(file.getFileName().toString()), 0, "", "", file.getFileName().toString(), "", 0, row.ctx(), row.parallel(), "");
+                if (!safeModelPath(modelFile)) return "!invalid model path: " + modelFile;
+                if (explicitRow == null) {
+                    String modelName = (alias != null && !alias.isBlank()) ? slug(alias) : stem(file.getFileName().toString());
+                    row = new Row(modelName, 0, "", "", file.getFileName().toString(), "", 0, row.ctx(), row.parallel(), "");
+                }
             } else {
                 Files.createDirectories(modelsDir());
                 modelFile = modelsDir().resolve(row.file());
@@ -1220,9 +1801,11 @@ public final class ModelServer {
                 Proof proof = proveOrStepBack(row.name(), build, dir, earlierFiles, out);
                 rewriteNet(dir, proof.failed() == null ? shutProperties(shut, true, proof.names()) : openProperties("unproven", proof.failed()));
             }
-            Config.set("CODEZAIKU_DRIVE", URL);
-            Config.set("CODEZAIKU_MODEL", row.name());
-            out.println("  the model comes up at " + URL + " when something asks (" + backend() + "), and goes away after " + idleMinutes + " idle minutes; the drive is set to it");
+            if (setDefault) {
+                Config.set("CODEZAIKU_DRIVE", URL);
+                Config.set("CODEZAIKU_MODEL", row.name());
+            }
+            out.println("  the model comes up at " + URL + " when something asks (" + backend() + "), and goes away after " + idleMinutes + " idle minutes" + (setDefault ? "; the drive is set to it" : ""));
             return row.name();
         } catch (Exception e) {
             return "!" + e.getMessage();
@@ -1436,6 +2019,11 @@ public final class ModelServer {
             name = m.find() ? m.group(1) : "?";
             Matcher t = Pattern.compile("ttl:\\s*(\\d+)").matcher(y);
             b.append("  model: ").append(name).append(" on ").append(backend()).append(t.find() ? ", stops after " + (Integer.parseInt(t.group(1)) / 60) + " idle minutes" : "").append('\n');
+            List<String> extras = new ArrayList<>();
+            for (ConfiguredModel cm : parseConfiguredModels(y, dir())) {
+                if (cm.ours() && !cm.name().equals(name)) extras.add(cm.name());
+            }
+            if (!extras.isEmpty()) b.append("  extra models: ").append(String.join(", ", extras)).append('\n');
         } catch (IOException e) { b.append("  config unreadable: ").append(e.getMessage()).append('\n'); }
         b.append("  network: ").append(wayOutSaid()).append('\n');
         boolean up = health.test(URL);
@@ -1463,9 +2051,13 @@ public final class ModelServer {
     static final List<String> OWN_FILES = List.of("config.yaml", "run.sh", "plan.properties", "previous", "llama-swap", "llama-swap.exe",
             "LICENSE.md", "README.md", "start.ps1", "llama-swap.log", "llama-swap.err");
 
-    /** Whether a name in the folder is one this program made: one of {@link #OWN_FILES}, a download of its own (an archive, a part), or its llama.cpp folder. */
+    /** Whether a name in the folder is one this program made: one of {@link #OWN_FILES}, an extra model start script ({@code run-cz-*.sh}), a download of its own (an archive, a part), or its llama.cpp folder. */
     static boolean ownName(String name) {
-        return OWN_FILES.contains(name) || name.equals("llama") || name.endsWith(".part") || name.startsWith("llama-swap_" + SWAP_VERSION + "_") || name.startsWith("llama-" + LLAMA_BUILD + "-bin-");
+        return OWN_FILES.contains(name)
+                || (name.startsWith("run-cz-") && name.endsWith(".sh") && name.length() > 10)
+                || name.equals("llama") || name.endsWith(".part")
+                || name.startsWith("llama-swap_" + SWAP_VERSION + "_")
+                || name.startsWith("llama-" + LLAMA_BUILD + "-bin-");
     }
 
     /** The names in the folder this program did not make, sorted; empty when there are none or no folder. */
@@ -1574,14 +2166,18 @@ public final class ModelServer {
         switch (op) {
             case "install" -> {
                 Path file = null; String gpus = "all"; int idle = DEFAULT_IDLE_MINUTES; boolean share = false, own = false;
+                String usage = "usage: codezaiku model serve install [--own] [--file <gguf>] [--gpu <index>] [--idle-minutes N] [--share]";
                 for (int i = from + 1; i < a.length; i++) {
                     switch (a[i]) {
-                        case "--file" -> file = Path.of(a[++i]);
-                        case "--gpu" -> gpus = a[++i];
-                        case "--idle-minutes" -> idle = Integer.parseInt(a[++i]);
+                        case "--file" -> { if (i + 1 >= a.length) { out.println(usage); return 2; } file = Path.of(a[++i]); }
+                        case "--gpu" -> { if (i + 1 >= a.length) { out.println(usage); return 2; } gpus = a[++i]; }
+                        case "--idle-minutes" -> {
+                            if (i + 1 >= a.length) { out.println(usage); return 2; }
+                            try { idle = Integer.parseInt(a[++i]); } catch (NumberFormatException e) { out.println(usage); return 2; }
+                        }
                         case "--share" -> share = true;
                         case "--own" -> own = true;
-                        default -> { out.println("usage: codezaiku model serve install [--own] [--file <gguf>] [--gpu <index>] [--idle-minutes N] [--share]"); return 2; }
+                        default -> { out.println(usage); return 2; }
                     }
                 }
                 String r = install(file, gpus, idle, share, own, out);
@@ -1589,11 +2185,49 @@ public final class ModelServer {
                 out.println("  serving " + r + " at " + Config.get("CODEZAIKU_DRIVE"));
                 return 0;
             }
+            case "add" -> {
+                String usage = "usage: codezaiku model serve add <row|gguf-path> [--name <alias>] [--ctx N] [--parallel N] [--gpu <index>] [--idle-minutes N]";
+                if (a.length <= from + 1) {
+                    out.println(usage);
+                    return 2;
+                }
+                String target = a[from + 1], alias = null, gpu = null;
+                Integer ctx = null, parallel = null, idle = null;
+                for (int i = from + 2; i < a.length; i++) {
+                    switch (a[i]) {
+                        case "--name" -> { if (i + 1 >= a.length) { out.println(usage); return 2; } alias = a[++i]; }
+                        case "--ctx" -> {
+                            if (i + 1 >= a.length) { out.println(usage); return 2; }
+                            try { ctx = Integer.parseInt(a[++i]); } catch (NumberFormatException e) { out.println(usage); return 2; }
+                        }
+                        case "--parallel" -> {
+                            if (i + 1 >= a.length) { out.println(usage); return 2; }
+                            try { parallel = Integer.parseInt(a[++i]); } catch (NumberFormatException e) { out.println(usage); return 2; }
+                        }
+                        case "--gpu" -> { if (i + 1 >= a.length) { out.println(usage); return 2; } gpu = a[++i]; }
+                        case "--idle-minutes" -> {
+                            if (i + 1 >= a.length) { out.println(usage); return 2; }
+                            try { idle = Integer.parseInt(a[++i]); } catch (NumberFormatException e) { out.println(usage); return 2; }
+                        }
+                        default -> { out.println(usage); return 2; }
+                    }
+                }
+                String r = addModel(target, alias, ctx, parallel, gpu, idle, false, out);
+                if (r.startsWith("!")) { out.println("  not added: " + r.substring(1)); return 1; }
+                return 0;
+            }
+            case "models" -> { out.print(modelsSummary()); return 0; }
+            case "remove" -> {
+                if (a.length <= from + 1) { out.println("usage: codezaiku model serve remove <name>"); return 2; }
+                String r = removeModel(a[from + 1]);
+                out.println("  " + (r.startsWith("!") ? r.substring(1) : r));
+                return r.startsWith("!") ? 1 : 0;
+            }
             case "status" -> { out.print(status()); return 0; }
             case "stop" -> { String r = stop(); out.println("  " + (r.startsWith("!") ? r.substring(1) : r)); return r.startsWith("!") ? 1 : 0; }
             case "uninstall" -> { String r = uninstall(a.length > from + 1 && a[from + 1].equals("--force")); out.println("  " + (r.startsWith("!") ? r.substring(1) : r)); return r.startsWith("!") ? 1 : 0; }
             case "check" -> { return check(out); }
-            default -> { out.println("usage: codezaiku model serve install|status|stop|uninstall [--force]|check"); return 2; }
+            default -> { out.println("usage: codezaiku model serve install|add|models|remove|status|stop|uninstall [--force]|check"); return 2; }
         }
     }
 }
