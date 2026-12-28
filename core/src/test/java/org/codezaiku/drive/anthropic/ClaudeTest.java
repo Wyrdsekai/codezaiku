@@ -200,4 +200,27 @@ class ClaudeTest {
         assertThrows(Claude.Refused.class, () -> d.chat("claude-gate-x", ask("claude-gate-x"), Duration.ofSeconds(5), null, null));
         assertEquals(0, broke.generatedNothingCount(), "a connection that broke: nothing says it reached no server");
     }
+
+    @Test
+    void abortStopsRetryLoopAndResumeAfterAbortAllowsNextCall() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        Claude[] holder = new Claude[1];
+        Claude c = new Claude("https://api.anthropic.com", () -> "k", (method, uri, headers, body, idle, onLine) -> {
+            if (method.equals("GET")) return new Claude.Answer(200, LISTING);
+            if (calls.incrementAndGet() == 1) {
+                holder[0].abort();
+                return new Claude.Answer(529, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
+            }
+            return stream(onLine, HELLO);
+        }, ms -> fail("aborted call must not sleep or retry"));
+        holder[0] = c;
+
+        assertThrows(Claude.Refused.class, () -> c.chat("claude-abort-1", ask("claude-abort-1"), Duration.ofSeconds(5), null, null));
+        assertEquals(1, calls.get());
+
+        c.resumeAfterAbort();
+        assertEquals("hello", c.chat("claude-abort-1", ask("claude-abort-1"), Duration.ofSeconds(5), null, null)
+                .path("choices").get(0).path("message").path("content").asText());
+        assertEquals(2, calls.get());
+    }
 }

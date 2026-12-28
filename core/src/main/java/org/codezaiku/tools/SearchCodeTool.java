@@ -121,7 +121,8 @@ public final class SearchCodeTool implements Tool {
                     "--", pattern, target.toString()));
         } else {
             cmd.addAll(List.of("grep", "-rnE", "--exclude-dir=.git", "--exclude-dir=build",
-                    "--exclude-dir=node_modules", "--exclude-dir=.codezaiku",
+                    "--exclude-dir=node_modules", "--exclude-dir=.codezaiku", "--exclude-dir=.codeplane",
+                    "--exclude-dir=.ssh", "--exclude-dir=.aws", "--exclude-dir=.gnupg",
                     "--", pattern, target.toString()));
         }
         Process proc = Sandbox.in(scope.root()).fixed().command(cmd)

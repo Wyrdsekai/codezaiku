@@ -5,24 +5,28 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.drive.SendGate;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.LinkedHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.regex.Matcher;
@@ -46,7 +50,19 @@ public final class Bedrock {
     }
 
     /** One exchange with AWS, so that the tests can stand in for it. */
-    public interface Transport { Answer send(String method, URI uri, Map<String, String> headers, byte[] body, Duration timeout) throws Exception; }
+    public interface Transport {
+        Answer send(String method, URI uri, Map<String, String> headers, byte[] body, Duration timeout) throws Exception;
+
+        /** Streaming exchange: on a 2xx answer, decodes AWS EventStream frames and hands each to {@code onFrame}. */
+        default Answer sendStream(String method, URI uri, Map<String, String> headers, byte[] body, Duration timeout, Consumer<EventStream.Frame> onFrame) throws Exception {
+            Answer a = send(method, uri, headers, body, timeout);
+            if (a.status() / 100 == 2 && a.body() != null && !a.body().isEmpty()) {
+                EventStream.readAll(new ByteArrayInputStream(a.body().getBytes(StandardCharsets.ISO_8859_1)), onFrame);
+                return new Answer(a.status(), "");
+            }
+            return a;
+        }
+    }
     public record Answer(int status, String body) { }
 
     /** What went wrong, in words for the person: what AWS said, and what usually puts it right. */
@@ -55,19 +71,11 @@ public final class Bedrock {
         public Refused(int status, String message) { super(message); this.status = status; }
     }
 
+    /** Internal signal when IAM denies bedrock:InvokeModelWithResponseStream so chat() falls back once to /converse. */
+    private static final class StreamDenied extends RuntimeException { }
+
     private static final ObjectMapper J = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
-    private static final Transport REAL = (method, uri, headers, body, timeout) -> {
-        HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(timeout);
-        headers.forEach(b::header);
-        b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
-        boolean[] answered = new boolean[1];
-        long t0 = System.nanoTime();
-        HttpResponse<String> r;
-        try { r = HTTP.send(b.build(), info -> { answered[0] = true; return HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8); }); }
-        catch (IOException e) { throw answered[0] ? e : SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000); }
-        return new Answer(r.statusCode(), r.body());
-    };
 
     private final Settings settings;
     private final Transport transport;
@@ -75,14 +83,90 @@ public final class Bedrock {
     private final LongConsumer pause;
     /** What each request of a reply passes as it is sent: the run's ceiling, when the drive has one. */
     private volatile SendGate gate = SendGate.OPEN;
+    /** The EventStream currently being read, closed by {@link #abort} because blocking reads ignore thread interrupts. */
+    private volatile InputStream activeStream;
+    /** Set by {@link #abort} so calls racing headers or sleeping between retries stop immediately. */
+    private volatile boolean aborted;
+    /** Remembered when the caller's IAM policy allows InvokeModel but denies InvokeModelWithResponseStream. */
+    private volatile boolean streamDenied;
 
     /** Every request of a reply passes {@code g} as it is about to be sent, and tells it when an answer says nothing was generated. */
     public Bedrock gate(SendGate g) { this.gate = g == null ? SendGate.OPEN : g; return this; }
 
-    public Bedrock(Settings settings) { this(settings, REAL, AwsCredentials::get, ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }); }
+    /** Closes any EventStream in flight so user cancel stops the call immediately rather than waiting for the idle timeout. */
+    public void abort() {
+        aborted = true;
+        InputStream s = activeStream;
+        if (s != null) { try { s.close(); } catch (IOException ignored) { } }
+    }
+
+    /** Clears the abort flag once a cancelled call has unwound so the next call may proceed. */
+    public void resumeAfterAbort() { aborted = false; }
+
+    public Bedrock(Settings settings) { this(settings, null, AwsCredentials::get, ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }); }
 
     Bedrock(Settings settings, Transport transport, Function<String, AwsCredentials.Keys> credentials, LongConsumer pause) {
-        this.settings = settings; this.transport = transport; this.credentials = credentials; this.pause = pause;
+        this.settings = settings;
+        this.transport = transport == null ? realTransport() : transport;
+        this.credentials = credentials;
+        this.pause = pause;
+    }
+
+    private Transport realTransport() {
+        return new Transport() {
+            @Override public Answer send(String method, URI uri, Map<String, String> headers, byte[] body, Duration timeout) throws Exception {
+                if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
+                HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(timeout);
+                headers.forEach(b::header);
+                b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
+                boolean[] answered = new boolean[1];
+                long t0 = System.nanoTime();
+                HttpResponse<String> r;
+                try { r = HTTP.send(b.build(), info -> { answered[0] = true; return HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8); }); }
+                catch (IOException e) { throw answered[0] ? e : SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000); }
+                return new Answer(r.statusCode(), r.body());
+            }
+
+            @Override public Answer sendStream(String method, URI uri, Map<String, String> headers, byte[] body, Duration timeout, Consumer<EventStream.Frame> onFrame) throws Exception {
+                if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
+                HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(timeout);
+                headers.forEach(b::header);
+                b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
+                long t0 = System.nanoTime();
+                HttpResponse<InputStream> r;
+                try { r = HTTP.send(b.build(), HttpResponse.BodyHandlers.ofInputStream()); }
+                catch (IOException e) { throw SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000); }
+                InputStream in = r.body();
+                if (r.statusCode() / 100 != 2) {
+                    try (in) { return new Answer(r.statusCode(), new String(in.readAllBytes(), StandardCharsets.UTF_8)); }
+                }
+                // HttpRequest.timeout ends once response headers arrive; without an idle watchdog a stalled EventStream blocks forever.
+                AtomicLong lastFrame = new AtomicLong(System.nanoTime());
+                AtomicBoolean over = new AtomicBoolean(false);
+                Thread watchdog = new Thread(() -> {
+                    while (!over.get()) {
+                        try { Thread.sleep(Math.min(1000L, Math.max(50L, timeout.toMillis() / 4))); } catch (InterruptedException e) { return; }
+                        if (!over.get() && System.nanoTime() - lastFrame.get() > timeout.toNanos()) { try { in.close(); } catch (IOException ignored) { } return; }
+                    }
+                }, "bedrock-stream-watchdog");
+                watchdog.setDaemon(true);
+                activeStream = in;
+                if (aborted) {
+                    activeStream = null;
+                    try { in.close(); } catch (IOException ignored) { }
+                    throw new IOException("aborted");
+                }
+                watchdog.start();
+                try (in) {
+                    EventStream.readAll(in, frame -> { lastFrame.set(System.nanoTime()); onFrame.accept(frame); });
+                } finally {
+                    activeStream = null;
+                    over.set(true);
+                    watchdog.interrupt();
+                }
+                return new Answer(r.statusCode(), "");
+            }
+        };
     }
 
     /** Whether the drive setting means Bedrock: {@code bedrock}, {@code bedrock:<region>}, or the address of a bedrock-runtime endpoint. */
@@ -112,11 +196,27 @@ public final class Bedrock {
 
     /** A chat-completions request in, a chat completion out. */
     public ObjectNode chat(String model, JsonNode chatCompletionsBody, Duration timeout) {
+        return chat(model, chatCompletionsBody, timeout, null, null);
+    }
+
+    /** A chat-completions request in, a chat completion out; uses ConverseStream when either callback is non-null unless streaming is denied by IAM. */
+    public ObjectNode chat(String model, JsonNode chatCompletionsBody, Duration timeout, Consumer<String> onText, Consumer<String> onThinking) {
         ObjectNode request = Converse.request(chatCompletionsBody);
         // a model that was found to write fewer tokens than it was asked for is asked for that many from then on
         Integer most = MOST_OUTPUT.get(model);
         if (most != null && request.path("inferenceConfig").path("maxTokens").asInt(0) > most) ((ObjectNode) request.path("inferenceConfig")).put("maxTokens", most);
         dump(request);
+        if ((onText != null || onThinking != null) && !streamDenied) {
+            try {
+                return chatStream(model, request, timeout, onText, onThinking);
+            } catch (StreamDenied ignored) {
+                streamDenied = true;
+            }
+        }
+        return chatPlain(model, request, timeout);
+    }
+
+    private ObjectNode chatPlain(String model, ObjectNode request, Duration timeout) {
         URI uri = URI.create("https://" + settings.runtimeHost() + "/model/" + SigV4.encode(model) + "/converse");
         Answer a = null;
         for (int adjusted = 0; a == null; adjusted++) {
@@ -127,12 +227,76 @@ public final class Bedrock {
                 // some models on Bedrock take tools but no choice among them: ask again and let the model choose
                 if (adjusted < 2 && r.status == 400 && request.path("toolConfig").has("toolChoice") && said.contains("toolchoice")) request = Converse.withoutToolChoice(request);
                 // each model writes so many tokens at most, and Bedrock refuses a request for more instead of giving what it can
-                else if (adjusted < 2 && r.status == 400 && said.contains("maximum tokens") && limit.find()) { int n = Integer.parseInt(limit.group(1)); MOST_OUTPUT.put(model, n); ((ObjectNode) request.with("inferenceConfig")).put("maxTokens", n); }
+                else if (adjusted < 2 && r.status == 400 && said.contains("maximum tokens") && limit.find()) { int n = Integer.parseInt(limit.group(1)); MOST_OUTPUT.put(model, n); request.withObject("inferenceConfig").put("maxTokens", n); }
                 else throw r;
             }
         }
         try { return Converse.response(J.readTree(a.body()), model); }
         catch (Exception e) { throw new Refused(a.status(), "Bedrock answered something that is not a reply: " + a.body().substring(0, Math.min(300, a.body().length()))); }
+    }
+
+    private ObjectNode chatStream(String model, ObjectNode request, Duration timeout, Consumer<String> onText, Consumer<String> onThinking) {
+        URI uri = URI.create("https://" + settings.runtimeHost() + "/model/" + SigV4.encode(model) + "/converse-stream");
+        for (int adjusted = 0; ; adjusted++) {
+            try {
+                return callStream(uri, request.toString(), model, timeout, gate, onText, onThinking);
+            } catch (Refused r) {
+                String said = r.getMessage().toLowerCase(Locale.ROOT);
+                Matcher limit = Pattern.compile("model limit of (\\d+)").matcher(said);
+                if (adjusted < 2 && r.status == 400 && request.path("toolConfig").has("toolChoice") && said.contains("toolchoice")) request = Converse.withoutToolChoice(request);
+                else if (adjusted < 2 && r.status == 400 && said.contains("maximum tokens") && limit.find()) { int n = Integer.parseInt(limit.group(1)); MOST_OUTPUT.put(model, n); request.withObject("inferenceConfig").put("maxTokens", n); }
+                else throw r;
+            }
+        }
+    }
+
+    private ObjectNode callStream(URI uri, String body, String model, Duration timeout, SendGate gate, Consumer<String> onText, Consumer<String> onThinking) {
+        boolean refetched = false;
+        for (int attempt = 1; ; attempt++) {
+            if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "Bedrock call was aborted.");
+            AwsCredentials.Keys keys = credentials.apply(settings.profile());
+            byte[] bytes = gate.sending(body).getBytes(StandardCharsets.UTF_8);   // the request as it goes, held to the run's ceiling
+            Map<String, String> headers = new LinkedHashMap<>(SigV4.sign("POST", uri, "application/json", bytes, settings.region(), "bedrock", keys, Instant.now()));
+            headers.put("content-type", "application/json");
+            Converse.Reply reply = new Converse.Reply(onText, onThinking);
+            Answer a;
+            try {
+                if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
+                a = transport.sendStream("POST", uri, headers, bytes, timeout, reply::frame);
+            }
+            catch (Exception e) {
+                if (!reply.started() && SendGate.neverReached(e)) gate.generatedNothing();   // it reached no server: it costs nothing
+                if (reply.started()) throw new Refused(0, "Bedrock stopped in the middle of a reply: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                throw new Refused(0, "Bedrock in " + settings.region() + " could not be reached: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            }
+            if (a.status() / 100 != 2) {
+                if (!reply.started()) gate.generatedNothing();   // an error status: nothing was generated, and nothing is counted for it
+                String said = message(a.body()), kind = (a.body() + " " + said).toLowerCase(Locale.ROOT);
+                boolean staleKeys = a.status() == 403 && (kind.contains("expired") || kind.contains("security token") || kind.contains("invalidclienttokenid") || kind.contains("unrecognizedclient"));
+                if (staleKeys && !refetched && !aborted && !Thread.currentThread().isInterrupted()) { AwsCredentials.forget(settings.profile()); refetched = true; continue; }
+                if (a.status() == 403 && kind.contains("invokemodelwithresponsestream")) throw new StreamDenied();
+                boolean busy = a.status() == 429 || a.status() == 503 || kind.contains("throttl") || kind.contains("modelnotready") || kind.contains("serviceunavailable");
+                if (busy && !aborted && !Thread.currentThread().isInterrupted() && attempt < 5) { pause.accept(1500L * attempt * attempt); continue; }
+                throw new Refused(a.status(), explain(a.status(), said, kind));
+            }
+            if (reply.error() != null) {
+                // Retrying after output started would duplicate text already shown and hide tokens already billed.
+                if (!reply.started()) {
+                    gate.generatedNothing();
+                    String kind = ((reply.errorType() == null ? "" : reply.errorType()) + " " + reply.error()).toLowerCase(Locale.ROOT);
+                    boolean busy = kind.contains("throttl") || kind.contains("modelnotready") || kind.contains("serviceunavailable") || kind.contains("internalserver");
+                    if (busy && !aborted && !Thread.currentThread().isInterrupted() && attempt < 5) { pause.accept(1500L * attempt * attempt); continue; }
+                    int status = kind.contains("validation") ? 400 : (kind.contains("accessdenied") ? 403 : a.status());
+                    throw new Refused(status, explain(status, reply.error(), kind));
+                }
+                throw new Refused(a.status(), "Bedrock stopped the reply. AWS said: " + reply.error());
+            }
+            if (!reply.complete()) {
+                if (!reply.started()) gate.generatedNothing();
+                throw new Refused(a.status(), "Bedrock's reply ended before it was complete.");
+            }
+            return reply.toChatCompletion(model);
+        }
     }
 
     private static final Map<String, Integer> MOST_OUTPUT = new ConcurrentHashMap<>();
@@ -214,12 +378,16 @@ public final class Bedrock {
     Answer call(String method, URI uri, String body, Duration timeout, SendGate gate) {
         boolean refetched = false;
         for (int attempt = 1; ; attempt++) {
+            if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "Bedrock call was aborted.");
             AwsCredentials.Keys keys = credentials.apply(settings.profile());
             byte[] bytes = body == null ? null : gate.sending(body).getBytes(StandardCharsets.UTF_8);   // the request as it goes, held to the run's ceiling
             Map<String, String> headers = new LinkedHashMap<>(SigV4.sign(method, uri, bytes == null ? null : "application/json", bytes, settings.region(), "bedrock", keys, Instant.now()));
             if (bytes != null) headers.put("content-type", "application/json");
             Answer a;
-            try { a = transport.send(method, uri, headers, bytes, timeout); }
+            try {
+                if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
+                a = transport.send(method, uri, headers, bytes, timeout);
+            }
             catch (Exception e) {
                 if (bytes != null && SendGate.neverReached(e)) gate.generatedNothing();   // it reached no server: it costs nothing
                 throw new Refused(0, "Bedrock in " + settings.region() + " could not be reached: " + e.getMessage());
@@ -228,9 +396,9 @@ public final class Bedrock {
             gate.generatedNothing();   // an error status: nothing was generated, and nothing is counted for it
             String said = message(a.body()), kind = (a.body() + " " + said).toLowerCase(Locale.ROOT);
             boolean staleKeys = a.status() == 403 && (kind.contains("expired") || kind.contains("security token") || kind.contains("invalidclienttokenid") || kind.contains("unrecognizedclient"));
-            if (staleKeys && !refetched) { AwsCredentials.forget(settings.profile()); refetched = true; continue; }
+            if (staleKeys && !refetched && !aborted && !Thread.currentThread().isInterrupted()) { AwsCredentials.forget(settings.profile()); refetched = true; continue; }
             boolean busy = a.status() == 429 || a.status() == 503 || kind.contains("throttl") || kind.contains("modelnotready") || kind.contains("serviceunavailable");
-            if (busy && attempt < 5) { pause.accept(1500L * attempt * attempt); continue; }
+            if (busy && !aborted && !Thread.currentThread().isInterrupted() && attempt < 5) { pause.accept(1500L * attempt * attempt); continue; }
             throw new Refused(a.status(), explain(a.status(), said, kind));
         }
     }

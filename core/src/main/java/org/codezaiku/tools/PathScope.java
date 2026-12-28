@@ -24,6 +24,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Resolves model-supplied relative paths inside the project root; refuses escapes.
@@ -45,6 +46,8 @@ import java.util.TreeSet;
  */
 public final class PathScope {
     private final Path root;
+    private final List<Path> extraRoots = new CopyOnWriteArrayList<>();
+    private volatile boolean fullAccess;
 
     // System-directory prefixes that mark an ABSOLUTE path as a real filesystem location the model
     // confused for a project path — NOT a root-relative path. The old code stripped the leading slash
@@ -176,16 +179,58 @@ public final class PathScope {
      */
     private Path confine(Path candidate, String asWritten) {
         Path real = realOf(candidate.toAbsolutePath().normalize());
-        if (!real.startsWith(root)) {
-            throw new IllegalArgumentException("'" + asWritten + "' resolves to " + real + ", which is OUTSIDE "
-                    + "the project root " + root + " — a symlink or parent reference leaves the project. Write "
-                    + "to a path relative to the project root instead (e.g. 'app/main.py').");
+        if (real.startsWith(root) || startsWithAny(real, extraRoots) || fullAccess) {
+            return real;
         }
-        return real;
+        throw new IllegalArgumentException("'" + asWritten + "' resolves to " + real + ", which is OUTSIDE "
+                + "the project root " + root + " — a symlink or parent reference leaves the project. Write "
+                + "to a path relative to the project root instead (e.g. 'app/main.py').");
+    }
+
+    private static boolean startsWithAny(Path path, List<Path> roots) {
+        for (Path r : roots) {
+            if (path.startsWith(r)) return true;
+        }
+        return false;
     }
 
     public Path root() {
         return root;
+    }
+
+    /** Explicitly allows reading/writing under an additional local directory outside the project root. */
+    public PathScope allowDir(Path dir) {
+        if (dir == null) return this;
+        Path real = realOf(dir.toAbsolutePath().normalize());
+        if (Files.isDirectory(real) && !real.equals(root) && !extraRoots.contains(real)) {
+            extraRoots.add(real);
+        }
+        return this;
+    }
+
+    public List<Path> allowedDirs() {
+        return List.copyOf(extraRoots);
+    }
+
+    public boolean removeAllowedDir(Path dir) {
+        if (dir == null) return false;
+        Path abs = dir.toAbsolutePath().normalize();
+        return extraRoots.remove(realOf(abs)) || extraRoots.remove(abs);
+    }
+
+    public PathScope fullAccess(boolean on) {
+        this.fullAccess = on;
+        return this;
+    }
+
+    public boolean isFullAccess() {
+        return fullAccess;
+    }
+
+    /** True iff {@code f}'s canonical path lies inside the project root (not merely an extra dir or full-access host path). */
+    public boolean inProjectRoot(Path f) {
+        if (f == null) return false;
+        return realOf(f.toAbsolutePath().normalize()).startsWith(root);
     }
 
     public Path resolve(String relative) {
@@ -194,13 +239,22 @@ public final class PathScope {
         }
         String r = relative.replace('\\', '/').strip();
 
+        if (fullAccess && (r.equals("~") || r.startsWith("~/"))) {
+            Path home = Path.of(System.getProperty("user.home"));
+            Path expanded = r.equals("~") ? home : home.resolve(r.substring(2));
+            return confine(expanded, relative);
+        }
+
         if (r.startsWith("/")) {
             // (a) A genuine absolute path INSIDE the project root — the model echoed back the real path of
             //     a project file (the redirect notes show these). Accept it literally.
             Path abs = Path.of(r).normalize();
             // Lexically in-root is NOT enough — `<root>/link/x` where `link` points out still starts with
             // root as a string. confine() canonicalises before deciding.
-            if (abs.startsWith(root)) return confine(abs, relative);
+            if (abs.startsWith(root) || fullAccess
+                    || (!extraRoots.isEmpty() && (startsWithAny(abs, extraRoots) || startsWithAny(realOf(abs), extraRoots)))) {
+                return confine(abs, relative);
+            }
             // (b) An absolute path under a SYSTEM directory, pointing OUTSIDE the project — the ghost-tree /
             //     escape case. Reject with a correction the model can act on (surfaced as the tool ERROR).
             String normalized = abs.toString();
@@ -216,6 +270,8 @@ public final class PathScope {
             //     intent written with a stray leading slash. Re-root it under the project (lands harmlessly
             //     in a normal subdir, never a system-named ghost tree).
             r = r.replaceFirst("^/+", "");
+        } else if ((fullAccess || !extraRoots.isEmpty()) && Path.of(r).isAbsolute()) {
+            return confine(Path.of(r).normalize(), relative);
         }
 
         // RELATIVE-GHOST GUARD (battery50 split-brain): a RELATIVE path that REPEATS the project's own
@@ -250,10 +306,29 @@ public final class PathScope {
 
     // ---- the acts on what resolve() gave: by descent where commands run in a sandbox ----------------------------
 
+    /**
+     * Returns the root to descend from for {@code f}, or {@code null} to act directly via {@code Files}:
+     * inside {@link #root} without full-access mode we always descend from {@link #root}; outside it,
+     * Descent only applies when an allowed extra directory is already a settled job folder.
+     */
+    private Path descentRootFor(Path f) {
+        if (fullAccess || !Descent.on()) return null;
+        Path abs = f.toAbsolutePath().normalize();
+        if (abs.startsWith(root)) return root;
+        Path settled = Descent.rootOf(abs);
+        if (settled != null) {
+            for (Path extra : extraRoots) {
+                if (settled.startsWith(extra) || extra.startsWith(settled)) return settled;
+            }
+        }
+        return null;
+    }
+
     /** The file's text, as {@code Files.readString} reads it (malformed text refused alike); by descent where commands run in a sandbox. */
     public String readString(Path f) throws IOException {
-        if (!Descent.on()) return Files.readString(f);
-        byte[] b = Descent.read(root, f);
+        Path dRoot = descentRootFor(f);
+        if (dRoot == null) return Files.readString(f);
+        byte[] b = Descent.read(dRoot, f);
         try {
             return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(b)).toString();
         } catch (CharacterCodingException e) {
@@ -312,9 +387,10 @@ public final class PathScope {
 
     /** The file's lines, as {@code Files.readAllLines} gives them; by descent where commands run in a sandbox. */
     public List<String> readAllLines(Path f) throws IOException {
-        if (!Descent.on()) return Files.readAllLines(f);
+        Path dRoot = descentRootFor(f);
+        if (dRoot == null) return Files.readAllLines(f);
         List<String> out = new ArrayList<>();
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(Descent.read(root, f)), StandardCharsets.UTF_8.newDecoder()))) {
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(Descent.read(dRoot, f)), StandardCharsets.UTF_8.newDecoder()))) {
             for (String l; (l = r.readLine()) != null; ) out.add(l);
         }
         return out;
@@ -322,7 +398,8 @@ public final class PathScope {
 
     /** {@code text} written as the file, its folders made where they are not; by descent where commands run in a sandbox. */
     public void writeString(Path f, String text) throws IOException {
-        if (!Descent.on()) {
+        Path dRoot = descentRootFor(f);
+        if (dRoot == null || !dRoot.equals(root)) {
             if (f.getParent() != null) Files.createDirectories(f.getParent());
             Files.writeString(f, text);
             return;
@@ -335,7 +412,9 @@ public final class PathScope {
 
     /** {@code from} copied as {@code to}, its folders made where they are not; by descent where commands run in a sandbox. */
     public void copy(Path from, Path to) throws IOException {
-        if (!Descent.on()) {
+        Path fromRoot = descentRootFor(from);
+        Path toRoot = descentRootFor(to);
+        if (fromRoot == null || !fromRoot.equals(root) || toRoot == null || !toRoot.equals(root)) {
             if (to.getParent() != null) Files.createDirectories(to.getParent());
             if (Files.exists(to) && Files.isSameFile(from, to)) throw new Descent.SameFile(from, to);   // Files.copy would do nothing, and say nothing
             Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING);
@@ -350,7 +429,8 @@ public final class PathScope {
      */
     private BasicFileAttributes attrs(Path f) {
         try {
-            if (Descent.on()) return Descent.attributes(root, f);
+            Path dRoot = descentRootFor(f);
+            if (dRoot != null) return Descent.attributes(dRoot, f);
             return Files.readAttributes(f, BasicFileAttributes.class);
         } catch (Descent.Refused r) {
             throw new UncheckedIOException(r.getMessage(), r);
@@ -372,7 +452,8 @@ public final class PathScope {
     }
 
     public String rel(Path p) {
-        return root.relativize(p.toAbsolutePath().normalize()).toString();
+        Path abs = p.toAbsolutePath().normalize();
+        return abs.startsWith(root) ? root.relativize(abs).toString() : abs.toString();
     }
 
     // ---- write ledger ---------------------------------------------------------------------------

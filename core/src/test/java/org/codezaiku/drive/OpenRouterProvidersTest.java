@@ -66,14 +66,19 @@ class OpenRouterProvidersTest {
         router.createContext("/", x -> {
             String path = x.getRequestURI().getPath();
             String body = new String(x.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            int code = 404; String out = "{}";
+            int code = 404; String out = "{}"; boolean sse = false;
             if (path.endsWith("/chat/completions")) {
-                bodies.add(M.readTree(body));
+                JsonNode parsed = M.readTree(body);
+                bodies.add(parsed);
                 if (parseErrors.getAndDecrement() > 0) { code = 500; out = "{\"error\":{\"message\":\"Failed to parse tool call arguments as JSON\"}}"; }
+                else if (parsed.path("stream").asBoolean(false)) {
+                    // Return a broken SSE stream so chatStreaming falls back to the plain request and BOTH carry provider.ignore.
+                    code = 200; out = ""; sse = true;
+                }
                 else { code = status; out = answer; }
             } else if (path.equals("/running")) { code = 200; out = "{\"running\":[]}"; }   // a server that loads its models on demand
             byte[] b = out.getBytes(StandardCharsets.UTF_8);
-            x.getResponseHeaders().add("Content-Type", "application/json");
+            x.getResponseHeaders().add("Content-Type", sse ? "text/event-stream" : "application/json");
             x.sendResponseHeaders(code, b.length); x.getResponseBody().write(b); x.close();
         });
         router.start();

@@ -318,6 +318,17 @@ if [ "$web_up" = 1 ]; then
     web_proj="$(sed -n 's/.*\/chat?project=\([^"]*\)".*/\1/p' "$WORK/web-home.html" | head -1)"
     curl -fsS -m 10 "http://127.0.0.1:$web_port/chat?project=$web_proj" >"$WORK/web-chat.html" 2>/dev/null
     grep -q 'id="composer"' "$WORK/web-chat.html" && ok "web: the project's page carries the box to type" || bad "web: the project's page" "$(head -c 160 "$WORK/web-chat.html")"
+    grep -q 'id="model-pick"' "$WORK/web-chat.html" && grep -q 'id="badge-ctx"' "$WORK/web-chat.html" \
+        && ok "web: header carries live status badges and model picker" || bad "web: missing 0.4.0 header badges or model picker"
+    curl -fsS -m 5 "http://127.0.0.1:$web_port/models" >"$WORK/web-models.json" 2>/dev/null
+    if have_py; then
+        "$PY_BIN" -c 'import json,sys; assert isinstance(json.load(open(sys.argv[1])), list)' "$WORK/web-models.json" 2>/dev/null \
+            && ok "web: /models endpoint returns saved-models JSON array" \
+            || bad "web: /models endpoint" "$(head -c 160 "$WORK/web-models.json")"
+    else
+        grep -q '^\[' "$WORK/web-models.json" && ok "web: /models endpoint returns saved-models JSON array" \
+            || bad "web: /models endpoint" "$(head -c 160 "$WORK/web-models.json")"
+    fi
     curl -fsS -m 5 -X POST --data "project=$web_proj&say=%2Fsessions" "http://127.0.0.1:$web_port/chat/say" >/dev/null 2>&1
     web_said=0; for i in $(seq 1 60); do curl -fsS -m 3 "http://127.0.0.1:$web_port/chat/log?project=$web_proj&since=0" 2>/dev/null | grep -q 'earlier sessions' && { web_said=1; break; }; sleep 1; done
     [ "$web_said" = 1 ] && ok "web: a send reaches the chat and its answer comes back to the page" || bad "web: the chat did not answer through the page" "$(tail -c 200 "$WORK/web.txt")"
@@ -326,6 +337,42 @@ else
     bad "web: nothing answered on port $web_port in 60 s" "$(tail -c 200 "$WORK/web.txt")"
 fi
 kill -TERM "$webpid" 2>/dev/null; wait "$webpid" 2>/dev/null
+
+# ── 5c. conversational chat & remote/full-access guardrails ──────────────────
+head_ "chat & remote guardrails"
+
+# Invalid --remote specs (option injection) must fail fast with non-zero exit before opening a terminal.
+if CODEZAIKU_CHAT_DIR="$WORK/chat" $CP chat "$REPO" --remote -oProxyCommand=id --drive http://127.0.0.1:9 </dev/null >"$WORK/bad-remote.txt" 2>&1; then
+    bad "chat: accepted unsafe --remote option injection"
+else
+    ok "chat: rejects unsafe --remote spec (-oProxyCommand=...)"
+fi
+
+# Network-bound web chat must refuse --full-access and --remote unless explicitly opted in.
+if CODEZAIKU_WEB_DIR="$WORK/web" $CP web "$REPO" --host 0.0.0.0 --full-access --drive http://127.0.0.1:9 </dev/null >"$WORK/net-fa.txt" 2>&1; then
+    bad "web: allowed --host 0.0.0.0 --full-access without --allow-full-access"
+else
+    grep -q 'allow-full-access' "$WORK/net-fa.txt" \
+        && ok "web: refuses --host 0.0.0.0 --full-access without --allow-full-access" \
+        || bad "web: unexpected error on --host 0.0.0.0 --full-access" "$(head -2 "$WORK/net-fa.txt")"
+fi
+
+if CODEZAIKU_WEB_DIR="$WORK/web" $CP web "$REPO" --host 0.0.0.0 --remote box --drive http://127.0.0.1:9 </dev/null >"$WORK/net-rem.txt" 2>&1; then
+    bad "web: allowed --host 0.0.0.0 --remote without --allow-remote"
+else
+    grep -q 'allow-remote' "$WORK/net-rem.txt" \
+        && ok "web: refuses --host 0.0.0.0 --remote without --allow-remote" \
+        || bad "web: unexpected error on --host 0.0.0.0 --remote" "$(head -2 "$WORK/net-rem.txt")"
+fi
+
+# Piped chat slash commands (/status, /budget, /full-access, /remote, /quit) must complete cleanly without a drive.
+printf '/status\n/budget\n/full-access\n/remote\n/quit\n' \
+    | CODEZAIKU_CHAT_DIR="$WORK/chat" $CP chat "$REPO" --drive http://127.0.0.1:9 >"$WORK/chat-slash.txt" 2>&1
+if [ $? -eq 0 ] && grep -q 'full-access=off' "$WORK/chat-slash.txt" && grep -q 'budget: off' "$WORK/chat-slash.txt"; then
+    ok "chat: /status, /budget, /full-access, /remote, /quit run cleanly"
+else
+    bad "chat: slash-command smoke failed" "$(tail -8 "$WORK/chat-slash.txt")"
+fi
 
 # ── 6. security surface (report-only) ────────────────────────────────────────
 head_ "security surface"

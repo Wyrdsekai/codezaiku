@@ -36,6 +36,12 @@ public final class ChatPreview {
             case "edit_file"  -> edit(args);
             case "write_file" -> write(args);
             case "shell", "run_background" -> shell(args);
+            case "read_output" -> List.of();
+            case "remote_exec" -> remoteExec(args);
+            case "remote_read" -> remoteRead(args);
+            case "remote_edit" -> remoteEdit(args);
+            case "remote_write" -> remoteWrite(args);
+            case "remote_transfer" -> remoteTransfer(args);
             case "delegate" -> List.of(
                     "a background sub-agent will work in this project with FULL tools and no",
                     "per-action questions. Its complete instructions:",
@@ -84,6 +90,56 @@ public final class ChatPreview {
             out.add("$ " + l);
         }
         return out.size() > MAX_LINES ? elide(out) : out;
+    }
+
+    private static String remoteHost(JsonNode args) {
+        String h = text(args, "host").strip();
+        return h.isEmpty() ? "active remote" : h;
+    }
+
+    private static List<String> remoteExec(JsonNode args) {
+        var out = new ArrayList<String>();
+        String host = remoteHost(args);
+        for (String l : shell(args)) out.add("[" + host + "] " + l);
+        String cwd = text(args, "cwd").strip();
+        if (!cwd.isEmpty()) out.add("  cwd: " + cwd);
+        return out.size() > MAX_LINES ? elide(out) : out;
+    }
+
+    private static List<String> remoteRead(JsonNode args) {
+        String host = remoteHost(args);
+        String path = text(args, "path");
+        int start = args == null ? 0 : args.path("start_line").asInt(0);
+        int end = args == null ? 0 : args.path("end_line").asInt(0);
+        String range = (start > 0 || end > 0)
+                ? " (lines " + (start > 0 ? start : 1) + ".." + (end > 0 ? end : "end") + ")"
+                : "";
+        return List.of("[" + host + "] read " + path + range);
+    }
+
+    private static List<String> remoteEdit(JsonNode args) {
+        var out = new ArrayList<String>();
+        out.add("[" + remoteHost(args) + "] edit " + text(args, "path"));
+        out.addAll(edit(args));
+        return out.size() > MAX_LINES ? elide(out) : out;
+    }
+
+    private static List<String> remoteWrite(JsonNode args) {
+        var out = new ArrayList<String>();
+        out.add("[" + remoteHost(args) + "] write " + text(args, "path"));
+        out.addAll(write(args));
+        return out.size() > MAX_LINES ? elide(out) : out;
+    }
+
+    private static List<String> remoteTransfer(JsonNode args) {
+        String host = remoteHost(args);
+        String dir = text(args, "direction").strip();
+        String local = text(args, "local_path");
+        String remote = text(args, "remote_path");
+        boolean delete = args != null && args.path("delete").asBoolean(false);
+        String arrow = "pull".equalsIgnoreCase(dir) ? " <- " : " -> ";
+        return List.of("[" + host + "] " + (dir.isEmpty() ? "transfer" : dir) + " "
+                + local + arrow + host + ":" + remote + (delete ? " (--delete)" : ""));
     }
 
     /** Keep the interesting lines: everything if it is short, otherwise a head and a tail. */

@@ -4,7 +4,16 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.codezaiku.drive.DriveClient.SummaryStream;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 /**
@@ -24,6 +33,8 @@ public final class Converse {
         ObjectNode out = J.createObjectNode();
         ArrayNode system = J.createArrayNode(), messages = J.createArrayNode();
         boolean usesTools = false;
+        Map<String, String> idMap = new HashMap<>();
+        Set<String> usedIds = new HashSet<>();
         for (JsonNode m : body.path("messages")) {
             String role = m.path("role").asText("user");
             if (role.equals("system") || role.equals("developer")) { String t = text(m.path("content")); if (!t.isBlank()) system.addObject().put("text", t); continue; }
@@ -31,7 +42,7 @@ public final class Converse {
             if (role.equals("tool")) {
                 usesTools = true;
                 ObjectNode result = blocks.addObject().putObject("toolResult");
-                result.put("toolUseId", m.path("tool_call_id").asText(""));
+                result.put("toolUseId", sanitizeToolUseId(m.path("tool_call_id").asText(""), idMap, usedIds));
                 String t = text(m.path("content"));
                 result.putArray("content").addObject().put("text", t.isBlank() ? "(nothing)" : t);
                 role = "user";   // Converse has no tool role: a tool's result is something the user side says
@@ -40,7 +51,7 @@ public final class Converse {
                 for (JsonNode call : m.path("tool_calls")) {
                     usesTools = true;
                     ObjectNode use = blocks.addObject().putObject("toolUse");
-                    use.put("toolUseId", call.path("id").asText(""));
+                    use.put("toolUseId", sanitizeToolUseId(call.path("id").asText(""), idMap, usedIds));
                     use.put("name", call.path("function").path("name").asText(""));
                     use.set("input", object(call.path("function").path("arguments")));
                 }
@@ -115,17 +126,186 @@ public final class Converse {
         if (text.length() > 0 || calls.isEmpty()) message.put("content", text.toString()); else message.putNull("content");
         if (reasoning.length() > 0) message.put("reasoning_content", reasoning.toString());
         if (!calls.isEmpty()) message.set("tool_calls", calls);
-        choice.put("finish_reason", switch (converse.path("stopReason").asText("")) {
+        choice.put("finish_reason", finishReason(converse.path("stopReason").asText("")));
+        JsonNode u = converse.path("usage");
+        if (u.isObject() && !u.isEmpty()) putUsage(out, u);
+        return out;
+    }
+
+    private static String finishReason(String stopReason) {
+        return switch (stopReason == null ? "" : stopReason) {
             case "tool_use" -> "tool_calls";
             case "max_tokens" -> "length";
             case "content_filtered", "guardrail_intervened" -> "content_filter";
             default -> "stop";
-        });
-        JsonNode u = converse.path("usage");
+        };
+    }
+
+    private static void putUsage(ObjectNode out, JsonNode u) {
         ObjectNode usage = out.putObject("usage");
-        usage.put("prompt_tokens", u.path("inputTokens").asLong(0)); usage.put("completion_tokens", u.path("outputTokens").asLong(0));
-        usage.put("total_tokens", u.path("totalTokens").asLong(u.path("inputTokens").asLong(0) + u.path("outputTokens").asLong(0)));
-        return out;
+        long in = u.path("inputTokens").asLong(0), outTokens = u.path("outputTokens").asLong(0);
+        usage.put("prompt_tokens", in);
+        usage.put("completion_tokens", outTokens);
+        usage.put("total_tokens", u.path("totalTokens").asLong(in + outTokens));
+        if (u.hasNonNull("cacheReadInputTokens")) usage.put("cache_read_input_tokens", u.path("cacheReadInputTokens").asLong(0));
+        if (u.hasNonNull("cacheWriteInputTokens")) usage.put("cache_creation_input_tokens", u.path("cacheWriteInputTokens").asLong(0));
+    }
+
+    /**
+     * An EventStream reply from Bedrock {@code /converse-stream}, emitting text, thinking, and finishing-tool summary
+     * deltas live while assembling the exact same chat-completion shape as {@link #response(JsonNode, String)}.
+     */
+    public static final class Reply {
+        private record ToolCall(String id, String name) { }
+
+        private final Consumer<String> onText;
+        private final Consumer<String> onThinking;
+        private final StringBuilder text = new StringBuilder();
+        private final StringBuilder reasoning = new StringBuilder();
+        private final TreeMap<Integer, ToolCall> toolCalls = new TreeMap<>();
+        private final TreeMap<Integer, StringBuilder> toolInputBufs = new TreeMap<>();
+        private final Map<Integer, SummaryStream> summaries = new HashMap<>();
+        private String stopReason = "";
+        private JsonNode usage;
+        private boolean started;
+        private boolean complete;
+        private String error;
+        private String errorType;
+
+        public Reply(Consumer<String> onText, Consumer<String> onThinking) {
+            this.onText = onText;
+            this.onThinking = onThinking;
+        }
+
+        /** Processes one decoded AWS EventStream frame; keeps reading past {@code messageStop} so trailing {@code metadata} usage is captured. */
+        public void frame(EventStream.Frame frame) {
+            String msgType = frame.messageType();
+            if ("exception".equals(msgType)) {
+                errorType = frame.exceptionType();
+                String msg = "";
+                try {
+                    JsonNode n = frame.json(J);
+                    msg = n.path("message").asText(n.path("Message").asText(""));
+                } catch (IOException ignored) {
+                    if (frame.payload() != null && frame.payload().length > 0) {
+                        msg = new String(frame.payload(), StandardCharsets.UTF_8);
+                    }
+                }
+                error = !msg.isBlank() ? msg : (!errorType.isBlank() ? errorType : "stream exception");
+                return;
+            }
+            if ("error".equals(msgType)) {
+                errorType = frame.headers().getOrDefault(":error-code", "");
+                String msg = frame.headers().getOrDefault(":error-message", "");
+                if (msg.isBlank() && frame.payload() != null && frame.payload().length > 0) {
+                    try {
+                        JsonNode n = frame.json(J);
+                        msg = n.path("message").asText(n.path("Message").asText(""));
+                    } catch (IOException ignored) {
+                        msg = new String(frame.payload(), StandardCharsets.UTF_8);
+                    }
+                }
+                error = !msg.isBlank() ? msg : (!errorType.isBlank() ? errorType : "stream error");
+                return;
+            }
+            if (!"event".equals(msgType)) return;
+            JsonNode p;
+            try { p = frame.json(J); } catch (IOException ignored) { return; }
+            switch (frame.eventType()) {
+                case "messageStart" -> { }
+                case "contentBlockStart" -> {
+                    started = true;
+                    int idx = p.path("contentBlockIndex").asInt(0);
+                    JsonNode tu = p.path("start").path("toolUse");
+                    if (tu.isObject()) {
+                        toolCalls.put(idx, new ToolCall(tu.path("toolUseId").asText(""), tu.path("name").asText("")));
+                        toolInputBufs.computeIfAbsent(idx, k -> new StringBuilder());
+                    }
+                }
+                case "contentBlockDelta" -> {
+                    started = true;
+                    int idx = p.path("contentBlockIndex").asInt(0);
+                    JsonNode delta = p.path("delta");
+                    if (delta.has("text")) {
+                        String s = delta.path("text").asText("");
+                        if (!s.isEmpty()) {
+                            text.append(s);
+                            if (onText != null) onText.accept(s);
+                        }
+                    }
+                    JsonNode rc = delta.path("reasoningContent");
+                    if (rc.isObject()) {
+                        String s = rc.path("text").asText("");
+                        if (s.isEmpty()) s = rc.path("reasoningText").path("text").asText("");
+                        if (!s.isEmpty()) {
+                            reasoning.append(s);
+                            if (onThinking != null) onThinking.accept(s);
+                        }
+                    }
+                    JsonNode tu = delta.path("toolUse");
+                    if (tu.isObject()) {
+                        String frag = tu.path("input").asText("");
+                        if (!frag.isEmpty()) {
+                            toolInputBufs.computeIfAbsent(idx, k -> new StringBuilder()).append(frag);
+                            if (onText != null) {
+                                ToolCall tc = toolCalls.get(idx);
+                                if (tc != null && ("task_done".equals(tc.name) || "task_blocked".equals(tc.name))) {
+                                    // The coding loop runs with tool_choice=required so prose arrives inside the finishing tool's arguments.
+                                    summaries.computeIfAbsent(idx, k -> new SummaryStream(
+                                            "task_done".equals(tc.name) ? "summary" : "reason", onText)).feed(frag);
+                                }
+                            }
+                        }
+                    }
+                }
+                case "contentBlockStop" -> { }
+                case "messageStop" -> {
+                    stopReason = p.path("stopReason").asText("");
+                    complete = true;
+                }
+                case "metadata" -> {
+                    if (p.path("usage").isObject()) usage = p.path("usage").deepCopy();
+                }
+                default -> { }
+            }
+        }
+
+        public boolean started() { return started; }
+        public boolean complete() { return complete; }
+        public String error() { return error; }
+        public String errorType() { return errorType; }
+
+        /** Produces the exact same OpenAI-style chat completion shape as {@link Converse#response(JsonNode, String)}. */
+        public ObjectNode toChatCompletion(String model) {
+            ArrayNode calls = J.createArrayNode();
+            for (var entry : toolCalls.entrySet()) {
+                int idx = entry.getKey();
+                ToolCall tc = entry.getValue();
+                ObjectNode call = calls.addObject();
+                call.put("id", tc.id);
+                call.put("type", "function");
+                ObjectNode f = call.putObject("function");
+                f.put("name", tc.name);
+                StringBuilder buf = toolInputBufs.get(idx);
+                String raw = buf == null ? "" : buf.toString();
+                f.put("arguments", raw.isBlank() ? "{}" : raw);
+            }
+            ObjectNode out = J.createObjectNode();
+            out.put("object", "chat.completion");
+            out.put("model", model);
+            ObjectNode choice = out.putArray("choices").addObject();
+            choice.put("index", 0);
+            ObjectNode message = choice.putObject("message");
+            message.put("role", "assistant");
+            if (text.length() > 0 || calls.isEmpty()) message.put("content", text.toString());
+            else message.putNull("content");
+            if (reasoning.length() > 0) message.put("reasoning_content", reasoning.toString());
+            if (!calls.isEmpty()) message.set("tool_calls", calls);
+            choice.put("finish_reason", finishReason(stopReason));
+            // Omit usage when Bedrock sent no metadata frame so Ceiling does not settle the call as $0.00.
+            if (usage != null && !usage.isEmpty()) putUsage(out, usage);
+            return out;
+        }
     }
 
     /** A message's content as Converse blocks: text, and a picture given as a data: address. */
@@ -150,6 +330,28 @@ public final class Converse {
         StringBuilder b = new StringBuilder();
         for (JsonNode part : content) if (part.path("type").asText("").equals("text")) b.append(part.path("text").asText(""));
         return b.toString();
+    }
+
+    /**
+     * Sanitizes tool call IDs to Bedrock Converse's {@code [A-Za-z0-9_-]} character set consistently across
+     * {@code toolUse} and {@code toolResult} so switching mid-session from another provider never 400s.
+     */
+    private static String sanitizeToolUseId(String raw, Map<String, String> mapped, Set<String> used) {
+        String key = raw == null ? "" : raw.strip();
+        String existing = mapped.get(key);
+        if (existing != null) return existing;
+        String base = key.replaceAll("[^A-Za-z0-9_-]", "_");
+        if (base.isEmpty()) base = "call";
+        if (base.length() > 64) base = base.substring(0, 64);
+        String candidate = base;
+        int suffix = 2;
+        while (!used.add(candidate)) {
+            String tag = "_" + suffix++;
+            String prefix = base.length() + tag.length() > 64 ? base.substring(0, 64 - tag.length()) : base;
+            candidate = prefix + tag;
+        }
+        mapped.put(key, candidate);
+        return candidate;
     }
 
     /** A tool call's arguments arrive as JSON written in a string; Converse wants the object itself. */

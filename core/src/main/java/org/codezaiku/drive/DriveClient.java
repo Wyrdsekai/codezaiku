@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Locale;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -104,10 +105,18 @@ public final class DriveClient {
         aborted = true;
         InputStream s = streamInFlight;
         if (s != null) { try { s.close(); } catch (IOException ignored) { } }
+        if (claude != null) claude.abort();
+        if (openai != null) openai.abort();
+        if (bedrock != null) bedrock.abort();
     }
 
     /** The next call may go: after a stopped one is over. */
-    public void resumeAfterAbort() { aborted = false; }
+    public void resumeAfterAbort() {
+        aborted = false;
+        if (claude != null) claude.resumeAfterAbort();
+        if (openai != null) openai.resumeAfterAbort();
+        if (bedrock != null) bedrock.resumeAfterAbort();
+    }
 
     private void stopIfAborted() { if (aborted || Thread.currentThread().isInterrupted()) throw new Aborted(); }
 
@@ -181,6 +190,9 @@ public final class DriveClient {
 
     /** Every call of this drive is held to {@code c}, at {@code prices} per million tokens (in, out, cache read). */
     public DriveClient ceiling(Ceiling c, double[] prices) { this.ceiling = c; this.ceilingPrices = prices; return this; }
+
+    public Ceiling ceiling() { return ceiling; }
+    public double[] ceilingPrices() { return ceilingPrices; }
 
     /** The calls of this drive from now until {@link #lastCallOver} are the run's last, asked for after its end: each request held to what is left of the ceiling, made if it fits. */
     public void lastCallUnderCeiling() { Ceiling c = ceiling; if (c != null) c.lastCall(); }
@@ -983,19 +995,14 @@ public final class DriveClient {
      * verbatim and executes the tool calls.
      */
     /**
-     * Where streamed prose goes, when streaming is on. Null (the default) means nobody is watching
-     * and requests stay non-streaming.
-     *
-     * <p>Streaming is opt-in twice: {@code CODEZAIKU_STREAM} must be truthy AND a sink must be set.
-     * Config alone is not enough because most callers — `run`, MCP, the batteries — have no screen,
-     * and parsing SSE for nobody is pure risk. A sink alone is not enough because the phone and the
-     * chat want the same binary to behave identically until the config says otherwise. The loop and
-     * every existing call site are untouched: the streamed request is reassembled into exactly the
-     * message shape the non-streaming path returns, tool-call deltas included, so downstream code
-     * cannot tell which path ran.
+     * Where streamed prose goes, when streaming is on. Per-thread so concurrent multi-project web
+     * sessions running on separate threads never overwrite each other's stream sinks; null (the
+     * default on a thread) means nobody is watching and requests stay non-streaming, leaving
+     * {@code run}, {@code code}, {@code mcp}, {@code acp} and {@code classify} unaffected.
      */
-    private static volatile Consumer<String> onDelta;
-    private static volatile Consumer<String> onThink;
+    private static final ThreadLocal<Consumer<String>> onDelta = new ThreadLocal<>();
+    private static final ThreadLocal<Consumer<String>> onThink = new ThreadLocal<>();
+    private static final ThreadLocal<Consumer<String>> onBroken = new ThreadLocal<>();
 
     public static void streamTo(Consumer<String> sink) { streamTo(sink, sink); }
 
@@ -1017,11 +1024,16 @@ public final class DriveClient {
      * told, and the part stays as it was shown.
      */
     public static void streamTo(Consumer<String> sink, Consumer<String> thinking, Consumer<String> broken) {
-        onDelta = sink;
-        onThink = sink == null ? null : thinking;
-        onBroken = sink == null ? null : broken;
+        if (sink == null) {
+            onDelta.remove();
+            onThink.remove();
+            onBroken.remove();
+            return;
+        }
+        onDelta.set(sink);
+        if (thinking == null) onThink.remove(); else onThink.set(thinking);
+        if (broken == null) onBroken.remove(); else onBroken.set(broken);
     }
-    private static volatile Consumer<String> onBroken;
 
     /**
      * The server would not take {@code stream_options} (a 4xx that names it): from here this drive's streams go without it, and their
@@ -1030,11 +1042,11 @@ public final class DriveClient {
     private volatile boolean streamUsageRefused = false;
 
     private static boolean streamingOn() {
-        // Off unless asked for, as in ResearchZosho (decided 2026-09-18). The status line says what is happening
-        // while the person waits; the answer arrives whole.
-        String v = Config.get("CODEZAIKU_STREAM", "");
-        return onDelta != null && !v.isBlank() && !v.equalsIgnoreCase("off")
-                && !v.equalsIgnoreCase("false") && !v.equals("0");
+        // On by default whenever a caller registered a stream sink on this thread (interactive chat / web),
+        // unless explicitly turned off. Non-interactive callers never register a sink, so they stay non-streaming.
+        if (onDelta.get() == null) return false;
+        String v = Config.get("CODEZAIKU_STREAM", "").strip();
+        return !v.equalsIgnoreCase("off") && !v.equalsIgnoreCase("false") && !v.equals("0");
     }
 
     // Whether thinking is SHOWN is the renderer's decision, not this layer's: it owns the screen
@@ -1244,20 +1256,18 @@ public final class DriveClient {
         }
         offLevel(body);   // thinking off, to a template that takes that only with its level "off"
         if (bedrock != null) {
-            // Converse is asked for the whole reply at once: a chat shows it when it arrives, not as it is written
             log.info("drive → bedrock {} in {}: {} msgs, max_tokens={}, tools={}, tool_choice={}", model, bedrock.settings().region(), messages.size(), maxTokens, tools == null ? 0 : tools.size(), toolChoice);
-            try { return accept(bedrock.chat(model, body, driveTimeout()), "bedrock"); }
+            try { return accept(bedrock.chat(model, body, driveTimeout(), streamingOn() ? onDelta.get() : null, streamingOn() ? onThink.get() : null), "bedrock"); }
             catch (Bedrock.Refused | AwsCredentials.Unavailable e) { throw new IllegalStateException(e.getMessage(), e); }
         }
         if (claude != null) {
             log.info("drive → claude {}: {} msgs, max_tokens={}, tools={}, tool_choice={}{}", model, messages.size(), maxTokens, tools == null ? 0 : tools.size(), toolChoice, effort == null || noThink ? "" : ", effort=" + effort);
-            try { return accept(claude.chat(model, body, driveTimeout(), streamingOn() ? onDelta : null, streamingOn() ? onThink : null), "claude"); }
+            try { return accept(claude.chat(model, body, driveTimeout(), streamingOn() ? onDelta.get() : null, streamingOn() ? onThink.get() : null), "claude"); }
             catch (Claude.Refused e) { throw new IllegalStateException(e.getMessage(), e); }
         }
         if (openai != null) {
-            // the Responses API is asked for the whole reply at once
             log.info("drive → openai {}: {} msgs, max_tokens={}, tools={}, tool_choice={}{}", model, messages.size(), maxTokens, tools == null ? 0 : tools.size(), toolChoice, effort == null ? "" : ", effort " + effort);
-            try { return accept(openai.chat(model, body, driveTimeout()), "openai"); }
+            try { return accept(openai.chat(model, body, driveTimeout(), streamingOn() ? onDelta.get() : null, streamingOn() ? onThink.get() : null), "openai"); }
             catch (OpenAI.Refused e) { throw new IllegalStateException(e.getMessage(), e); }
         }
         if (hostedApi()) {
@@ -1972,7 +1982,7 @@ public final class DriveClient {
 
     /** {@code idle}: how long the stream may send nothing before it is given up. */
     ObjectNode chatStreaming(String payload, Duration idle) {
-        var screen = onDelta;
+        var screen = onDelta.get();
         if (screen == null) return null;
         // what this stream put on the screen, so that a stream that breaks can say which part is not the answer
         StringBuilder shown = new StringBuilder();
@@ -1997,12 +2007,16 @@ public final class DriveClient {
                 }
                 return null;
             }
-            // The request timeout ends when the headers arrive; after that a body read waits forever. A stream that
-            // sends nothing for a whole drive timeout is dead: the watchdog closes it, the read throws, and the turn
-            // falls back to the plain request.
+            // The request timeout ends when the headers arrive; after that a body read waits forever. A stream or
+            // JSON body that sends nothing for a whole drive timeout is dead: the watchdog closes it, the read throws,
+            // and the turn falls back to the plain request.
             final InputStream body = resp.body();
             streamInFlight = body;
-            if (aborted) { try { body.close(); } catch (IOException ignored) { } }   // stopped between the headers and the first read
+            if (aborted) {
+                try { body.close(); } catch (IOException ignored) { }
+                streamInFlight = null;
+                return null;
+            }   // stopped between the headers and the first read
             final long idleNanos = idle.toNanos();
             final AtomicLong lastEvent = new AtomicLong(System.nanoTime());
             final AtomicBoolean over = new AtomicBoolean(false);
@@ -2018,6 +2032,39 @@ public final class DriveClient {
             }, "drive-stream-watchdog");
             watchdog.setDaemon(true);
             watchdog.start();
+            // Non-streaming proxies and test stubs answer HTTP 200 with application/json even when stream=true was
+            // requested: parse and emit directly so we do not waste a second round-trip falling back to a plain request.
+            String contentType = resp.headers().firstValue("Content-Type").orElse("").strip().toLowerCase(Locale.ROOT);
+            if (contentType.startsWith("application/json")) {
+                try (body) {
+                    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                    byte[] chunk = new byte[8192];
+                    int n;
+                    while ((n = body.read(chunk)) != -1) {
+                        if (n > 0) {
+                            lastEvent.set(System.nanoTime());
+                            buf.write(chunk, 0, n);
+                        }
+                    }
+                    String raw = buf.toString(StandardCharsets.UTF_8);
+                    JsonNode parsed = json.readTree(raw);
+                    if (parsed.path("error").isObject() && !parsed.has("choices")) {
+                        throw new IllegalStateException("drive answered an error: " + parsed.path("error").path("message").asText(raw));
+                    }
+                    ObjectNode msg = accept(parsed, raw);
+                    noteSpeed(parsed, System.nanoTime() - t0);
+                    try {
+                        emitNonStreamed(msg, sink, onThink.get());
+                    } catch (RuntimeException ignored) {
+                        // Response is already billed and accepted; a UI callback failure must never trigger a duplicate retry.
+                    }
+                    return msg;
+                } finally {
+                    over.set(true);
+                    watchdog.interrupt();
+                    streamInFlight = null;
+                }
+            }
             boolean finished = false;
             try (var reader = new BufferedReader(
                     new InputStreamReader(body, StandardCharsets.UTF_8))) {
@@ -2059,7 +2106,7 @@ public final class DriveClient {
                     // downstream must see exactly the non-streamed shape, which drops reasoning.
                     String think = delta.path("reasoning_content").asText(null);
                     if (think != null && !think.isEmpty()) {
-                        var t = onThink;
+                        var t = onThink.get();
                         (t != null ? t : sink).accept(think);
                     }
                     for (JsonNode tc : delta.path("tool_calls")) {
@@ -2113,15 +2160,31 @@ public final class DriveClient {
                 watchdog.interrupt();
                 streamInFlight = null;
             }
-        } catch (NotServed | Ceiling.Reached e) {
-            throw e;   // nothing was sent, and a plain request would not be sent either
+        } catch (Ceiling.Reached | IllegalStateException e) {
+            throw e;   // nothing was sent (NotServed), ceiling hit, or explicit server error: do not retry as a duplicate request
         } catch (Exception e) {
             if (aborted || Thread.currentThread().isInterrupted()) return null;   // stopped by the person: the caller ends the call
             log.warn("streaming failed ({}), falling back to a plain request", e.toString());
             // part of the reply is on the screen and it is not the answer: whoever shows it is told, before the reply is asked for again
-            var broken = onBroken;
+            var broken = onBroken.get();
             if (broken != null && shown.length() > 0) { try { broken.accept(shown.toString()); } catch (RuntimeException ignored) { } }
             return null;
+        }
+    }
+
+    private static void emitNonStreamed(ObjectNode msg, Consumer<String> sink, Consumer<String> thinkSink) {
+        String think = msg.path("reasoning_content").asText(null);
+        if (think != null && !think.isEmpty() && thinkSink != null) thinkSink.accept(think);
+        String content = msg.path("content").asText(null);
+        if (content != null && !content.isEmpty()) sink.accept(content);
+        for (JsonNode tc : msg.path("tool_calls")) {
+            String name = tc.path("function").path("name").asText("");
+            if ("task_done".equals(name) || "task_blocked".equals(name)) {
+                String argsText = tc.path("function").path("arguments").asText("");
+                if (!argsText.isEmpty()) {
+                    new SummaryStream("task_done".equals(name) ? "summary" : "reason", sink).feed(argsText);
+                }
+            }
         }
     }
 
@@ -2135,7 +2198,7 @@ public final class DriveClient {
      * simply not emitted, since the fully reassembled arguments are parsed downstream anyway and
      * this exists only so a person watches the answer appear instead of a silent turn.
      */
-    static final class SummaryStream {
+    public static final class SummaryStream {
         private final String needle;
         private final Consumer<String> sink;
         private final StringBuilder window = new StringBuilder();
@@ -2144,12 +2207,12 @@ public final class DriveClient {
         private int uLeft = 0;
         private final StringBuilder uHex = new StringBuilder();
 
-        SummaryStream(String field, Consumer<String> sink) {
+        public SummaryStream(String field, Consumer<String> sink) {
             this.needle = "\"" + field + "\"";
             this.sink = sink;
         }
 
-        void feed(String fragment) {
+        public void feed(String fragment) {
             for (int i = 0; i < fragment.length() && state != 3; i++) {
                 char c = fragment.charAt(i);
                 switch (state) {

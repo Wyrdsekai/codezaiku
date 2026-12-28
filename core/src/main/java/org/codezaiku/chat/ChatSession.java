@@ -2,14 +2,19 @@ package org.codezaiku.chat;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,9 +25,8 @@ import org.codezaiku.exec.Descent;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.nio.file.StandardOpenOption;
-import java.util.Comparator;
-import java.util.Optional;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 /**
  * What a chat remembers between turns — and, deliberately, what it forgets.
  *
@@ -69,6 +73,7 @@ public final class ChatSession {
     static final int MAX_NOTES = 8;
 
     private static final Pattern SLUG = Pattern.compile("[^a-z0-9]+");
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final String id;
     private final Path projectRoot;
@@ -149,6 +154,10 @@ public final class ChatSession {
 
     public Path stateFile()      { return storeDir(projectRoot).resolve(id + ".md"); }
     public Path transcriptFile() { return storeDir(projectRoot).resolve(id + ".log.jsonl"); }
+    public Path messagesFile()   { return storeDir(projectRoot).resolve(id + ".messages.jsonl"); }
+
+    /** Wire-level message transcript and optional compacted-prefix checkpoint for resuming a session. */
+    public record SavedMessages(ArrayNode history, String checkpoint) { }
 
     public String id()      { return id; }
     public String title()   { return title; }
@@ -414,12 +423,11 @@ public final class ChatSession {
         try {
             Path f = transcriptFile();
             if (!Files.isRegularFile(f)) return "";
-            var mapper = new ObjectMapper();
             String ask = null, reply = null, pendingAsk = null;
             for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
                 if (line.isBlank()) continue;
                 JsonNode n;
-                try { n = mapper.readTree(line); } catch (Exception e) { continue; }
+                try { n = JSON.readTree(line); } catch (Exception e) { continue; }
                 String role = n.path("role").asText(""), text = n.path("text").asText("");
                 if (role.equals("user")) pendingAsk = text;
                 else if (role.equals("agent") && !text.isBlank()) { reply = text; ask = pendingAsk; }
@@ -455,6 +463,83 @@ public final class ChatSession {
     }
 
     /**
+     * Persist the structured wire-level message history and optional compaction checkpoint beside
+     * {@link #stateFile()} and {@link #transcriptFile()}.
+     *
+     * <p>Written to a sibling temp file and moved into place so a crash mid-write never leaves a
+     * half-written transcript. Best-effort, matching {@link #save()}: an unwritable store must not
+     * end the conversation.
+     */
+    public void saveMessages(ArrayNode history, String checkpoint) {
+        Path f = messagesFile();
+        Path tmp = f.resolveSibling(
+                f.getFileName() + "." + ProcessHandle.current().pid() + "." + System.nanoTime() + ".tmp");
+        try {
+            var b = new StringBuilder();
+            if (checkpoint != null && !checkpoint.isBlank()) {
+                ObjectNode meta = JSON.createObjectNode();
+                meta.put("type", "meta");
+                meta.put("checkpoint", checkpoint);
+                b.append(JSON.writeValueAsString(meta)).append('\n');
+            }
+            if (history != null) {
+                for (JsonNode msg : history) {
+                    if (msg == null || !msg.isObject()) continue;
+                    ObjectNode row = JSON.createObjectNode();
+                    row.put("type", "msg");
+                    row.set("message", msg);
+                    b.append(JSON.writeValueAsString(row)).append('\n');
+                }
+            }
+            Files.createDirectories(f.getParent());
+            Files.writeString(tmp, b.toString(), StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, f, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException ignored) {
+            try { Files.deleteIfExists(tmp); } catch (IOException ignoredCleanup) { }
+        }
+    }
+
+    /**
+     * Read back the structured message history and optional checkpoint written by
+     * {@link #saveMessages}.
+     *
+     * <p>Returns empty when {@link #messagesFile()} does not exist so pre-0.4.0 sessions (with only
+     * {@code .md} and {@code .log.jsonl}) resume cleanly through the legacy restate path. Blank or
+     * corrupt lines are skipped so one damaged row never costs the rest of the session.
+     */
+    public Optional<SavedMessages> loadMessages() {
+        Path f = messagesFile();
+        if (!Files.isRegularFile(f)) return Optional.empty();
+        try {
+            ArrayNode history = JSON.createArrayNode();
+            String checkpoint = null;
+            for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+                if (line.isBlank()) continue;
+                JsonNode n;
+                try { n = JSON.readTree(line); } catch (Exception e) { continue; }
+                if (n == null || !n.isObject()) continue;
+                String type = n.path("type").asText("");
+                if ("meta".equals(type)) {
+                    JsonNode cp = n.get("checkpoint");
+                    if (cp != null && cp.isTextual() && !cp.asText().isBlank()) {
+                        checkpoint = cp.asText();
+                    }
+                } else if ("msg".equals(type)) {
+                    JsonNode msg = n.get("message");
+                    if (msg != null && msg.isObject()) history.add(msg);
+                }
+            }
+            return Optional.of(new SavedMessages(history, checkpoint));
+        } catch (IOException e) {
+            return Optional.empty();
+        }
+    }
+
+    /**
      * Remove everything this session wrote. Used when it never completed a turn — a drive that was
      * down should leave no trace at all, and a transcript with no state file beside it is a puzzle
      * rather than a record.
@@ -463,6 +548,7 @@ public final class ChatSession {
         try {
             Files.deleteIfExists(stateFile());
             Files.deleteIfExists(transcriptFile());
+            Files.deleteIfExists(messagesFile());
         } catch (IOException ignored) {
             // Nothing to do and nothing worth saying: the files are noise either way.
         }

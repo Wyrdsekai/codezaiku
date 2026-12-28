@@ -5,18 +5,21 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.codezaiku.testsupport.RecordingGate;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
-
-import java.nio.charset.StandardCharsets;
-import java.io.IOException;
-import java.net.ConnectException;
 /** Bedrock with somebody's own AWS account: where the request goes, what happens when AWS is busy or refuses, and what the person is told. */
 class BedrockTest {
 
@@ -131,5 +134,174 @@ class BedrockTest {
         Bedrock b = new Bedrock(new Bedrock.Settings("us-east-1", ""), (m, u, h, body, t) -> { throw new IOException("Connection reset"); }, p -> KEYS, ms -> { }).gate(broke);
         assertThrows(Bedrock.Refused.class, () -> b.chat("gate.writer-v1", ask(), Duration.ofSeconds(5)));
         assertEquals(0, broke.generatedNothingCount());
+    }
+
+    private static byte[] eventBytes(String eventType, String json) {
+        return EventStream.encode(Map.of(":message-type", "event", ":event-type", eventType), json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static byte[] okStreamBytes() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.writeBytes(eventBytes("messageStart", "{\"role\":\"assistant\"}"));
+        out.writeBytes(eventBytes("contentBlockStart", "{\"contentBlockIndex\":0,\"start\":{}}"));
+        out.writeBytes(eventBytes("contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"ponder\"}}}"));
+        out.writeBytes(eventBytes("contentBlockStop", "{\"contentBlockIndex\":0}"));
+        out.writeBytes(eventBytes("contentBlockStart", "{\"contentBlockIndex\":1,\"start\":{}}"));
+        out.writeBytes(eventBytes("contentBlockDelta", "{\"contentBlockIndex\":1,\"delta\":{\"text\":\"hel\"}}"));
+        out.writeBytes(eventBytes("contentBlockDelta", "{\"contentBlockIndex\":1,\"delta\":{\"text\":\"lo\"}}"));
+        out.writeBytes(eventBytes("contentBlockStop", "{\"contentBlockIndex\":1}"));
+        out.writeBytes(eventBytes("messageStop", "{\"stopReason\":\"end_turn\"}"));
+        out.writeBytes(eventBytes("metadata", "{\"usage\":{\"inputTokens\":10,\"outputTokens\":4,\"totalTokens\":14,\"cacheReadInputTokens\":6,\"cacheWriteInputTokens\":2}}"));
+        return out.toByteArray();
+    }
+
+    @Test
+    void streamingPostsToConverseStreamAndDeliversDeltasWithTrailingMetadata() throws Exception {
+        List<String> seen = new ArrayList<>();
+        Bedrock.Transport transport = new Bedrock.Transport() {
+            @Override public Bedrock.Answer send(String m, URI u, Map<String, String> h, byte[] body, Duration t) { throw new AssertionError("expected sendStream"); }
+            @Override public Bedrock.Answer sendStream(String m, URI u, Map<String, String> h, byte[] body, Duration t, Consumer<EventStream.Frame> onFrame) throws Exception {
+                seen.add(m + " " + u + " " + h.keySet());
+                EventStream.readAll(new ByteArrayInputStream(okStreamBytes()), onFrame);
+                return new Bedrock.Answer(200, "");
+            }
+        };
+        Bedrock b = new Bedrock(new Bedrock.Settings("us-east-1", ""), transport, p -> KEYS, ms -> fail("no pause"));
+        StringBuilder text = new StringBuilder(), think = new StringBuilder();
+        ObjectNode r = b.chat("anthropic.claude-sonnet-4:0", ask(), Duration.ofSeconds(5), text::append, think::append);
+        assertTrue(seen.get(0).startsWith("POST https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-sonnet-4%3A0/converse-stream "), seen.get(0));
+        assertTrue(seen.get(0).contains("Authorization") && seen.get(0).contains("content-type"), seen.get(0));
+        assertEquals("hello", text.toString());
+        assertEquals("ponder", think.toString());
+        assertEquals("hello", r.path("choices").get(0).path("message").path("content").asText());
+        assertEquals("ponder", r.path("choices").get(0).path("message").path("reasoning_content").asText());
+        assertEquals(10, r.path("usage").path("prompt_tokens").asLong());
+        assertEquals(6, r.path("usage").path("cache_read_input_tokens").asLong());
+        assertEquals(2, r.path("usage").path("cache_creation_input_tokens").asLong());
+    }
+
+    @Test
+    void streamDeniedFallsBackToConverseAndRemembersIt() throws Exception {
+        List<String> paths = new ArrayList<>();
+        RecordingGate g = new RecordingGate(20);
+        Bedrock.Transport transport = new Bedrock.Transport() {
+            @Override public Bedrock.Answer send(String m, URI u, Map<String, String> h, byte[] body, Duration t) {
+                paths.add(u.getPath());
+                return new Bedrock.Answer(200, REPLY);
+            }
+            @Override public Bedrock.Answer sendStream(String m, URI u, Map<String, String> h, byte[] body, Duration t, Consumer<EventStream.Frame> onFrame) {
+                paths.add(u.getPath());
+                return new Bedrock.Answer(403, "{\"message\":\"User: arn:aws:sts::1:assumed-role/x is not authorized to perform: bedrock:InvokeModelWithResponseStream on resource: ...\"}");
+            }
+        };
+        Bedrock b = new Bedrock(new Bedrock.Settings("us-east-1", ""), transport, p -> KEYS, ms -> { }).gate(g);
+        ObjectNode r1 = b.chat("anthropic.claude", ask(), Duration.ofSeconds(5), s -> { }, null);
+        assertEquals("hello", r1.path("choices").get(0).path("message").path("content").asText());
+        assertEquals(2, paths.size());
+        assertTrue(paths.get(0).endsWith("/converse-stream"));
+        assertTrue(paths.get(1).endsWith("/converse"));
+        assertEquals(1, g.generatedNothingCount(), "denied /converse-stream attempt generated nothing");
+
+        // Second call goes directly to /converse without hitting /converse-stream again.
+        ObjectNode r2 = b.chat("anthropic.claude", ask(), Duration.ofSeconds(5), s -> { }, null);
+        assertEquals("hello", r2.path("choices").get(0).path("message").path("content").asText());
+        assertEquals(3, paths.size());
+        assertTrue(paths.get(2).endsWith("/converse"));
+
+        // A 403 for InvokeModel (not InvokeModelWithResponseStream) does not fall back.
+        Bedrock plainDenied = new Bedrock(new Bedrock.Settings("us-east-1", ""), (m, u, h, body, t) ->
+                new Bedrock.Answer(403, "{\"message\":\"User is not authorized to perform: bedrock:InvokeModel on resource: ...\"}"), p -> KEYS, ms -> { });
+        assertEquals(403, assertThrows(Bedrock.Refused.class, () -> plainDenied.chat("anthropic.claude", ask(), Duration.ofSeconds(5), s -> { }, null)).status);
+    }
+
+    @Test
+    void streamExceptionBeforeFirstDeltaRetriesWhileAfterFirstDeltaNeverRetriesAndRespectsSendGate() throws Exception {
+        AtomicInteger calls = new AtomicInteger(), waited = new AtomicInteger();
+        RecordingGate retryGate = new RecordingGate(20);
+        Bedrock.Transport retryTransport = new Bedrock.Transport() {
+            @Override public Bedrock.Answer send(String m, URI u, Map<String, String> h, byte[] body, Duration t) { throw new AssertionError(); }
+            @Override public Bedrock.Answer sendStream(String m, URI u, Map<String, String> h, byte[] body, Duration t, Consumer<EventStream.Frame> onFrame) throws Exception {
+                return switch (calls.incrementAndGet()) {
+                    case 1 -> new Bedrock.Answer(429, "{\"message\":\"Too many requests\"}");
+                    case 2 -> {
+                        onFrame.accept(new EventStream.Frame(Map.of(":message-type", "event", ":event-type", "messageStart"), "{\"role\":\"assistant\"}".getBytes(StandardCharsets.UTF_8)));
+                        onFrame.accept(new EventStream.Frame(Map.of(":message-type", "exception", ":exception-type", "throttlingException"), "{\"message\":\"Slow down\"}".getBytes(StandardCharsets.UTF_8)));
+                        yield new Bedrock.Answer(200, "");
+                    }
+                    case 3 -> new Bedrock.Answer(403, "{\"message\":\"The security token included in the request is expired\"}");
+                    case 4 -> new Bedrock.Answer(400, "{\"message\":\"This model doesn't support the toolConfig.toolChoice.any field.\"}");
+                    default -> {
+                        EventStream.readAll(new ByteArrayInputStream(okStreamBytes()), onFrame);
+                        yield new Bedrock.Answer(200, "");
+                    }
+                };
+            }
+        };
+        Bedrock retryBedrock = new Bedrock(new Bedrock.Settings("us-east-1", ""), retryTransport, p -> KEYS, ms -> waited.incrementAndGet()).gate(retryGate);
+        ObjectNode ok = retryBedrock.chat("stream.retry-v1", ask(), Duration.ofSeconds(5), s -> { }, null);
+        assertEquals("hello", ok.path("choices").get(0).path("message").path("content").asText());
+        assertEquals(5, calls.get());
+        assertEquals(2, waited.get());
+        assertEquals(5, retryGate.asked().size());
+        assertEquals(4, retryGate.generatedNothingCount(), "429, pre-start exception frame, stale creds 403, and 400 toolChoice all generated nothing");
+
+        // Exception frame AFTER first delta must not retry and must not call generatedNothing.
+        RecordingGate midGate = new RecordingGate(20);
+        Bedrock.Transport midExc = new Bedrock.Transport() {
+            @Override public Bedrock.Answer send(String m, URI u, Map<String, String> h, byte[] body, Duration t) { throw new AssertionError(); }
+            @Override public Bedrock.Answer sendStream(String m, URI u, Map<String, String> h, byte[] body, Duration t, Consumer<EventStream.Frame> onFrame) {
+                onFrame.accept(new EventStream.Frame(Map.of(":message-type", "event", ":event-type", "contentBlockDelta"), "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"part\"}}".getBytes(StandardCharsets.UTF_8)));
+                onFrame.accept(new EventStream.Frame(Map.of(":message-type", "exception", ":exception-type", "throttlingException"), "{\"message\":\"cut midstream\"}".getBytes(StandardCharsets.UTF_8)));
+                return new Bedrock.Answer(200, "");
+            }
+        };
+        Bedrock mid = new Bedrock(new Bedrock.Settings("us-east-1", ""), midExc, p -> KEYS, ms -> fail("must not retry after delta")).gate(midGate);
+        Bedrock.Refused err = assertThrows(Bedrock.Refused.class, () -> mid.chat("m", ask(), Duration.ofSeconds(5), s -> { }, null));
+        assertTrue(err.getMessage().contains("cut midstream"), err.getMessage());
+        assertEquals(1, midGate.asked().size());
+        assertEquals(0, midGate.generatedNothingCount());
+
+        // Mid-stream IOException after delta vs ConnectException before start.
+        RecordingGate ioGate = new RecordingGate(20), refusedGate = new RecordingGate(20);
+        Bedrock.Transport midIo = new Bedrock.Transport() {
+            @Override public Bedrock.Answer send(String m, URI u, Map<String, String> h, byte[] body, Duration t) { throw new AssertionError(); }
+            @Override public Bedrock.Answer sendStream(String m, URI u, Map<String, String> h, byte[] body, Duration t, Consumer<EventStream.Frame> onFrame) throws Exception {
+                onFrame.accept(new EventStream.Frame(Map.of(":message-type", "event", ":event-type", "contentBlockDelta"), "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"x\"}}".getBytes(StandardCharsets.UTF_8)));
+                throw new IOException("connection reset");
+            }
+        };
+        assertThrows(Bedrock.Refused.class, () -> new Bedrock(new Bedrock.Settings("us-east-1", ""), midIo, p -> KEYS, ms -> { }).gate(ioGate).chat("m", ask(), Duration.ofSeconds(5), s -> { }, null));
+        assertEquals(0, ioGate.generatedNothingCount());
+
+        Bedrock refusing = new Bedrock(new Bedrock.Settings("us-east-1", ""), (m, u, h, body, t) -> { throw new ConnectException("Connection refused"); }, p -> KEYS, ms -> { }).gate(refusedGate);
+        assertThrows(Bedrock.Refused.class, () -> refusing.chat("m", ask(), Duration.ofSeconds(5), s -> { }, null));
+        assertEquals(1, refusedGate.generatedNothingCount());
+    }
+
+    @Test
+    void abortStopsRetryLoopAndResumeAfterAbortAllowsNextCall() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        Bedrock[] holder = new Bedrock[1];
+        Bedrock.Transport t = new Bedrock.Transport() {
+            @Override public Bedrock.Answer send(String m, URI u, Map<String, String> h, byte[] body, Duration to) { throw new AssertionError(); }
+            @Override public Bedrock.Answer sendStream(String m, URI u, Map<String, String> h, byte[] body, Duration to, Consumer<EventStream.Frame> onFrame) throws Exception {
+                if (calls.incrementAndGet() == 1) {
+                    holder[0].abort();
+                    return new Bedrock.Answer(429, "{\"message\":\"Too many requests\"}");
+                }
+                EventStream.readAll(new ByteArrayInputStream(okStreamBytes()), onFrame);
+                return new Bedrock.Answer(200, "");
+            }
+        };
+        Bedrock b = new Bedrock(new Bedrock.Settings("us-east-1", ""), t, p -> KEYS, ms -> fail("aborted call must not sleep or retry"));
+        holder[0] = b;
+
+        assertThrows(Bedrock.Refused.class, () -> b.chat("m", ask(), Duration.ofSeconds(5), s -> { }, null));
+        assertEquals(1, calls.get());
+
+        b.resumeAfterAbort();
+        assertEquals("hello", b.chat("m", ask(), Duration.ofSeconds(5), s -> { }, null)
+                .path("choices").get(0).path("message").path("content").asText());
+        assertEquals(2, calls.get());
     }
 }

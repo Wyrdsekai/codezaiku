@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.codezaiku.exec.GitOutside;
+import org.codezaiku.exec.RemoteOutside;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.lsp.LspClient;
 
@@ -190,7 +191,15 @@ public final class ToolRegistry {
      * fallback (PUSH) and replace_symbol is offered. Read / write / edit / shell + done.
      */
     public static ToolRegistry standard(Path projectRoot, LspClient lsp) {
-        PathScope scope = new PathScope(projectRoot);
+        return standard(new PathScope(projectRoot), lsp);
+    }
+
+    /**
+     * The standard surface bound to a caller-supplied {@link PathScope} (carrying extra allowed
+     * directories or an existing conversation job).
+     */
+    public static ToolRegistry standard(PathScope scope, LspClient lsp) {
+        Path projectRoot = scope.root();
         // A job on a hosted model, on a machine with no sandbox for commands, gets no tool that runs one (Sandbox.commandsRun)
         boolean commands = Sandbox.commandsRun(projectRoot);
         ToolRegistry reg = new ToolRegistry().scope(scope)
@@ -213,6 +222,17 @@ public final class ToolRegistry {
     }
 
     /**
+     * Remove {@code task_done} and {@code task_blocked}: interactive conversational chat runs with
+     * {@code tool_choice="auto"} so the model replies directly in prose rather than wrapping its answer
+     * in a control tool call.
+     */
+    public ToolRegistry withoutControlTools() {
+        tools.remove(TaskDoneTool.NAME);
+        tools.remove(TaskBlockedTool.NAME);
+        return this;
+    }
+
+    /**
      * The git tools, where the project had a remote CodeZaiku uses when the job began ({@link GitOutside#offered}): {@code git_fetch} and
      * {@code pull_requests}, and {@code git_push} where the person is asked ({@code personAsks}: a chat) or the setting git.push lists
      * repositories. CodeZaiku runs them itself, outside the sandbox, with the person's credentials. Every other job ({@code code},
@@ -227,12 +247,45 @@ public final class ToolRegistry {
     }
 
     /**
+     * Brokered remote-machine tools, registered lazily only when the session has attached at least
+     * one remote host ({@link RemoteOutside#hasAny}): pure local chats carry zero extra tool schema
+     * tokens.
+     */
+    public ToolRegistry withRemote(Path root) {
+        return withRemote(root, false);
+    }
+
+    /**
+     * Brokered remote-machine tools, registered lazily only when at least one remote host is
+     * attached. When {@code readOnly} is true (for example in plan mode), only inspection tools
+     * ({@code remote_exec}, whose command classifier still enforces read-only rules, and
+     * {@code remote_read}) are advertised so mutating schemas do not invite refused calls.
+     */
+    public ToolRegistry withRemote(Path root, boolean readOnly) {
+        if (!RemoteOutside.hasAny(root)) return this;
+        add(new RemoteExecTool(root));
+        add(new RemoteReadTool(root));
+        if (!readOnly) {
+            PathScope localScope = scope != null ? scope : new PathScope(root);
+            add(new RemoteEditTool(root));
+            add(new RemoteWriteTool(root));
+            add(new RemoteTransferTool(root, localScope));
+        }
+        return this;
+    }
+
+    /**
      * Read-only surface for review / investigate: no write / edit / replace tools — the familiar reads and
      * reasons and reports, it does not modify files. Shell stays (git diff, grep, cat are how you navigate a
      * review), bounded by the same PathScope.
      */
     public static ToolRegistry readOnly(Path projectRoot, LspClient lsp) {
-        PathScope scope = new PathScope(projectRoot);
+        return readOnly(new PathScope(projectRoot), lsp);
+    }
+
+    /** Read-only surface bound to a caller-supplied {@link PathScope}. */
+    public static ToolRegistry readOnly(PathScope scope, LspClient lsp) {
+        Path projectRoot = scope.root();
         boolean commands = Sandbox.commandsRun(projectRoot);
         ToolRegistry reg = new ToolRegistry().scope(scope)
                 .add(new ReadFileTool(scope))

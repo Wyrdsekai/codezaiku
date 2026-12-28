@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 /** The translation to and from OpenAI's Responses API: the input items, the reasoning carried back, the tools, no sampling fields, the usage with the cache's share. */
@@ -107,5 +109,99 @@ class ResponsesTest {
         assertEquals("function_call", in.get(2).path("type").asText()); assertEquals("call_2", in.get(2).path("call_id").asText());
         assertEquals("function_call_output", in.get(3).path("type").asText()); assertEquals("page text", in.get(3).path("output").asText());
         assertTrue(message.path("content").isNull(), "a reply that only called tools has no text");
+    }
+
+    @Test
+    void aStreamedReplyEmitsTextThinkingAndPreservesReasoningItems() throws Exception {
+        String completedPayload = "{\"id\":\"resp_s1\",\"model\":\"gpt-6.1-sol\",\"status\":\"completed\",\"output\":["
+                + "{\"type\":\"reasoning\",\"id\":\"rs_9\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Plan first.\"}],\"encrypted_content\":\"enc_xyz\"},"
+                + "{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Looking now.\"}]},"
+                + "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_7\",\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"author\\\"}\"}],"
+                + "\"usage\":{\"input_tokens\":10120,\"input_tokens_details\":{\"cached_tokens\":9000},\"output_tokens\":30,\"output_tokens_details\":{\"reasoning_tokens\":12},\"total_tokens\":10150}}";
+        StringBuilder shown = new StringBuilder(), thought = new StringBuilder();
+        Responses.Reply reply = new Responses.Reply(shown::append, thought::append);
+        for (String line : List.of(
+                "",
+                "event: response.created",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_s1\",\"status\":\"in_progress\"}}",
+                "event: response.in_progress",
+                "data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_s1\",\"status\":\"in_progress\"}}",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_9\"}}",
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"Plan \"}",
+                "data: {\"type\":\"response.reasoning_text.delta\",\"output_index\":0,\"delta\":\"first.\"}",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"Looking \"}",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"now.\"}",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_7\",\"name\":\"search\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"{\\\"q\\\":\\\"author\\\"}\"}",
+                "data: {\"type\":\"response.completed\",\"response\":" + completedPayload + "}",
+                "data: [DONE]")) {
+            reply.line(line);
+        }
+        assertTrue(reply.started() && reply.complete() && reply.error() == null);
+        assertEquals("Looking now.", shown.toString(), "non-finishing tool arguments must not leak to onText");
+        assertEquals("Plan first.", thought.toString());
+        ObjectNode streamed = reply.response("gpt-6.1-sol");
+        ObjectNode direct = Responses.response(M.readTree(completedPayload), "gpt-6.1-sol");
+        assertEquals(direct, streamed, "streamed response shape must be identical to non-streamed Responses.response");
+        assertEquals("enc_xyz", streamed.path("choices").get(0).path("message").path(Responses.REASONING).get(0).path("encrypted_content").asText());
+    }
+
+    @Test
+    void aFinishingToolStreamsItsSummaryOrReasonThroughSummaryStream() {
+        StringBuilder doneShown = new StringBuilder();
+        Responses.Reply done = new Responses.Reply(doneShown::append, null);
+        for (String line : List.of(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"summary\\\":\\\"ignored\\\"}\"}",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"task_done\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"sum\"}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"mary\\\":\\\"Line 1\\\\\"}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"nLine 2\\\"}\"}",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"task_done\",\"arguments\":\"{\\\"summary\\\":\\\"Line 1\\\\nLine 2\\\"}\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}")) {
+            done.line(line);
+        }
+        assertEquals("Line 1\nLine 2", doneShown.toString());
+        assertTrue(done.started() && done.complete());
+
+        StringBuilder blockedShown = new StringBuilder();
+        Responses.Reply blocked = new Responses.Reply(blockedShown::append, null);
+        for (String line : List.of(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c3\",\"name\":\"task_blocked\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"rea\"}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"son\\\":\\\"Missing credentials\\\"}\"}"
+        )) {
+            blocked.line(line);
+        }
+        assertEquals("Missing credentials", blockedShown.toString());
+        assertTrue(blocked.started() && !blocked.complete());
+    }
+
+    @Test
+    void anIncompleteFailedOrErrorStreamIsCapturedProperly() {
+        Responses.Reply cut = new Responses.Reply(null, null);
+        cut.line("data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r_cut\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Half\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":5}}}");
+        assertTrue(cut.complete());
+        assertNull(cut.error());
+        assertEquals("length", cut.response("m").path("choices").get(0).path("finish_reason").asText());
+
+        Responses.Reply failed = new Responses.Reply(null, null);
+        failed.line("data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_fail\",\"status\":\"in_progress\"}}");
+        failed.line("data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_fail\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"upstream failed\"}}}");
+        failed.line("data: not-json");
+        assertFalse(failed.started());
+        assertFalse(failed.complete());
+        assertEquals("server_error", failed.errorCode());
+        assertEquals("upstream failed", failed.error());
+
+        Responses.Reply flatErr = new Responses.Reply(null, null);
+        flatErr.line("data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"too fast\"}");
+        assertEquals("rate_limit_exceeded", flatErr.errorCode());
+        assertEquals("too fast", flatErr.error());
+
+        Responses.Reply nestedErr = new Responses.Reply(null, null);
+        nestedErr.line("data: {\"type\":\"error\",\"error\":{\"code\":\"overloaded_error\",\"message\":\"busy\"}}");
+        assertEquals("overloaded_error", nestedErr.errorCode());
+        assertEquals("busy", nestedErr.error());
     }
 }

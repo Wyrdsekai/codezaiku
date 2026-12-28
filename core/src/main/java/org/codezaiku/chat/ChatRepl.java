@@ -5,6 +5,8 @@ import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.GitDirGuard;
 import org.codezaiku.exec.GitOutside;
 import org.codezaiku.exec.JobGroup;
+import org.codezaiku.exec.RemoteOutside;
+import org.codezaiku.exec.RemoteTarget;
 import org.codezaiku.exec.RulePaths;
 import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
@@ -16,12 +18,17 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 
+import org.codezaiku.drive.Ceiling;
 import org.codezaiku.drive.DriveClient;
 import org.codezaiku.drive.Auto;
 import org.codezaiku.drive.SavedModels;
 import org.codezaiku.drive.Spend;
 import org.codezaiku.library.Library;
+import org.codezaiku.tools.OutputStore;
+import org.codezaiku.tools.ReadOutputTool;
 import org.codezaiku.tools.ShellTool;
 import org.codezaiku.library.LibraryIndex;
 import org.codezaiku.loop.FamiliarLoop;
@@ -32,7 +39,6 @@ import org.codezaiku.tools.GivenAddresses;
 import org.codezaiku.tools.Outbound;
 import org.codezaiku.tools.PathScope;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -40,15 +46,21 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.codezaiku.Config;
 import org.codezaiku.AtEnd;
@@ -101,16 +113,173 @@ import org.slf4j.LoggerFactory;
 public final class ChatRepl {
 
     private final Path root;
-    private String driveUrl;
-    private String model;
+    private volatile String driveUrl;
+    private volatile String model;
     private DriveClient drive;
     /** The saved model the session runs on, when it was chosen by one; its effort and prices apply. */
-    private SavedModels.Entry entry;
+    private volatile SavedModels.Entry entry;
+    /** Persistent wire-level conversation state carried across turns and saved to {@code .messages.jsonl}. */
+    private volatile FamiliarLoop.Carried conversationState;
+    /** Extra local directories explicitly added via {@code --add-dir} or {@code /add-dir}. */
+    private final List<Path> extraDirs = new CopyOnWriteArrayList<>();
+    /** Optional per-session spending limit ({@code --max-usd} or {@code /budget}); off by default. */
+    private volatile Ceiling budget;
+    /** Per-session scratch store for oversized tool outputs inspectable via {@code read_output}. */
+    private OutputStore outputStore;
+    /** {@code {mtimeMillis, size}} of project files read in this session, for external drift detection. */
+    private final Map<Path, long[]> readStamps = new ConcurrentHashMap<>();
+    private volatile int lastContextWindow = 0;
+    private volatile int lastPromptTokens = 0;
+    /** Concise notice queued by {@code /undo} to prepend into the next user turn without breaking message alternation. */
+    private volatile String pendingUndoNote;
     /** The tokens since the session started, or since the last /model: what the ledger gets at the switch or the end. */
     private final long[] chatUsage = new long[4];
+    /** Tokens already settled across earlier /model switches in this session, so WebChat reports per-session totals. */
+    private long settledPromptTokens;
+    private long settledCompletionTokens;
+    /** Session-only opt-in removing the OS sandbox and project-root file confinement. */
+    private volatile boolean fullAccess;
+    /** Policy gates: network-bound web chats disable full-access and remote hosts unless explicitly opted in. */
+    private volatile boolean allowFullAccess = true;
+    private volatile boolean allowRemote = true;
+    /** Remote hosts queued before {@link #run()} (from {@code --remote} or {@code /switch}). */
+    private final List<String> initialRemotes = new ArrayList<>();
+    private volatile String initialActiveRemote;
+    /** Snapshot of attached remotes captured on {@code /switch} before {@code run()}'s finally clears them. */
+    private volatile List<String> switchRemotes = List.of();
+    private volatile String switchActiveRemote;
+    /** Startup warnings collected in {@link #run()} before {@code io} is opened. */
+    private final List<String> startupNotices = new ArrayList<>();
 
     /** The saved model this session starts on (codezaiku chat --model <name>). */
     public ChatRepl entry(SavedModels.Entry e) { this.entry = e; return this; }
+
+    /** Start with session full-access mode enabled (honoured only when {@link #allowFullAccess} permits it). */
+    public ChatRepl fullAccess(boolean on) { this.fullAccess = on; return this; }
+
+    /** Whether {@code /full-access} is permitted in this session (false by default on network-bound web chats). */
+    public ChatRepl allowFullAccess(boolean allow) { this.allowFullAccess = allow; return this; }
+
+    /** Whether {@code /remote} is permitted in this session (false by default on network-bound web chats). */
+    public ChatRepl allowRemote(boolean allow) { this.allowRemote = allow; return this; }
+
+    /** Queue a remote host spec to attach when the session starts (from {@code --remote} or {@code /switch}). */
+    public ChatRepl addRemote(String hostSpec) {
+        if (hostSpec != null && !hostSpec.isBlank()) initialRemotes.add(hostSpec.strip());
+        return this;
+    }
+
+    /** Preferred initial active remote host when multiple remotes are queued (e.g. across {@code /switch}). */
+    public ChatRepl activeRemote(String hostSpec) {
+        this.initialActiveRemote = hostSpec == null || hostSpec.isBlank() ? null : hostSpec.strip();
+        return this;
+    }
+
+    /** Optional per-session spending limit ({@code --max-usd}); 0 leaves it off. */
+    public ChatRepl budget(double maxUsd) {
+        if (maxUsd == 0) { this.budget = null; return this; }
+        if (!Double.isFinite(maxUsd) || maxUsd < 0) {
+            throw new IllegalArgumentException("--max-usd must be a positive number");
+        }
+        this.budget = new Ceiling(maxUsd);
+        return this;
+    }
+
+    /** Carry an existing spending ceiling (with cumulative spend intact) across {@code /switch}. */
+    public ChatRepl budget(Ceiling ceiling) { this.budget = ceiling; return this; }
+
+    /** Explicitly allow an extra local directory outside the project root ({@code --add-dir}). */
+    public ChatRepl addDir(Path dir) {
+        if (dir == null) return this;
+        if (!allowFullAccess) {
+            throw new IllegalArgumentException(
+                    "adding directories outside the project is disabled on a network-bound web chat; restart with --allow-full-access to permit it");
+        }
+        Path resolved = resolveExistingDir(dir);
+        if (resolved == null) throw new IllegalArgumentException("not a directory: " + dir);
+        String refusal = addDirRefusal(resolved);
+        if (refusal != null) throw new IllegalArgumentException(refusal);
+        if (!resolved.equals(root) && !extraDirs.contains(resolved)) extraDirs.add(resolved);
+        return this;
+    }
+
+    /** For tests: supply a pre-populated scratch output store. */
+    ChatRepl outputStore(OutputStore store) { this.outputStore = store; return this; }
+
+    public String currentDriveUrl() { return driveUrl; }
+    public String currentModel() { return model; }
+    public String currentModelName() {
+        SavedModels.Entry e = entry;
+        return e == null || e.name() == null || e.name().isBlank() ? model : e.name();
+    }
+    public SavedModels.Entry currentEntry() { return entry; }
+    public ChatConsent.Mode currentMode() { return consent.mode(); }
+    public Ceiling budget() { return budget; }
+    public int lastPromptTokens() { return lastPromptTokens; }
+    public int lastContextWindow() { return lastContextWindow; }
+    public List<Path> extraDirs() { return List.copyOf(extraDirs); }
+    public boolean isFullAccess() { return fullAccess; }
+    public List<String> attachedRemotes() { return RemoteOutside.attached(root); }
+    public String activeRemote() { return RemoteOutside.active(root); }
+    public List<String> switchRemotes() { return switchRemotes; }
+    public String switchActiveRemote() { return switchActiveRemote; }
+
+    public boolean streamingEnabled() {
+        String v = Config.get("CODEZAIKU_STREAM", "").strip();
+        return !v.equalsIgnoreCase("off") && !v.equalsIgnoreCase("false") && !v.equals("0");
+    }
+
+    /** Cumulative {@code {prompt, completion}} tokens for this session alone (safe across concurrent web chats). */
+    public synchronized long[] sessionTokens() {
+        return new long[]{settledPromptTokens + chatUsage[0], settledCompletionTokens + chatUsage[3]};
+    }
+
+    private static final Set<String> FORBIDDEN_ADD_DIRS = Set.of(
+            "/etc", "/usr", "/var", "/proc", "/sys", "/private/etc", "/private/var");
+
+    private Path resolveDirArg(String raw) {
+        String s = raw.replace('\\', '/').strip();
+        if (s.equals("~") || s.startsWith("~/")) {
+            Path home = Path.of(System.getProperty("user.home", "")).toAbsolutePath().normalize();
+            return s.equals("~") ? home : home.resolve(s.substring(2)).normalize();
+        }
+        return Path.of(raw);
+    }
+
+    private Path resolveExistingDir(Path dir) {
+        Path abs = dir.isAbsolute() ? dir.normalize() : root.resolve(dir).normalize();
+        return Files.isDirectory(abs) ? abs : null;
+    }
+
+    /** Rejects overly broad or sensitive roots for {@code /add-dir} so it cannot act as an unconfirmed full-access bypass. */
+    private String addDirRefusal(Path dir) {
+        if (fullAccess) return null;
+        Path real;
+        try { real = dir.toRealPath(); } catch (IOException e) { real = dir; }
+        Path userHome = Path.of(System.getProperty("user.home", "")).toAbsolutePath().normalize();
+        Path cfgHome = Config.home().toAbsolutePath().normalize();
+        for (Path p : List.of(dir, real)) {
+            if (p.getParent() == null) {
+                return "refused: cannot add a filesystem root (" + dir + ") — choose a specific directory, or enable /full-access on";
+            }
+            if (p.equals(userHome) || ChatConsent.isSensitiveScanRoot(p.toString())) {
+                return "refused: cannot add " + dir + " (broad home or system root) — choose a narrower directory, or enable /full-access on";
+            }
+            if (p.equals(cfgHome) || p.startsWith(cfgHome) || ChatConsent.isSensitivePath(p.resolve("config").toString())) {
+                return "refused: cannot add configuration directory " + dir;
+            }
+            String norm = p.toString().replace('\\', '/');
+            while (norm.length() > 1 && norm.endsWith("/")) norm = norm.substring(0, norm.length() - 1);
+            String low = norm.toLowerCase(Locale.ROOT);
+            if (FORBIDDEN_ADD_DIRS.contains(low) || low.startsWith("/proc/") || low.startsWith("/sys/")) {
+                return "refused: cannot add system directory " + dir + " — choose a specific project directory, or enable /full-access on";
+            }
+            if (ChatConsent.isSensitivePath(p.toString())) {
+                return "refused: cannot add sensitive directory " + dir + " — enable /full-access on if you intentionally need it";
+            }
+        }
+        return null;
+    }
 
     /**
      * The tokens so far, through a router who served them, and how many answers came without counts, on the ledger against the model
@@ -130,7 +299,13 @@ public final class ChatRepl {
         ChatSession s = session;
         if (s != null) synchronized (turnWriting) {   // the turn's own end may be writing it at this moment
             if (turnOpen.compareAndSet(true, false)) { s.turnDone(); s.log("agent", ENDED_IN_TURN); }   // as a stopped turn is written
-            if (s.turns() > 0) s.save(); else s.discard();
+            if (s.turns() > 0) {
+                FamiliarLoop.Carried cs = conversationState;
+                if (cs != null) s.saveMessages(cs.history(), cs.checkpoint());
+                s.save();
+            } else {
+                s.discard();
+            }
         }
         settleSpend();
     }
@@ -140,6 +315,8 @@ public final class ChatRepl {
         if (chatUsage[0] + chatUsage[3] == 0 && tally.unreported() == 0) return;
         SavedModels.Entry e = entry != null ? entry : SavedModels.choose(driveUrl, model).entry();
         try { Spend.record("chat", root, e, chatUsage.clone(), e.cost(chatUsage), 0, null, null, e.model(), null, tally.servedBy(), tally.unreported()); } catch (IOException ex) { /* the ledger is a convenience, never a reason to stop */ }
+        settledPromptTokens += chatUsage[0];
+        settledCompletionTokens += chatUsage[3];
         Arrays.fill(chatUsage, 0);
     }
     private final int maxTurns;
@@ -164,9 +341,9 @@ public final class ChatRepl {
     private volatile boolean showThinking =
             List.of("all", "think", "thinking")
                     .contains(Config.get("CODEZAIKU_STREAM", "").toLowerCase(Locale.ROOT));
-    /** The plan step: auto = for build-sized asks (the default), on = every turn, off = never. */
+    /** The plan step: off by default; auto = for build-sized asks, on = every turn. */
     enum PlanMode { auto, on, off }
-    private volatile PlanMode planMode = PlanMode.auto;
+    private volatile PlanMode planMode = PlanMode.off;
     /** A line typed at the stop question that was a command; the main loop takes it before reading the keyboard again. */
     private String queuedLine = null;
     private ChatSession session;
@@ -258,6 +435,7 @@ public final class ChatRepl {
         this.consent = new ChatConsent(mode, this::askUser,
                 ChatSession.storeDir(this.root).resolve("consent"),
                 Path.of(System.getProperty("user.home"), ".codezaiku", "chat", "consent"))
+                .projectRoot(this.root)
                 .rulings(r -> { if (session != null) session.decided(r); });   // a ruling rides every later turn in the restate
         if (fromId != null) {
             // --from <id>: onboard before the first message, so even turn one knows the history.
@@ -311,27 +489,69 @@ public final class ChatRepl {
         }
     }
 
+    /** Wire confirmation, live output, secret prompter, and output store onto {@link RemoteOutside}. */
+    private void registerRemoteCallbacks() {
+        RemoteOutside.asker(root, new RemoteOutside.Asker() {
+            @Override public String ask(String host, String key, String what, List<String> preview, boolean mutating) {
+                return consent.remoteAct(host, key, what, preview, mutating);
+            }
+            @Override public void liveOut(String host, String chunk) {
+                if (io != null && chunk != null && !chunk.isEmpty()) io.printToolOut("[" + host + "] " + chunk);
+            }
+        });
+        RemoteOutside.secretPrompter(root, prompt -> io == null ? null : io.readSecret(prompt));
+        if (outputStore != null) RemoteOutside.outputStore(root, outputStore);
+    }
+
     /** Runs until the person leaves. Returns a process exit code. */
     public int run() throws IOException {
         DriveClient.countInto(chatUsage);
-        // a host the closed network refused a command of this chat is put to the person; a yes lasts until the chat ends
-        Sandbox.asker(root, consent::letHostIn);
-        // a push or a pull request to open is put to the person, every time; what their own hook said of a push is shown to them
-        GitOutside.asker(root, new GitOutside.Asker() {
-            @Override public String ask(String key, String what, List<String> preview) { return consent.gitAct(key, what, preview); }
-            @Override public void told(String line) { for (String l : line.split("\n")) io.println("     " + l); }
-        });
-        GitDirGuard.asker(root, consent::gitKeep);         // what a command changes in the repository's own settings is put back; the person may keep it
         AtEnd.Task ending = AtEnd.add(this::endedByTheProgram);
-        RulePaths.jobBegins(root);   // the chat is one job: what its commands may reach is settled at its start, again at the next chat's
-        try { return runChat(); }
-        finally {
-            RulePaths.jobEnds(root);   // the chat's group ends here, before the put-back below (JobGroup)
+        boolean jobBegun = false;
+        try {
+            // a host the closed network refused a command of this chat is put to the person; a yes lasts until the chat ends
+            Sandbox.asker(root, consent::letHostIn);
+            // a push or a pull request to open is put to the person, every time; what their own hook said of a push is shown to them
+            GitOutside.asker(root, new GitOutside.Asker() {
+                @Override public String ask(String key, String what, List<String> preview) { return consent.gitAct(key, what, preview); }
+                @Override public void told(String line) { for (String l : line.split("\n")) io.println("     " + l); }
+            });
+            GitDirGuard.asker(root, consent::gitKeep);         // what a command changes in the repository's own settings is put back; the person may keep it
+            startupNotices.clear();
+            if (fullAccess && allowFullAccess) {
+                Sandbox.fullAccess(root, true);
+                consent.fullAccess(true);
+            } else {
+                fullAccess = false;
+            }
+            registerRemoteCallbacks();
+            if (allowRemote) {
+                for (String spec : initialRemotes) {
+                    try {
+                        RemoteOutside.attach(root, spec);
+                    } catch (IllegalArgumentException e) {
+                        startupNotices.add("remote '" + spec + "': " + e.getMessage());
+                    }
+                }
+                if (initialActiveRemote != null && RemoteOutside.attached(root).contains(initialActiveRemote)) {
+                    RemoteOutside.use(root, initialActiveRemote);
+                }
+            }
+            RulePaths.jobBegins(root);   // the chat is one job: what its commands may reach is settled at its start, again at the next chat's
+            jobBegun = true;
+            return runChat();
+        } finally {
+            if (jobBegun) RulePaths.jobEnds(root);   // the chat's group ends here, before the put-back below (JobGroup)
             boolean mine = ending.claim();   // false when the program is ending: its end records the spend
             try {
                 String leftRunning = JobGroup.line(JobGroup.lastEnded(root));
                 if (io != null && leftRunning != null) io.println(leftRunning);
                 Sandbox.asker(root, null); GitOutside.asker(root, null); GitDirGuard.asker(root, null);
+                Sandbox.clearFullAccess(root);
+                RemoteOutside.asker(root, null);
+                RemoteOutside.secretPrompter(root, null);
+                RemoteOutside.outputStore(root, null);
+                RemoteOutside.clear(root);
                 List<String> left = GitDirGuard.ended(root, 0, false);             // only what was put back after the last command, which nobody was asked about
                 if (io != null) for (String l : left) io.println(l);
                 DriveClient.stopCounting();
@@ -348,6 +568,10 @@ public final class ChatRepl {
             logs.console("info");
         }
         io = givenIo != null ? givenIo : ChatIo.open();
+        io.completer(this::complete);
+        if (outputStore == null) {
+            outputStore = new OutputStore(ChatSession.storeDir(root).resolve("outputs"));
+        }
         // The rewind covers the budget: a REAL cap (not the unlimited sentinel) becomes the undo
         // depth, so granting 100 turns means being able to take all 100 back. The undo unit is the
         // USER turn — one journal record per message, first-touch pre-image per path — so /undo 1
@@ -357,6 +581,8 @@ public final class ChatRepl {
         int suggested = maxTurns >= 1_000_000 ? ChatJournal.DEFAULT_DEPTH
                 : Math.max(ChatJournal.DEFAULT_DEPTH, maxTurns);
         journal = new ChatJournal(root, ChatSession.storeDir(root), suggested);
+        journal.fullAccess(fullAccess);
+        RemoteOutside.outputStore(root, outputStore);
         memory = new ChatMemory(ChatSession.storeDir(root));
         tasks = new ChatTasks(ChatSession.storeDir(root).resolve("tasks"), line -> {
             // May arrive while the person is typing; the io picks the safe way to show it.
@@ -368,16 +594,36 @@ public final class ChatRepl {
                 Config.get("CODEZAIKU_MCP_SERVERS"), root,
                 line -> { if (io != null) io.println("  ! " + line); });
         banner(io);
+        for (String notice : startupNotices) io.println("  ! " + notice);
+        LspClient lsp = null;
         try (LibraryIndex index = new LibraryIndex(FamiliarMain.libraryIndexDir())) {
             drive = new DriveClient(driveUrl, model).effort(entry == null ? null : entry.effort());
-            var lsp = LspClient.forProject(root, ProjectFacts.language(root));
+            if (budget != null) {
+                try {
+                    drive.ceiling(budget, Ceiling.pricesFor(entry, model, driveUrl));
+                } catch (Ceiling.Unpriced e) {
+                    io.println("  ! " + e.getMessage());
+                    io.println("  ! budget turned off for now — set prices or run /budget <amount> after switching models");
+                    budget = null;
+                }
+            }
+            if (!isBroadHostRoot(root)) {
+                lsp = LspClient.forProject(root, ProjectFacts.language(root));
+            }
             var library = new Library();
             lspRef = lsp; libraryRef = library; indexRef = index; ioRef = io;
             while (true) {
                 reportLanded(io);
+                // Keep '[' and ' / ' out of the main prompt: WebChat.Loop.state() uses them to tell approval questions from idle.
+                String activeRemote = RemoteOutside.active(root);
+                String safeRemote = activeRemote == null ? null : activeRemote.replace("[", "").replace("]", "");
+                String mainPrompt = consent.mode()
+                        + (fullAccess ? " · FULL ACCESS" : "")
+                        + (safeRemote != null ? " · @" + safeRemote : "")
+                        + " > ";
                 String line;
-                if (queuedLine != null) { line = queuedLine; queuedLine = null; io.println(consent.mode() + " > " + line); }
-                else line = io.readLine(consent.mode() + " > ");
+                if (queuedLine != null) { line = queuedLine; queuedLine = null; io.println(mainPrompt + line); }
+                else line = io.readMessage(mainPrompt);
                 if (line == null) break;                 // ctrl-D
                 line = line.strip();
                 if (line.isEmpty()) continue;
@@ -395,11 +641,15 @@ public final class ChatRepl {
             // not a transcript. The drive being down should not litter the store with files named
             // after a question that was never answered; the operator's very first run did exactly that,
             // and a transcript with no state beside it is a puzzle rather than a record.
+            if (lsp != null) lsp.close();
             if (tasks != null) tasks.shutdown();
             for (var mc : mcpClients) mc.close();
+            if (outputStore != null) outputStore.clear();
             if (session != null && session.turns() == 0) {
                 session.discard();
             } else if (session != null) {
+                FamiliarLoop.Carried cs = conversationState;
+                if (cs != null) session.saveMessages(cs.history(), cs.checkpoint());
                 session.save();
                 io.println("");
                 io.println("saved  " + session.stateFile());
@@ -445,9 +695,154 @@ public final class ChatRepl {
             b.append("[attached ").append(rel).append(cut ? " — first " + AT_FILE_MAX_CHARS + " chars]" : "]")
              .append("\n```\n").append(red.text()).append("\n```").append(red.note()).append("\n\n");
             session.sawFile(rel);
+            recordReadStamp(f);
             io.println("  · attached " + rel + (cut ? " (truncated)" : ""));
         }
         return b.toString();
+    }
+
+    private static final List<String> SLASH_COMMANDS = List.of(
+            "/help", "/status", "/mode", "/model", "/plan", "/full-access", "/remote",
+            "/compact", "/budget", "/add-dir",
+            "/undo", "/diff", "/test", "/commit", "/trust", "/trusted", "/forget",
+            "/sessions", "/resume", "/onboard", "/handoff", "/new", "/switch", "/carry",
+            "/note", "/unnote", "/remember", "/forget-memory", "/memory", "/librarian",
+            "/research", "/setup", "/cost", "/tasks", "/thinking", "/logging",
+            "/state", "/sessionid", "/quit");
+
+    private static final Set<String> SKIP_COMPLETE = Set.of(
+            ".git", "node_modules", ".venv", "venv", "__pycache__", "build", "target", ".gradle", ".pytest_cache");
+
+    /** Context-aware tab completion for slash commands, {@code /model <saved>}, and {@code @path}. */
+    List<String> complete(String beforeCursor, String word) {
+        String before = beforeCursor == null ? "" : beforeCursor;
+        String w = word == null ? "" : word;
+        String trimmed = before.stripLeading();
+        if (trimmed.startsWith("/") && !trimmed.contains(" ")) {
+            String low = w.toLowerCase(Locale.ROOT);
+            List<String> out = new ArrayList<>();
+            for (String cmd : SLASH_COMMANDS) {
+                if (cmd.startsWith(low)) out.add(cmd);
+            }
+            return out;
+        }
+        if (trimmed.startsWith("/model ")) {
+            String rest = trimmed.substring("/model ".length());
+            if (!rest.contains(" ")) {
+                String low = w.toLowerCase(Locale.ROOT);
+                List<String> out = new ArrayList<>();
+                if ("auto".startsWith(low)) out.add("auto");
+                for (String name : SavedModels.all().keySet()) {
+                    if (SavedModels.DEFAULT.equals(name)) continue;
+                    if (name.toLowerCase(Locale.ROOT).startsWith(low)) out.add(name);
+                }
+                Collections.sort(out);
+                return out;
+            }
+        }
+        if (trimmed.startsWith("/full-access ")) {
+            String rest = trimmed.substring("/full-access ".length());
+            if (!rest.contains(" ")) {
+                String low = w.toLowerCase(Locale.ROOT);
+                List<String> out = new ArrayList<>();
+                for (String opt : List.of("on", "off")) {
+                    if (opt.startsWith(low)) out.add(opt);
+                }
+                return out;
+            }
+        }
+        if (trimmed.startsWith("/remote ")) {
+            String rest = trimmed.substring("/remote ".length());
+            String low = w.toLowerCase(Locale.ROOT);
+            if (!rest.contains(" ")) {
+                List<String> out = new ArrayList<>();
+                for (String sub : List.of("add", "use", "list", "off")) {
+                    if (sub.startsWith(low)) out.add(sub);
+                }
+                return out;
+            }
+            if (rest.startsWith("add ")) {
+                String hostPart = rest.substring("add ".length());
+                if (!hostPart.contains(" ")) {
+                    List<String> out = new ArrayList<>();
+                    for (String alias : RemoteTarget.sshConfigAliases()) {
+                        if (alias.toLowerCase(Locale.ROOT).startsWith(low)) out.add(alias);
+                    }
+                    return out;
+                }
+            }
+            if (rest.startsWith("use ") || rest.startsWith("off ")) {
+                String hostPart = rest.substring(4);
+                if (!hostPart.contains(" ")) {
+                    List<String> out = new ArrayList<>();
+                    for (String host : RemoteOutside.attached(root)) {
+                        if (host.toLowerCase(Locale.ROOT).startsWith(low)) out.add(host);
+                    }
+                    return out;
+                }
+            }
+        }
+        if (w.startsWith("@")) {
+            String relPrefix = w.substring(1).replace('\\', '/');
+            int slash = relPrefix.lastIndexOf('/');
+            String dirPart = slash < 0 ? "" : relPrefix.substring(0, slash);
+            Path searchDir = dirPart.isEmpty() ? root : root.resolve(dirPart).normalize();
+            if (!searchDir.startsWith(root)) return List.of();
+            String lowPrefix = relPrefix.toLowerCase(Locale.ROOT);
+            List<String> out = new ArrayList<>();
+            for (Descent.Entry e : Descent.walkIn(root, searchDir,
+                    d -> SKIP_COMPLETE.contains(d.getFileName().toString()), 1, 200)) {
+                String rel = root.relativize(e.path()).toString().replace('\\', '/');
+                if (e.folder()) rel = rel + "/";
+                if (rel.toLowerCase(Locale.ROOT).startsWith(lowPrefix)) {
+                    out.add("@" + rel);
+                    if (out.size() >= 50) break;
+                }
+            }
+            return out;
+        }
+        return List.of();
+    }
+
+    /** Record {@code {mtimeMillis, size}} for a project file just read or written by this session. */
+    private void recordReadStamp(Path file) {
+        if (file == null) return;
+        Path norm = file.toAbsolutePath().normalize();
+        if (!norm.startsWith(root)) return;
+        BasicFileAttributes a = Descent.lookIn(root, norm);
+        if (a != null && a.isRegularFile()) {
+            readStamps.put(norm, new long[]{a.lastModifiedTime().toMillis(), a.size()});
+        }
+    }
+
+    private void recordReadStamp(PathScope scope, String rel) {
+        if (rel == null || rel.isBlank()) return;
+        try {
+            Path resolved = scope.resolve(rel);
+            if (scope.inProjectRoot(resolved)) recordReadStamp(resolved);
+        } catch (RuntimeException ignored) { }
+    }
+
+    /** Detect files previously read in this session that changed or disappeared outside the agent. */
+    private String externalDriftNotes() {
+        if (readStamps.isEmpty()) return "";
+        List<String> drifted = new ArrayList<>();
+        for (Map.Entry<Path, long[]> e : new ArrayList<>(readStamps.entrySet())) {
+            Path f = e.getKey();
+            long[] was = e.getValue();
+            String rel = root.relativize(f).toString().replace('\\', '/');
+            BasicFileAttributes now = Descent.lookIn(root, f);
+            if (now == null || !now.isRegularFile()) {
+                drifted.add(rel + " (deleted)");
+                readStamps.remove(f);
+            } else if (now.lastModifiedTime().toMillis() != was[0] || now.size() != was[1]) {
+                drifted.add(rel + " (modified externally)");
+                readStamps.put(f, new long[]{now.lastModifiedTime().toMillis(), now.size()});
+            }
+        }
+        if (drifted.isEmpty()) return "";
+        return "[Note: files you read earlier changed on disk since the last turn — re-read before editing: "
+                + String.join(", ", drifted) + "]\n\n";
     }
 
     /** What {@code /v1/models} at {@code base} serves (comma-joined, may be empty), or null if dead. */
@@ -534,6 +929,69 @@ public final class ChatRepl {
      * How this chat's commands run, said at the start and again when a change of model changes it: a chat that goes from a
      * local model to a hosted one on a machine with no sandbox loses its commands for as long as it stays there.
      */
+    private static boolean isBroadHostRoot(Path dir) {
+        if (dir == null) return false;
+        Path norm = dir.toAbsolutePath().normalize();
+        if (norm.getParent() == null) return true;
+        String homeProp = System.getProperty("user.home", "");
+        if (!homeProp.isBlank()) {
+            Path home = Path.of(homeProp).toAbsolutePath().normalize();
+            if (norm.equals(home)) return true;
+        }
+        return false;
+    }
+
+    private void printStatus(ChatIo io) {
+        String sid = session != null ? session.id() : "(new — no turns yet)";
+        io.println("  session      " + sid + "  (" + root + ")");
+        String mLabel = (model != null && !model.isBlank()) ? model : "(server default)";
+        boolean streamOn = !"off".equalsIgnoreCase(Config.get("CODEZAIKU_STREAM", "on"));
+        io.println("  model        " + mLabel + "  @ " + driveUrl + (streamOn ? "  (streaming)" : "  (stream off)"));
+        String faState = fullAccess ? "ON (unsandboxed)"
+                : Sandbox.found().on() ? "off (sandboxed)" : "off (no OS sandbox)";
+        io.println("  mode         " + consent.mode()
+                + " · plan=" + planMode
+                + " · full-access=" + faState);
+        if (lastContextWindow > 0 && lastPromptTokens > 0) {
+            int pct = (int) Math.min(100, Math.round(lastPromptTokens * 100.0 / lastContextWindow));
+            io.println(String.format(Locale.ROOT, "  context      %,d / %,d tokens (%d%%)",
+                    lastPromptTokens, lastContextWindow, pct));
+        } else if (lastContextWindow > 0) {
+            io.println(String.format(Locale.ROOT, "  context      0 / %,d tokens", lastContextWindow));
+        } else {
+            io.println("  context      (no turns yet)");
+        }
+        long pt = DriveClient.SESSION_PROMPT_TOKENS.get();
+        long ct = DriveClient.SESSION_COMPLETION_TOKENS.get();
+        Ceiling b = budget;
+        String budgetStr = b == null ? "off"
+                : String.format(Locale.ROOT, "$%.4f / $%.2f", b.spent(), b.amount());
+        io.println(String.format(Locale.ROOT, "  tokens       %,d prompt + %,d completion · budget: %s",
+                pt, ct, budgetStr));
+        if (!extraDirs.isEmpty()) {
+            List<String> dirs = new ArrayList<>();
+            for (Path d : extraDirs) dirs.add(d.toString());
+            io.println("  extra dirs   " + String.join(", ", dirs));
+        }
+        List<String> remotes = RemoteOutside.attached(root);
+        if (remotes.isEmpty()) {
+            io.println("  remotes      none  (/remote add <host>)");
+        } else {
+            String act = RemoteOutside.active(root);
+            List<String> parts = new ArrayList<>();
+            for (String h : remotes) {
+                RemoteTarget.Host info = RemoteOutside.hostInfo(root, h);
+                String tag = (h.equals(act) ? "*" : "") + h;
+                if (info != null) {
+                    tag += " [" + info.os().name().toLowerCase(Locale.ROOT)
+                            + (info.hasRsync() ? ", rsync" : ", scp") + "]";
+                }
+                parts.add(tag);
+            }
+            io.println("  remotes      " + String.join("  ", parts));
+        }
+    }
+
     private void saySandbox(ChatIo io) {
         boolean hosted = SavedModels.hosted(driveUrl);
         Sandbox.model(root, hosted);
@@ -587,10 +1045,17 @@ public final class ChatRepl {
         // surprising — the banner already showed the path and it was still missed, because nobody
         // reads a path they expected. Naming the repo ABOVE it is what turns a confusing session
         // into an obvious one. Reported from a real first run.
-        Path above = gitRootAbove(root);
-        if (above != null) {
-            io.println("  note: only files under this directory are in scope.");
-            io.println("        for the whole project, run from " + above);
+        if (isBroadHostRoot(root)) {
+            if (!fullAccess) {
+                io.println("  note: running in " + root + " — local shell stays sandboxed without ~/.ssh.");
+                io.println("        use /remote add <host> for SSH, /full-access on for host shell, or /switch <dir> for a project.");
+            }
+        } else {
+            Path above = gitRootAbove(root);
+            if (above != null) {
+                io.println("  note: only files under this directory are in scope.");
+                io.println("        for the whole project, run from " + above);
+            }
         }
         io.println("drive " + driveUrl + " · " + consent.mode() + " — " + consent.mode().description());
         saySandbox(io);
@@ -613,7 +1078,7 @@ public final class ChatRepl {
             io.println("/help for commands, /quit to leave, ctrl-D leaves");
             io.println("  note: this chat was started with interrupts ignored, as a shell's background job is, so ctrl-C and SIGINT do not");
             io.println("        stop a turn here; SIGTERM ends the chat, and what its commands started with it");
-        } else io.println("/help for commands, /quit to leave.  ctrl-C stops a turn, ctrl-D leaves");
+        } else io.println("/help for commands, /quit to leave.  ctrl-C stops a turn, ctrl-D leaves · Alt+Enter/Ctrl+J/\"\"\" for multiline");
         io.println("");
     }
 
@@ -684,6 +1149,8 @@ public final class ChatRepl {
                 msgs.addObject().put("role", "user").put("content", context + "\n\nTHE MESSAGE TO PLAN FOR:\n" + ask
                         + (changes.isEmpty() ? "" : "\n\nTHE PERSON'S CHANGES TO YOUR LAST PLAN (apply them):\n" + changes));
                 plan = drive.classify(msgs, 700).strip();
+            } catch (Ceiling.Reached e) {
+                throw e;
             } catch (Exception e) {
                 if (stopped.get()) {
                     Thread.interrupted();
@@ -736,8 +1203,8 @@ public final class ChatRepl {
                 + (mayDecline ? "If the message is a question, an opinion, or a change small enough to just do, reply with exactly: NO PLAN" : "Always write the plan.");
     }
 
-    private String workingAgreements() {
-        for (String name : new String[]{"FAMILIAR.md", "CLAUDE.md", "AGENTS.md"}) {
+    String workingAgreements() {
+        for (String name : new String[]{"FAMILIAR.md", "CLAUDE.md", "AGENTS.md", "GEMINI.md"}) {
             Path f = root.resolve(name);
             // into the prompt: read by descent from the project, so an instruction file that is a link out of the project (or becomes
             // one) gives nothing of the person's files, only as much as is shown (Descent); masked as a tool's answer is
@@ -765,6 +1232,7 @@ public final class ChatRepl {
             case "/help" -> {
                 io.println("  TALKING");
                 io.println("    just type — it asks before writing or running anything, showing the change first");
+                io.println("    multiline: Alt+Enter or Ctrl+J inserts a newline; trailing \\ or \"\"\" opens a block; Tab completes");
                 io.println("    @path in a message attaches that file (project files only)");
                 io.println("    /carry <note>  keep a note in mind for your next message, once (a switch from another project uses it)");
                 io.println("    /switch <folder|name>  move to another project, carrying where this chat got to (/switch alone lists the web chat's projects)");
@@ -773,15 +1241,20 @@ public final class ChatRepl {
                 io.println("    ctrl-C stops a running turn (twice quits) · ctrl-D leaves");
                 io.println("  PERMISSIONS");
                 io.println("    /mode [plan|ask|auto-edit|yolo]  how often it asks; bare shows it");
-                io.println("    /plan [auto|on|off]              a plan you approve before a build starts (auto: for build asks)");
+                io.println("    /plan [off|auto|on]              plan approval before a turn (default: off)");
+                io.println("    /full-access [on|off]            disable OS sandbox & project confinement for this session");
+                io.println("    /remote add|use|list|off         attach or switch brokered SSH remote hosts");
+                io.println("    /add-dir [path | remove <path>]  allow reading/writing an extra local directory");
                 io.println("    /trust project|global            keep this session's answers beyond it");
                 io.println("    /trusted                         every standing answer and where it lives");
                 io.println("    /forget                          clear this session's standing answers");
                 io.println("  WORKING");
-                io.println("    /undo [n]                        step back n agent actions (default 1)");
+                io.println("    /compact [focus]                 summarize older turns now, optionally focused on a topic");
+                io.println("    /budget [<dollars>|off]          show, set, or turn off a per-session spend limit (default: off)");
+                io.println("    /undo [n|remote]                 step back n local actions (default 1), or undo last remote file edit");
                 io.println("    /diff · /test                    what changed · run the test suite");
                 io.println("    /tasks                           background tasks (it can start them; you get told)");
-                io.println("    /cost                            tokens this session (what a metered drive bills)");
+                io.println("    /status · /cost                  session overview · tokens, context window, and active budget");
                 io.println("  THE LIBRARIAN");
                 io.println("    /setup librarian                 install ResearchZosho (the library) and set it up, here");
                 io.println("    /librarian <question>            what the shelves hold — no model, instant");
@@ -794,8 +1267,6 @@ public final class ChatRepl {
                 io.println("    /note [fact] · /unnote <fact>    pin a fact into the context — no model turn needed");
                 io.println("    /remember <fact> · /forget-memory  PROJECT memory: carried into every future session");
                 io.println("    /memory                          what this project remembers (it can save too — asks first)");
-                io.println("    /librarian <question>            ask The Librarian's shelves (the long-term library)");
-                io.println("    /research <topic>                work the stacks: live mind map; done submits · off discards");
                 io.println("    /state · /sessionid              what it remembers · this session's id + run log");
                 io.println("    /sessions · /resume [id]         list earlier ones · reopen (bare = latest)");
                 io.println("    /onboard <id>                    NEW session seeded from an old one");
@@ -803,8 +1274,254 @@ public final class ChatRepl {
                 io.println("  WATCHING");
                 io.println("    /thinking on|off                 show the model's reasoning as it streams");
                 io.println("    /logging [level]                 what reaches the screen; the file gets all");
-                io.println("    (CODEZAIKU_STREAM: on=the reply as it streams · all=also the thinking · unset=the reply whole, the default)");
+                io.println("    (CODEZAIKU_STREAM: unset/on=streams reply by default · all=also thinking · off=whole reply)");
                 io.println("  /quit leaves; everything is saved");
+            }
+            case "/status" -> printStatus(io);
+            case "/full-access" -> {
+                if (!allowFullAccess) {
+                    io.println("  full-access is disabled on a network-bound web chat; restart with --allow-full-access to permit it");
+                    break;
+                }
+                if (arg.isEmpty()) {
+                    io.println("  full-access: " + (fullAccess ? "on" : "off")
+                            + "  (/full-access on|off — session-only, never persisted)");
+                    break;
+                }
+                if (arg.equalsIgnoreCase("off")) {
+                    if (!fullAccess) {
+                        io.println("  full-access is already off");
+                        break;
+                    }
+                    fullAccess = false;
+                    Sandbox.fullAccess(root, false);
+                    consent.fullAccess(false);
+                    if (journal != null) journal.fullAccess(false);
+                    io.println("  full-access: off (OS sandbox and project-root confinement restored)");
+                    saySandbox(io);
+                    break;
+                }
+                if (arg.equalsIgnoreCase("on")) {
+                    if (fullAccess) {
+                        io.println("  full-access is already on");
+                        break;
+                    }
+                    io.println("  full-access removes the OS sandbox and project-root file confinement for THIS session only:");
+                    io.println("    - local commands run directly on this host with full filesystem and network access");
+                    io.println("    - file tools can reach paths outside " + root + " (sensitive paths still prompt)");
+                    io.println("    - never persisted; resets to sandboxed mode when this chat ends");
+                    if (SavedModels.hosted(driveUrl)) {
+                        io.println("  WARNING: this session uses a hosted model (" + driveUrl + ") — data read outside the project may be sent to that provider.");
+                    }
+                    String a = io.readLine("  enable full-access for this session? [y/N] > ");
+                    if (a == null || !(a.strip().equalsIgnoreCase("y") || a.strip().equalsIgnoreCase("yes"))) {
+                        io.println("  full-access stays off");
+                        break;
+                    }
+                    fullAccess = true;
+                    Sandbox.fullAccess(root, true);
+                    consent.fullAccess(true);
+                    if (journal != null) journal.fullAccess(true);
+                    io.println("  full-access: ON for this session (/full-access off to restore sandbox)");
+                    saySandbox(io);
+                    break;
+                }
+                io.println("  usage: /full-access [on|off]");
+            }
+            case "/remote" -> {
+                if (!allowRemote) {
+                    io.println("  remote hosts are disabled on a network-bound web chat; restart with --allow-remote to permit it");
+                    break;
+                }
+                if (arg.isEmpty() || arg.equalsIgnoreCase("list")) {
+                    List<String> remotes = RemoteOutside.attached(root);
+                    String active = RemoteOutside.active(root);
+                    if (remotes.isEmpty()) {
+                        io.println("  no remote hosts attached");
+                        io.println("  usage: /remote add <host> | /remote use <host> | /remote list | /remote off [host]");
+                    } else {
+                        io.println("  attached remote hosts:");
+                        for (String r : remotes) {
+                            RemoteTarget.Host info = RemoteOutside.hostInfo(root, r);
+                            String meta = info == null ? ""
+                                    : "  (" + info.os().name().toLowerCase(Locale.ROOT)
+                                      + (info.hasRsync() ? ", rsync" : ", scp") + ")";
+                            io.println("    " + (r.equals(active) ? "* " : "  ") + r + meta);
+                        }
+                        int undos = RemoteOutside.remoteUndoCount(root);
+                        if (undos > 0) {
+                            io.println("  " + undos + " remote edit(s) undoable — /undo remote");
+                        }
+                    }
+                    break;
+                }
+                String[] sub = arg.split("\\s+", 2);
+                String verb = sub[0].toLowerCase(Locale.ROOT);
+                String rest = sub.length > 1 ? sub[1].strip() : "";
+                switch (verb) {
+                    case "add" -> {
+                        if (rest.isEmpty()) {
+                            io.println("  usage: /remote add <[user@]host[:port]|ssh-alias>");
+                            break;
+                        }
+                        try {
+                            RemoteOutside.attach(root, rest);
+                            io.println("  attached remote host: " + rest
+                                    + " (active: " + RemoteOutside.active(root) + ")");
+                        } catch (IllegalArgumentException e) {
+                            io.println("  cannot attach remote host: " + e.getMessage());
+                        }
+                    }
+                    case "use" -> {
+                        if (rest.isEmpty()) {
+                            io.println("  usage: /remote use <host>");
+                            break;
+                        }
+                        try {
+                            RemoteOutside.use(root, rest);
+                            io.println("  active remote host: " + RemoteOutside.active(root));
+                        } catch (IllegalArgumentException e) {
+                            io.println("  " + e.getMessage());
+                        }
+                    }
+                    case "off" -> {
+                        if (rest.isEmpty()) {
+                            int count = RemoteOutside.attached(root).size();
+                            RemoteOutside.clear(root);
+                            registerRemoteCallbacks();
+                            io.println(count == 0 ? "  no remote hosts were attached"
+                                    : "  detached all remote hosts (" + count + ")");
+                        } else {
+                            boolean removed = RemoteOutside.detach(root, rest);
+                            if (removed) {
+                                String next = RemoteOutside.active(root);
+                                io.println("  detached remote host: " + rest
+                                        + (next == null ? " (no remote hosts left)" : " (active: " + next + ")"));
+                            } else {
+                                io.println("  remote host not attached: " + rest);
+                            }
+                        }
+                    }
+                    default -> io.println("  usage: /remote [add <host> | use <host> | list | off [host]]");
+                }
+            }
+            case "/compact" -> {
+                FamiliarLoop.Carried cs = conversationState;
+                if (cs == null || cs.history() == null || cs.history().size() <= 2) {
+                    io.println("  nothing to compact yet (need more conversation history)");
+                    break;
+                }
+                int ctx = lastContextWindow > 0 ? lastContextWindow : (drive != null ? drive.contextWindow() : 16_384);
+                try {
+                    FamiliarLoop.CompactResult res = FamiliarLoop.compactConversation(
+                            drive, cs.history(), cs.checkpoint(), arg, ctx);
+                    conversationState = new FamiliarLoop.Carried(
+                            res.history(), res.checkpoint(),
+                            cs.planSteps(), cs.planFiles(), cs.reviewFocus(),
+                            cs.completedSteps(), cs.doneCheck(), cs.filesModified(), cs.filesRead());
+                    if (session != null) session.saveMessages(conversationState.history(), conversationState.checkpoint());
+                    io.println(String.format(Locale.ROOT,
+                            "  compacted: %d → %d message(s), ~%,d → ~%,d tokens%s",
+                            res.messagesBefore(), res.messagesAfter(), res.tokensBefore(), res.tokensAfter(),
+                            arg.isEmpty() ? "" : " (focus: " + arg + ")"));
+                } catch (Ceiling.Reached e) {
+                    io.println("  ! " + e.getMessage());
+                }
+            }
+            case "/budget" -> {
+                if (arg.isEmpty()) {
+                    Ceiling b = budget;
+                    if (b == null) {
+                        io.println("  budget: off  (/budget <dollars> sets a session spend limit)");
+                    } else {
+                        double spent = b.spent(), lim = b.amount();
+                        io.println(String.format(Locale.ROOT,
+                                "  budget: $%.4f spent / $%.2f limit ($%.4f remaining)",
+                                spent, lim, Math.max(0.0, lim - spent)));
+                    }
+                    break;
+                }
+                if (arg.equalsIgnoreCase("off")) {
+                    budget = null;
+                    if (drive != null) drive.ceiling(null, null);
+                    io.println("  budget: off");
+                    break;
+                }
+                String raw = arg.startsWith("$") ? arg.substring(1).strip() : arg;
+                double dollars;
+                try {
+                    dollars = Double.parseDouble(raw);
+                } catch (NumberFormatException e) {
+                    io.println("  usage: /budget [<dollars>|off]");
+                    break;
+                }
+                if (!Double.isFinite(dollars) || dollars <= 0) {
+                    io.println("  budget must be a positive number (or /budget off)");
+                    break;
+                }
+                double[] prices;
+                try {
+                    prices = Ceiling.pricesFor(entry, model, driveUrl);
+                } catch (Ceiling.Unpriced e) {
+                    io.println("  " + e.getMessage());
+                    break;
+                }
+                if (budget == null) budget = new Ceiling(dollars);
+                else budget.limit(dollars);
+                if (drive != null) drive.ceiling(budget, prices);
+                io.println(String.format(Locale.ROOT, "  budget: $%.2f ($%.4f spent so far)",
+                        budget.amount(), budget.spent()));
+            }
+            case "/add-dir" -> {
+                if (!allowFullAccess) {
+                    io.println("  adding directories outside the project is disabled on a network-bound web chat; restart with --allow-full-access to permit it");
+                    break;
+                }
+                if (arg.isEmpty()) {
+                    if (extraDirs.isEmpty()) {
+                        io.println("  no extra directories added (/add-dir <path> to add one)");
+                    } else {
+                        io.println("  extra directories:");
+                        for (Path d : extraDirs) io.println("    " + d);
+                        io.println("  /add-dir remove <path> removes one");
+                    }
+                    break;
+                }
+                if (arg.equals("remove") || arg.startsWith("remove ")) {
+                    String target = arg.length() > 6 ? arg.substring(6).strip() : "";
+                    if (target.isEmpty()) { io.println("  usage: /add-dir remove <path>"); break; }
+                    Path candidate = resolveDirArg(target);
+                    Path resolved = candidate.isAbsolute() ? candidate.normalize() : root.resolve(candidate).normalize();
+                    Path existing = resolveExistingDir(candidate);
+                    boolean removed = extraDirs.remove(resolved) || (existing != null && extraDirs.remove(existing));
+                    io.println(removed ? "  removed directory: " + resolved : "  not in extra directories: " + resolved);
+                    break;
+                }
+                Path resolved = resolveExistingDir(resolveDirArg(arg));
+                if (resolved == null) {
+                    io.println("  not a directory: " + arg);
+                    break;
+                }
+                if (resolved.equals(root)) {
+                    io.println("  that is already the project root");
+                    break;
+                }
+                String refusal = addDirRefusal(resolved);
+                if (refusal != null) {
+                    io.println("  " + refusal);
+                    break;
+                }
+                if (extraDirs.contains(resolved)) {
+                    io.println("  already added: " + resolved);
+                    break;
+                }
+                String confirm = io.readLine("  allow read/write access to " + resolved + " for this session? [y/N] > ");
+                if (confirm == null || !(confirm.strip().equalsIgnoreCase("y") || confirm.strip().equalsIgnoreCase("yes"))) {
+                    io.println("  not added: " + resolved);
+                    break;
+                }
+                extraDirs.add(resolved);
+                io.println("  added directory: " + resolved);
             }
             case "/remember" -> {
                 if (arg.isEmpty()) { io.println("    usage: /remember <fact worth knowing next month>"); break; }
@@ -929,6 +1646,15 @@ public final class ChatRepl {
                 // through a router: who served this model's requests since it was chosen
                 String servedBy = Spend.servedLine(DriveClient.servedBy(chatUsage));
                 if (!servedBy.isEmpty()) io.println("    since this model was chosen, " + servedBy);
+                if (lastContextWindow > 0 && lastPromptTokens > 0) {
+                    int pct = (int) Math.min(100, Math.round(lastPromptTokens * 100.0 / lastContextWindow));
+                    io.println(String.format(Locale.ROOT, "    context: %,d / %,d tokens (%d%%)",
+                            lastPromptTokens, lastContextWindow, pct));
+                }
+                Ceiling b = budget;
+                if (b != null) {
+                    io.println(String.format(Locale.ROOT, "    budget: $%.4f / $%.2f", b.spent(), b.amount()));
+                }
             }
             case "/tasks" -> {
                 var all = tasks.all();
@@ -985,8 +1711,15 @@ public final class ChatRepl {
                     break;
                 }
                 ChatSession.load(root, matches.get(0)[0]).ifPresentOrElse(old -> {
-                    if (session != null && session.turns() > 0) session.save();
+                    if (session != null && session.turns() > 0) {
+                        if (conversationState != null) session.saveMessages(conversationState.history(), conversationState.checkpoint());
+                        session.save();
+                    }
                     session = ChatSession.onboardFrom(root, old);
+                    conversationState = null;
+                    readStamps.clear();
+                    conversation = null;
+                    conversationOf = null;
                     io.println("  new session, seeded from " + old.id());
                     io.println("  " + session.restate().replace("\n", "\n  "));
                 }, () -> io.println("  could not read " + matches.get(0)[0]));
@@ -1001,6 +1734,8 @@ public final class ChatRepl {
                 Path to = resolveProject(arg);
                 if (to == null) { io.println("  no such folder, and no project of that name on the list (/switch alone lists them)"); break; }
                 if (to.equals(root)) { io.println("  that is this project"); break; }
+                switchRemotes = RemoteOutside.attached(root);
+                switchActiveRemote = RemoteOutside.active(root);
                 switchTo = to;
                 io.println("  switching to " + to + "; where this chat got to goes with you");
                 return false;
@@ -1054,9 +1789,28 @@ public final class ChatRepl {
                     for (String[] r : matches) io.println("    " + r[0]);
                 } else {
                     ChatSession.load(root, matches.get(0)[0]).ifPresentOrElse(loaded -> {
-                        if (session != null && session.turns() > 0) session.save();
+                        if (session != null && session.turns() > 0) {
+                            if (conversationState != null) session.saveMessages(conversationState.history(), conversationState.checkpoint());
+                            session.save();
+                        }
                         session = loaded;
-                        io.println("  resumed " + loaded.id() + "  (" + loaded.turns() + " turn(s))");
+                        conversation = new PathScope.Job();
+                        conversationOf = session;
+                        readStamps.clear();
+                        var saved = loaded.loadMessages();
+                        if (saved.isPresent() && (!saved.get().history().isEmpty() || saved.get().checkpoint() != null)) {
+                            var sm = saved.get();
+                            conversationState = new FamiliarLoop.Carried(
+                                    FamiliarLoop.normalizeForProvider(sm.history()),
+                                    sm.checkpoint() == null ? "" : sm.checkpoint(),
+                                    List.of(), List.of(), List.of(), Set.of(), null,
+                                    List.of(), List.copyOf(loaded.files()));
+                            io.println("  resumed " + loaded.id() + "  (" + loaded.turns() + " turn(s), "
+                                    + sm.history().size() + " message(s) restored)");
+                        } else {
+                            conversationState = null;
+                            io.println("  resumed " + loaded.id() + "  (" + loaded.turns() + " turn(s))");
+                        }
                         String st = loaded.restate();
                         if (!st.isBlank()) io.println("  " + st.replace("\n", "\n  "));
                     }, () -> io.println("  could not read " + matches.get(0)[0]));
@@ -1109,20 +1863,18 @@ public final class ChatRepl {
                 // A saved model (codezaiku model add <name> …) brings its own address, id, effort and prices
                 if (target.equalsIgnoreCase(Auto.NAME)) {
                     SavedModels.Choice pick = SavedModels.choose(Auto.Job.of("chat", "B", true, root));
-                    settleSpend();
-                    driveUrl = pick.drive(); model = pick.model(); entry = pick.entry();
-                    drive = new DriveClient(driveUrl, model).effort(entry.effort());
-                    io.println("  " + pick.why());
+                    if (switchModel(io, pick.drive(), pick.model(), pick.entry())) {
+                        io.println("  " + pick.why());
+                    }
                     break;
                 }
                 SavedModels.Entry saved = SavedModels.nameOk(target).isEmpty() ? SavedModels.get(target) : null;
                 if (saved != null) {
                     String why = Spend.capReached(saved);
                     if (why != null) { io.println("  " + why); break; }
-                    settleSpend();
-                    driveUrl = saved.drive(); model = saved.model(); entry = saved;
-                    drive = new DriveClient(driveUrl, model).effort(entry.effort());
-                    io.println("  now on " + saved.line());
+                    if (switchModel(io, saved.drive(), saved.model(), saved)) {
+                        io.println("  now on " + saved.line());
+                    }
                     break;
                 }
                 // Probe BEFORE switching — the same rule as `model use`: a dead endpoint is reported
@@ -1133,27 +1885,43 @@ public final class ChatRepl {
                     io.println("  nothing answering /v1/models at " + target + " — not switching" + (target.startsWith("http") ? "" : " (and no saved model has that name: `codezaiku model list`)"));
                     break;
                 }
-                settleSpend();
-                driveUrl = target;
-                if (parts.length > 1) model = parts[1];
-                entry = SavedModels.choose(driveUrl, model).entry();
-                drive = new DriveClient(driveUrl, model).effort(entry.effort());
-                io.println("  drive -> " + driveUrl + (serves.isBlank() ? "" : "  (serving " + serves + ")"));
+                String nextModel = parts.length > 1 ? parts[1] : model;
+                SavedModels.Entry nextEntry = SavedModels.choose(target, nextModel).entry();
+                if (switchModel(io, target, nextModel, nextEntry)) {
+                    io.println("  drive -> " + driveUrl + (serves.isBlank() ? "" : "  (serving " + serves + ")"));
+                }
             }
             case "/undo" -> {
+                if (arg.equalsIgnoreCase("remote")) {
+                    String what = RemoteOutside.undoLastRemoteEdit(root);
+                    io.println("  " + what);
+                    if (what.startsWith("restored ") || what.startsWith("removed created file ")) {
+                        String undoNote = "The user undid the last remote file edit — " + what;
+                        pendingUndoNote = pendingUndoNote == null ? undoNote : pendingUndoNote + "\n" + undoNote;
+                        if (session != null) {
+                            session.decided("the user undid the last remote edit — " + what);
+                            session.save();
+                        }
+                    }
+                    break;
+                }
                 int n = 1;
                 if (!arg.isEmpty()) {
                     try { n = Integer.parseInt(arg); }
-                    catch (NumberFormatException e) { io.println("  /undo [n] — n is a number of turns"); break; }
+                    catch (NumberFormatException e) { io.println("  /undo [n|remote] — n is a number of turns"); break; }
                 }
                 String what = journal.undo(n);
                 io.println("  " + what);
-                if (session != null && what.startsWith("rewound")) {
-                    // Files roll back; the conversation does not pretend. The model is TOLD, the
-                    // same way a denial is an observation — its next turn must not reason from
-                    // edits that no longer exist.
-                    session.decided("the user undid the last " + n + " step(s) — " + what);
-                    session.save();
+                if (what.startsWith("rewound")) {
+                    // Files roll back; the conversation does not pretend. The model is TOLD on the
+                    // next turn, the same way a denial is an observation — its next turn must not
+                    // reason from edits that no longer exist.
+                    String undoNote = "The user undid the last " + n + " step(s) — " + what;
+                    pendingUndoNote = pendingUndoNote == null ? undoNote : pendingUndoNote + "\n" + undoNote;
+                    if (session != null) {
+                        session.decided("the user undid the last " + n + " step(s) — " + what);
+                        session.save();
+                    }
                 }
             }
             case "/diff" -> {
@@ -1208,13 +1976,134 @@ public final class ChatRepl {
                 }
             }
             case "/new" -> {
-                if (session != null) session.save();
+                if (session != null && session.turns() > 0) {
+                    if (conversationState != null) session.saveMessages(conversationState.history(), conversationState.checkpoint());
+                    session.save();
+                }
                 session = null;
+                conversationState = null;
+                readStamps.clear();
+                conversation = null;
+                conversationOf = null;
+                pendingUndoNote = null;
+                if (outputStore != null) outputStore.clear();
                 io.println("  new session");
             }
             default -> io.println("  unknown: " + p[0] + "  (/help)");
         }
         return true;
+    }
+
+    /**
+     * Switch the session's active model/drive cleanly: validate pricing first if a budget is active,
+     * settle spend on the old model, normalize conversation history across provider schemas, bind
+     * the new client (including budget), and announce any sandbox change immediately.
+     */
+    private boolean switchModel(ChatIo io, String newDriveUrl, String newModel, SavedModels.Entry newEntry) {
+        double[] newPrices = null;
+        if (budget != null) {
+            try {
+                newPrices = Ceiling.pricesFor(newEntry, newModel, newDriveUrl);
+            } catch (Ceiling.Unpriced e) {
+                io.println("  " + e.getMessage());
+                io.println("  (not switching — set prices for this model or run /budget off first)");
+                return false;
+            }
+        }
+        if (fullAccess && !SavedModels.hosted(driveUrl) && SavedModels.hosted(newDriveUrl)) {
+            String keep = io.readLine("  full-access is on and this model is hosted — keep full-access? [y/N] > ");
+            if (keep == null || !(keep.strip().equalsIgnoreCase("y") || keep.strip().equalsIgnoreCase("yes"))) {
+                fullAccess = false;
+                Sandbox.fullAccess(root, false);
+                consent.fullAccess(false);
+                if (journal != null) journal.fullAccess(false);
+                io.println("  full-access turned off for hosted model");
+            }
+        }
+        settleSpend();
+        FamiliarLoop.Carried cs = conversationState;
+        if (cs != null) {
+            conversationState = new FamiliarLoop.Carried(
+                    FamiliarLoop.normalizeForProvider(cs.history()),
+                    cs.checkpoint(), cs.planSteps(), cs.planFiles(), cs.reviewFocus(),
+                    cs.completedSteps(), cs.doneCheck(), cs.filesModified(), cs.filesRead());
+        }
+        driveUrl = newDriveUrl;
+        model = newModel;
+        entry = newEntry;
+        drive = new DriveClient(driveUrl, model).effort(entry == null ? null : entry.effort());
+        if (budget != null) drive.ceiling(budget, newPrices);
+        lastContextWindow = 0;
+        saySandbox(io);
+        return true;
+    }
+
+    /** Pause when the session hits its spending limit and ask whether to raise, disable, or stop. */
+    private boolean handleBudgetReached(ChatIo io, Ceiling.Reached e) {
+        io.println("");
+        io.println("  ! " + e.getMessage());
+        Ceiling b = budget;
+        String label = b != null ? String.format(Locale.ROOT, "$%.2f", b.amount()) : "the";
+        while (true) {
+            String ans = io.readLine("  Session reached " + label + " budget. [r]aise <amount> / [o]ff / [s]top > ");
+            if (ans == null) return false;
+            String t = ans.strip();
+            String low = t.toLowerCase(Locale.ROOT);
+            if (low.isEmpty() || low.equals("s") || low.equals("stop")) {
+                io.println("  (stopped at budget)");
+                return false;
+            }
+            if (low.equals("o") || low.equals("off")) {
+                budget = null;
+                if (drive != null) drive.ceiling(null, null);
+                io.println("  budget turned off — continuing");
+                return true;
+            }
+            String numStr = null;
+            if (low.startsWith("raise ")) numStr = t.substring(6).strip();
+            else if (low.startsWith("r ")) numStr = t.substring(2).strip();
+            else if (low.equals("r") || low.equals("raise")) {
+                // Keep '[' and ' / ' in the prompt so WebChat.Loop.state() and cz-chat.js keep #ask visible.
+                String more = io.readLine("  New budget in USD [amount] / [s]top > ");
+                if (more == null) return false;
+                String trimmed = more.strip();
+                String lowMore = trimmed.toLowerCase(Locale.ROOT);
+                if (lowMore.isEmpty() || lowMore.equals("s") || lowMore.equals("stop") || lowMore.equals("cancel")) {
+                    io.println("  (stopped at budget)");
+                    return false;
+                }
+                numStr = trimmed;
+            } else if (t.matches("\\$?\\d+(\\.\\d+)?")) {
+                numStr = t;
+            }
+            if (numStr != null) {
+                if (numStr.startsWith("$")) numStr = numStr.substring(1).strip();
+                try {
+                    double next = Double.parseDouble(numStr);
+                    if (!Double.isFinite(next) || next <= 0) {
+                        io.println("  budget must be a positive number");
+                        continue;
+                    }
+                    if (b != null && next <= b.spent()) {
+                        io.println(String.format(Locale.ROOT, "  new budget must be above current spend ($%.4f)", b.spent()));
+                        continue;
+                    }
+                    double[] prices = Ceiling.pricesFor(entry, model, driveUrl);
+                    if (budget == null) budget = new Ceiling(next);
+                    else budget.limit(next);
+                    if (drive != null) drive.ceiling(budget, prices);
+                    io.println(String.format(Locale.ROOT, "  budget raised to $%.2f — continuing", budget.amount()));
+                    return true;
+                } catch (NumberFormatException ex) {
+                    io.println("  not a number: " + numStr);
+                } catch (Ceiling.Unpriced ex) {
+                    io.println("  " + ex.getMessage());
+                    return false;
+                }
+            } else {
+                io.println("  type r <amount>, o (off), or s (stop)");
+            }
+        }
     }
 
     private void turn(ChatIo io, DriveClient drive, LspClient lsp, Library library,
@@ -1230,6 +2119,8 @@ public final class ChatRepl {
         session.log("user", text);
         session.topic(session.turns() == 0 ? text : null);
 
+        // Detect external changes to previously read files BEFORE @file attachments refresh them.
+        String drift = externalDriftNotes();
         // @file: the person names the evidence, the harness injects it. Deterministic context beats
         // hoping the model reads the right file — the house rule about machine-computed evidence,
         // applied to chat — and it saves the read turns, which on a small local drive is the
@@ -1242,10 +2133,21 @@ public final class ChatRepl {
         // not up front by a mode — except PLAN, which removes the write path entirely so the
         // question never arises and the guarantee is structural rather than a promise to ask.
         var seen = new LinkedHashSet<String>();
+        PathScope scope = new PathScope(root);
+        for (Path extra : extraDirs) scope.allowDir(extra);
+        scope.fullAccess(fullAccess);
+        scope.job(conversation);
         ToolRegistry tools = consent.mode() == ChatConsent.Mode.PLAN
-                ? ToolRegistry.readOnly(root, lsp)
-                : ToolRegistry.standard(root, lsp).withGit(root, true);    // push, fetch and pull requests, done by CodeZaiku on the person's yes
-        tools.scope().job(conversation);
+                ? ToolRegistry.readOnly(scope, lsp)
+                : ToolRegistry.standard(scope, lsp).withGit(root, true);    // push, fetch and pull requests, done by CodeZaiku on the person's yes
+        tools.withRemote(root, consent.mode() == ChatConsent.Mode.PLAN);
+        tools.withoutControlTools();
+        if (outputStore != null) {
+            tools.add(new ReadOutputTool(outputStore));
+        }
+        if (tools.find("shell") instanceof ShellTool shellTool) {
+            shellTool.liveOutput(io::printToolOut).outputStore(outputStore);
+        }
         // Web joins CHAT's registries only — the coding/run verbs keep their measured tool set
         // (adding tools there would silently change every benchmark). Both web tools are
         // read-shaped (searching is looking), so they ride at every rung including plan; what a
@@ -1276,9 +2178,14 @@ public final class ChatRepl {
                 io.println("  ! mcp: " + mc.serverName() + " tools/list failed: " + e.getMessage());
             }
         }
-        Narrator narrator = new Narrator(io, seen, consent, journal);
+        var streamed = new StringBuilder();
+        Narrator narrator = new Narrator(io, seen, consent, journal,
+                rel -> recordReadStamp(scope, rel),
+                () -> { synchronized (streamed) { streamed.setLength(0); } },
+                () -> RemoteOutside.active(root));
         tools.listener(narrator);
         Ticker ticker = new Ticker(io, narrator);
+        narrator.ticker(ticker);
 
         String digest = tasks == null ? "" : tasks.digestInto();
         // The library's push: relevant holdings ride into the turn's context (push before pull —
@@ -1297,10 +2204,45 @@ public final class ChatRepl {
                   + "briefly and ask ONE clarifying question that sharpens the brief — scope, sub-questions, sources, exclusions, "
                   + "what a good result would contain. Reflect back what you now understand the ask to be. The deep research "
                   + "runs later, from the finished brief.\n";
-        // the previous reply gets a sixteenth of the window, in characters: 6,000 was right for a 64k window and a
-        // fifth of the fixed cost on a 32k one
-        int window = drive.contextWindow();
-        int exchangeChars = Math.max(2_000, (int) (window / 16 * 2.5));
+        // Standing session context pinned in systemNow() on every step of the turn.
+        StringBuilder standing = new StringBuilder();
+        String memRecall = memory.recall();
+        if (!memRecall.isEmpty()) standing.append(memRecall);
+        String agreements = workingAgreements();
+        if (!agreements.isEmpty()) standing.append(agreements);
+        if (!session.notes().isEmpty()) {
+            standing.append("[notes from the person (authoritative)]\n");
+            for (String n : session.notes()) standing.append("  - ").append(n).append('\n');
+            standing.append('\n');
+        }
+        if (!extraDirs.isEmpty()) {
+            standing.append("[extra directories explicitly allowed by the person: ");
+            List<String> dirStrs = new ArrayList<>();
+            for (Path d : extraDirs) dirStrs.add(d.toString());
+            standing.append(String.join(", ", dirStrs)).append("]\n\n");
+        }
+        if (fullAccess) {
+            standing.append("[full-access mode active: local commands run unsandboxed on this host and file tools can reach paths outside the project root]\n\n");
+        }
+        if (RemoteOutside.hasAny(root)) {
+            List<String> remotes = RemoteOutside.attached(root);
+            String activeR = RemoteOutside.active(root);
+            String remoteTools = consent.mode() == ChatConsent.Mode.PLAN
+                    ? "remote_exec (read-only), remote_read"
+                    : "remote_exec, remote_read, remote_edit, remote_write, remote_transfer";
+            standing.append("[attached remote hosts: ")
+                    .append(String.join(", ", remotes))
+                    .append("; active default: ").append(activeR == null ? remotes.get(0) : activeR)
+                    .append(" — use ").append(remoteTools).append("]\n\n");
+        } else if (!fullAccess) {
+            standing.append("[environment: local shell runs inside a project sandbox without your SSH keys (~/.ssh). ")
+                    .append("When the user asks to SSH into or manage a remote machine, tell them to attach it with ")
+                    .append("`/remote add <host>` (which enables brokered remote_exec, remote_read, remote_edit, ")
+                    .append("remote_write, and remote_transfer without exposing SSH keys to the sandbox), or ")
+                    .append("`/full-access on` for unrestricted local shell access.]\n\n");
+        }
+        if (!mapBlock.isEmpty()) standing.append(mapBlock).append('\n');
+
         // A correction is verified before it is applied (Superpowers' receiving-feedback rule, 2026-10-17): both tested models obeyed
         // corrections and neither looked first. Said as what to do; and the correction itself is written down so it sticks.
         String correction = looksLikeCorrection(text)
@@ -1308,99 +2250,182 @@ public final class ChatRepl {
                   + "apply the correction where the code shows it applies, and only there; where the correction is unclear or the code "
                   + "does not show what it means, ask one question and change nothing.\n\n" : "";
         if (!correction.isEmpty()) session.decided("Correction from the person: " + firstLine(text));
-        String goal = session.restate() + session.lastExchange(exchangeChars) + memory.recall() + workingAgreements()
-                + stacks + mapBlock + digest + attachments + correction + text;
+
+        // Legacy .md-only resumed sessions (or --from / /onboard) have no structured transcript yet:
+        // seed their restatement once into turn 1 so history picks up cleanly.
+        String seedPrefix = "";
+        if (conversationState == null) {
+            String restate = session.restate();
+            if (!restate.isBlank()) {
+                seedPrefix = restate;
+                if (session.turns() > 0) {
+                    int window = lastContextWindow > 0 ? lastContextWindow : drive.contextWindow();
+                    int exchangeChars = Math.max(2_000, (int) (window / 16 * 2.5));
+                    seedPrefix += session.lastExchange(exchangeChars);
+                }
+            }
+        }
+        String undoBlock = "";
+        String undoPending = pendingUndoNote;
+        if (undoPending != null) {
+            pendingUndoNote = null;
+            undoBlock = "[Note: " + undoPending + "]\n\n";
+        }
+        String userTurn = seedPrefix + undoBlock + drift + attachments + stacks + digest + correction + text;
         abandoned.set(false);
-        // THE PLAN STEP. Before a build starts, the model says what it will do and the person says go or changes
-        // it. Decided 2026-09-18 after a build ask installed FastAPI and set out to write a server nobody wanted.
+        // THE PLAN STEP (opt-in via /plan on or /plan auto; off by default).
         String approvedPlan = "";
         if (planMode == PlanMode.on || (planMode == PlanMode.auto && looksLikeBuild(text))) {
-            approvedPlan = planStep(io, drive, goal, text, planMode == PlanMode.on);
-            if (approvedPlan == null) return;           // the person cancelled the turn at the plan
-            if (!approvedPlan.isEmpty()) goal = goal + "\n\n[THE PLAN THE PERSON APPROVED — do exactly this; anything not in it, such as installing a package or starting a server, asks first]\n" + approvedPlan + "\n";
+            while (true) {
+                try {
+                    approvedPlan = planStep(io, drive, standing + userTurn, text, planMode == PlanMode.on);
+                    break;
+                } catch (Ceiling.Reached e) {
+                    if (!handleBudgetReached(io, e)) {
+                        turnOpen.set(false);
+                        return;
+                    }
+                }
+            }
+            if (approvedPlan == null) { turnOpen.set(false); return; }           // the person cancelled the turn at the plan
+            if (!approvedPlan.isEmpty()) {
+                standing.append("[THE PLAN THE PERSON APPROVED — do exactly this; anything not in it, such as installing a package or starting a server, asks first]\n")
+                        .append(approvedPlan).append('\n');
+            }
         }
         consent.plan(approvedPlan);
-        // Streamed prose appears as it is generated, when CODEZAIKU_STREAM is on. What streams is
-        // the finishing tool's summary, decoded out of the argument fragments — the loop runs
-        // tool_choice=required, so plain content never exists (measured: the first live streaming
-        // run streamed a whole turn to a silent screen). Anything that DID stream must not print
-        // again at turn end, or every answer appears twice.
-        var streamed = new StringBuilder();
-        var thinking = new AtomicBoolean();
-        DriveClient.streamTo(
-                piece -> {
-                    // A line break when the voice changes: thinking runs straight into the reply
-                    // otherwise, and the seam between them is exactly what a reader needs to see.
-                    if (thinking.getAndSet(false)) io.print("\n\n");
-                    synchronized (streamed) { streamed.append(piece); }
-                    ticker.quiet();               // the answer is arriving; no status line under it
-                    io.print(piece);
-                },
-                piece -> {
-                    ticker.quiet();
-                    if (!showThinking) return;
-                    if (!thinking.getAndSet(true)) io.printThinkingStart();
-                    io.printThinking(piece);
-                },
-                // A stream that breaks is a failed call: the reply is asked for again whole. What it had shown stays on the screen (a
-                // terminal cannot take printed text back), so it is marked as broken off, and it no longer counts as shown: the answer
-                // that comes is printed once, at the end of the turn, in full. Without this the part shown was taken for the answer
-                // when the answer began with it, and the answer was never printed.
-                partial -> {
-                    synchronized (streamed) {
-                        int at = streamed.lastIndexOf(partial);
-                        if (at >= 0 && at + partial.length() == streamed.length()) streamed.setLength(at);
-                    }
-                    ticker.quiet();
-                    io.println("");
-                    io.println("  (the reply broke off here; asking for it again)");
-                });
+        String standingContext = standing.toString();
 
+        var thinking = new AtomicBoolean();
         FamiliarLoop.Result result;
+        String currentUserTurn = userTurn;
         // research mode: a bounded turn (a few searches, then answer); otherwise the person is the cap
         int turnBudget = brief != null ? Math.min(maxTurns, RESEARCH_TURN_STEPS) : maxTurns;
-        FamiliarLoop loop = new FamiliarLoop(drive, tools, root, goal, turnBudget, library, index)
-                .chat()          // one task_done ends the turn — the person is the verifier
-                .lsp(lsp)
-                .cancelIf(abandoned::get);
-        // ctrl-C (or SIGINT from a program, with the input a pipe or a file) stops the turn and keeps the conversation: the model's
-        // answer in flight is ended and the command running is ended with what it started, so the turn ends within a second or so.
-        // Until 0.3.21 the turn went on to the end of the step in flight: a model answering for minutes, or a command that does not
-        // end, kept it going until its own time limit.
-        try (AutoCloseable ignored = io.onInterrupt(() -> {
-            if (abandoned.compareAndSet(false, true)) {
-                io.println("");
-                io.println("  (stopping the turn; press ctrl-C again to quit)");
-                loop.stopNow();
-                ShellTool.stopRunning();
-            } else {
-                // Twice means leave, the way every other tool behaves. Someone pressing it a second
-                // time has decided the first press did not work, and arguing with them by staying
-                // open is the wrong answer.
-                io.println("  (quitting)");
-                FamiliarMain.endWhatThisProgramStarted(true);   // nothing of the turn left running, .git put back, the session saved, the spend recorded
-                Runtime.getRuntime().halt(130);      // 128 + SIGINT
-            }
-        })) {
-            ticker.start();
-            try {
-                result = loop.run();
-            } finally {
-                ticker.stop();
-            }
-        } catch (RuntimeException e) {
-            // A drive that is down, or a request that will not fit, must not end the conversation —
-            // the person can change the rung, or start the server, and carry on.
-            io.println("  ! " + e.getMessage());
-            session.log("error", String.valueOf(e.getMessage()));
-            return;
-        } catch (Exception e) {
-            // onInterrupt's close() is declared to throw; nothing here actually does.
-            io.println("  ! " + e);
-            return;
-        }
+        while (true) {
+            int priorHistorySize = conversationState == null || conversationState.history() == null
+                    ? 0 : conversationState.history().size();
+            synchronized (streamed) { streamed.setLength(0); }
+            thinking.set(false);
+            DriveClient.streamTo(
+                    piece -> {
+                        // A line break when the voice changes: thinking runs straight into the reply
+                        // otherwise, and the seam between them is exactly what a reader needs to see.
+                        if (thinking.getAndSet(false)) io.print("\n\n");
+                        synchronized (streamed) { streamed.append(piece); }
+                        ticker.quiet();               // the answer is arriving; no status line under it
+                        io.print(piece);
+                    },
+                    piece -> {
+                        ticker.quiet();
+                        if (!showThinking) return;
+                        if (!thinking.getAndSet(true)) io.printThinkingStart();
+                        io.printThinking(piece);
+                    },
+                    // A stream that breaks is a failed call: the reply is asked for again whole. What it had shown stays on the screen (a
+                    // terminal cannot take printed text back), so it is marked as broken off, and it no longer counts as shown: the answer
+                    // that comes is printed once, at the end of the turn, in full. Without this the part shown was taken for the answer
+                    // when the answer began with it, and the answer was never printed.
+                    partial -> {
+                        synchronized (streamed) {
+                            int at = streamed.lastIndexOf(partial);
+                            if (at >= 0 && at + partial.length() == streamed.length()) streamed.setLength(at);
+                        }
+                        ticker.quiet();
+                        io.println("");
+                        io.println("  (the reply broke off here; asking for it again)");
+                    });
 
-        DriveClient.streamTo(null);
+            FamiliarLoop loop = new FamiliarLoop(drive, tools, root, currentUserTurn, turnBudget, library, index)
+                    .conversational()
+                    .sessionContext(standingContext)
+                    .lsp(lsp)
+                    .cancelIf(abandoned::get);
+            if (conversationState != null) {
+                loop.carryOn(conversationState, currentUserTurn);
+            }
+            // ctrl-C (or SIGINT from a program, with the input a pipe or a file) stops the turn and keeps the conversation: the model's
+            // answer in flight is ended and the command running is ended with what it started, so the turn ends within a second or so.
+            // Until 0.3.21 the turn went on to the end of the step in flight: a model answering for minutes, or a command that does not
+            // end, kept it going until its own time limit.
+            try (AutoCloseable ignored = io.onInterrupt(() -> {
+                if (abandoned.compareAndSet(false, true)) {
+                    io.println("");
+                    io.println("  (stopping the turn; press ctrl-C again to quit)");
+                    loop.stopNow();
+                    ShellTool.stopRunning();
+                    RemoteOutside.stopRunning();
+                } else {
+                    // Twice means leave, the way every other tool behaves. Someone pressing it a second
+                    // time has decided the first press did not work, and arguing with them by staying
+                    // open is the wrong answer.
+                    io.println("  (quitting)");
+                    FamiliarMain.endWhatThisProgramStarted(true);   // nothing of the turn left running, .git put back, the session saved, the spend recorded
+                    Runtime.getRuntime().halt(130);      // 128 + SIGINT
+                }
+            })) {
+                ticker.start();
+                try {
+                    result = loop.run();
+                } finally {
+                    ticker.stop();
+                }
+            } catch (Ceiling.Reached e) {
+                if (loop.contextWindow() > 0) lastContextWindow = loop.contextWindow();
+                if (loop.lastPromptTokens() > 0) lastPromptTokens = loop.lastPromptTokens();
+                FamiliarLoop.Carried partial = loop.carried();
+                // Preserve completed tool work from earlier steps in this turn without duplicating an unanswered user message.
+                if (partial != null && partial.history() != null && partial.history().size() > priorHistorySize + 1) {
+                    conversationState = partial;
+                    currentUserTurn = "Continue from where we paused after adjusting the budget.";
+                }
+                DriveClient.streamTo(null);
+                if (handleBudgetReached(io, e)) continue;
+                session.log("budget", e.getMessage());
+                synchronized (turnWriting) { turnOpen.set(false); }
+                if (session.turns() > 0) {
+                    if (conversationState != null) session.saveMessages(conversationState.history(), conversationState.checkpoint());
+                    session.save();
+                }
+                return;
+            } catch (RuntimeException e) {
+                // A drive that is down, or a request that will not fit, must not end the conversation —
+                // the person can change the rung, or start the server, and carry on.
+                io.println("  ! " + e.getMessage());
+                session.log("error", String.valueOf(e.getMessage()));
+                synchronized (turnWriting) { turnOpen.set(false); }
+                return;
+            } catch (Exception e) {
+                // onInterrupt's close() is declared to throw; nothing here actually does.
+                io.println("  ! " + e);
+                synchronized (turnWriting) { turnOpen.set(false); }
+                return;
+            } finally {
+                DriveClient.streamTo(null);
+            }
+
+            if (loop.contextWindow() > 0) lastContextWindow = loop.contextWindow();
+            if (loop.lastPromptTokens() > 0) lastPromptTokens = loop.lastPromptTokens();
+            FamiliarLoop.Carried nextState = loop.carried();
+            if (abandoned.get() && nextState != null && nextState.history() != null) {
+                // Trim any trailing unanswered user message so Ctrl-C before a reply never creates user -> user on turn N+1.
+                ArrayNode trimmed = nextState.history().deepCopy();
+                while (!trimmed.isEmpty() && "user".equals(trimmed.get(trimmed.size() - 1).path("role").asText())) {
+                    trimmed.remove(trimmed.size() - 1);
+                }
+                if (!trimmed.isEmpty()) {
+                    conversationState = new FamiliarLoop.Carried(
+                            trimmed, nextState.checkpoint(),
+                            nextState.planSteps(), nextState.planFiles(), nextState.reviewFocus(),
+                            nextState.completedSteps(), nextState.doneCheck(),
+                            nextState.filesModified(), nextState.filesRead());
+                } else if (priorHistorySize == 0) {
+                    conversationState = null;
+                }
+            } else if (nextState != null) {
+                conversationState = nextState;
+            }
+            break;
+        }
         io.println("");
         String continueWith = null;
         if (abandoned.get()) {
@@ -1457,7 +2482,7 @@ public final class ChatRepl {
         for (Outbound.Refusal r : tools.refused()) session.log("refused", r.line());   // a request not sent, with the tool, the host and the rule
         if (continueWith != null) {
             GivenAddresses.personSaid(continueWith);
-            session.turnDone();
+            if (conversationState != null) session.saveMessages(conversationState.history(), conversationState.checkpoint());
             session.save();
             turn(io, drive, lsp, library, index, "Continue the work you were doing, with this change: " + continueWith
                     + "\nKeep what is already done and fits; redo only what the change touches.");
@@ -1466,6 +2491,7 @@ public final class ChatRepl {
         // the ledger line of a finished turn: what was done, and what the harness's own check said (Superpowers' "Task N: complete
         // (tests: command → result)", 2026-10-17); a resumed session reads it in the restate before anything else
         if (result.done() && result.summary() != null) session.decided(doneLine(result.summary()));
+        if (conversationState != null) session.saveMessages(conversationState.history(), conversationState.checkpoint());
         session.save();
 
         // Refine-mode harvest: ONE classify call proposes how the turn changes the brief; the
@@ -1639,6 +2665,7 @@ public final class ChatRepl {
         Ticker(ChatIo io, Narrator narrator) { this.io = io; this.narrator = narrator; }
         long startedAt() { return startedAt; }
         void quiet() { quiet = true; }
+        void resume() { quiet = false; }
 
         void start() {
             startedAt = System.nanoTime();
@@ -1673,6 +2700,11 @@ public final class ChatRepl {
         private final Set<String> files;
         private final ChatConsent consent;
         private final ChatJournal journal;
+        private final Consumer<String> onFileTouched;
+        private final Runnable onToolStarted;
+        private final Supplier<String> activeRemote;
+        private final Map<String, String> callPaths = new ConcurrentHashMap<>();
+        private volatile Ticker ticker;
 
         /** What is running now, for the status line: null between tool calls (the model is thinking). */
         private volatile String running = null;
@@ -1685,11 +2717,26 @@ public final class ChatRepl {
         int steps() { return steps.get(); }
 
         Narrator(ChatIo io, Set<String> files, ChatConsent consent, ChatJournal journal) {
+            this(io, files, consent, journal, null, null, null);
+        }
+
+        Narrator(ChatIo io, Set<String> files, ChatConsent consent, ChatJournal journal,
+                 Consumer<String> onFileTouched, Runnable onToolStarted) {
+            this(io, files, consent, journal, onFileTouched, onToolStarted, null);
+        }
+
+        Narrator(ChatIo io, Set<String> files, ChatConsent consent, ChatJournal journal,
+                 Consumer<String> onFileTouched, Runnable onToolStarted, Supplier<String> activeRemote) {
             this.io = io;
             this.files = files;
             this.consent = consent;
             this.journal = journal;
+            this.onFileTouched = onFileTouched;
+            this.onToolStarted = onToolStarted;
+            this.activeRemote = activeRemote;
         }
+
+        void ticker(Ticker t) { this.ticker = t; }
 
         /** Consent runs first; narration is what happens once it is allowed. */
         @Override public String permit(String tool, JsonNode args) {
@@ -1722,13 +2769,42 @@ public final class ChatRepl {
 
         @Override public void started(String callId, String tool, JsonNode args) {
             String path = args != null && args.hasNonNull("path") ? args.get("path").asText() : null;
-            if (path != null) files.add(path);
+            boolean remoteTool = tool != null && tool.startsWith("remote_");
+            if (path != null && !remoteTool) {
+                files.add(path);
+                if (callId != null) callPaths.put(callId, path);
+            }
+            if (onToolStarted != null) onToolStarted.run();
+            Ticker t = this.ticker;
+            if (t != null) t.resume();   // re-enable the status line when a tool starts after streamed prose
             // Web work narrates its SUBSTANCE (the operator, 2026-09-01: "right now we only know
             // searches and pages are being done") — the query in quotes, the url being read.
-            String detail = path != null ? path
-                    : args != null && args.hasNonNull("command") ? args.get("command").asText()
-                    : args != null && args.hasNonNull("query") ? "\"" + args.get("query").asText() + "\""
-                    : args != null && args.hasNonNull("url") ? args.get("url").asText() : "";
+            String detail;
+            if (remoteTool) {
+                String h = args != null && args.hasNonNull("host") ? args.get("host").asText("").strip() : "";
+                if (h.isEmpty() && activeRemote != null) {
+                    String act = activeRemote.get();
+                    if (act != null) h = act;
+                }
+                String hostTag = "[" + (h.isEmpty() ? "remote" : h) + "]";
+                if ("remote_exec".equals(tool)) {
+                    String cmd = args != null && args.hasNonNull("command") ? args.get("command").asText("") : "";
+                    detail = hostTag + (cmd.isEmpty() ? "" : " " + cmd);
+                } else if ("remote_transfer".equals(tool)) {
+                    String dir = args != null && args.hasNonNull("direction") ? args.get("direction").asText("") : "";
+                    String lp = args != null && args.hasNonNull("local_path") ? args.get("local_path").asText("") : "";
+                    String rp = args != null && args.hasNonNull("remote_path") ? args.get("remote_path").asText("") : "";
+                    String arrow = "pull".equalsIgnoreCase(dir) ? " <- " : " -> ";
+                    detail = hostTag + " " + dir + " " + lp + arrow + rp;
+                } else {
+                    detail = hostTag + (path == null || path.isEmpty() ? "" : " " + path);
+                }
+            } else {
+                detail = path != null ? path
+                        : args != null && args.hasNonNull("command") ? args.get("command").asText()
+                        : args != null && args.hasNonNull("query") ? "\"" + args.get("query").asText() + "\""
+                        : args != null && args.hasNonNull("url") ? args.get("url").asText() : "";
+            }
             if (detail.length() > 100) detail = detail.substring(0, 97) + "...";
             // The leading newline is for streaming: reasoning arrives without a trailing break, and
             // without this the tool line glues onto the middle of a streamed sentence.
@@ -1746,16 +2822,24 @@ public final class ChatRepl {
 
         @Override public void finished(String callId, String tool, String result, boolean failed) {
             running = null;
+            String path = callId == null ? null : callPaths.remove(callId);
+            if (!failed && path != null && onFileTouched != null
+                    && ("read_file".equals(tool) || "write_file".equals(tool)
+                            || "edit_file".equals(tool) || "replace_symbol".equals(tool))) {
+                onFileTouched.accept(path);
+            }
             if (failed) { io.println("    failed" + (result == null || result.isBlank() ? "" : ": " + firstLineOf(result))); return; }
             // one line on what came back, so a step reads as progress rather than a command that vanished
-            if ("shell".equals(tool) || "read_file".equals(tool)) {
+            if ("shell".equals(tool) || "read_file".equals(tool)
+                    || "remote_exec".equals(tool) || "remote_read".equals(tool) || "remote_transfer".equals(tool)) {
                 if (result != null && !result.isBlank()) {
                     long lines = result.lines().count();
                     io.println("    → " + (lines == 1 ? firstLineOf(result).length() > 100 ? firstLineOf(result).substring(0, 97) + "..." : firstLineOf(result) : lines + " lines"));
                 }
                 return;
             }
-            if ("write_file".equals(tool) || "edit_file".equals(tool)) { io.println("    ✓"); return; }
+            if ("write_file".equals(tool) || "edit_file".equals(tool)
+                    || "remote_edit".equals(tool) || "remote_write".equals(tool)) { io.println("    ✓"); return; }
             if ("web_search".equals(tool)) {
                 io.println("    " + searchDigest(result));
             } else if ("web_fetch".equals(tool) && result != null && result.startsWith("source: ")) {

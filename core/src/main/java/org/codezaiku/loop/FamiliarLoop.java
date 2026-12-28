@@ -283,12 +283,22 @@ public final class FamiliarLoop {
         ArrayNode out = history.arrayNode();
         for (int i = 0; i < history.size(); i++) {
             JsonNode m = history.get(i);
+            // Drop orphaned tool messages with no preceding assistant tool_calls (e.g. damaged .messages.jsonl).
+            if ("tool".equals(m.path("role").asText())) continue;
             out.add(m);
             if (!"assistant".equals(m.path("role").asText()) || !m.path("tool_calls").isArray()) continue;
+            Set<String> expected = new HashSet<>();
+            for (JsonNode c : m.path("tool_calls")) expected.add(c.path("id").asText());
             Set<String> answered = new HashSet<>();
             int k = i + 1;
-            for (; k < history.size() && "tool".equals(history.get(k).path("role").asText()); k++) answered.add(history.get(k).path("tool_call_id").asText());
-            for (int t = i + 1; t < k; t++) out.add(history.get(t));
+            for (; k < history.size() && "tool".equals(history.get(k).path("role").asText()); k++) {
+                JsonNode tm = history.get(k);
+                String tid = tm.path("tool_call_id").asText();
+                if (expected.contains(tid)) {
+                    answered.add(tid);
+                    out.add(tm);
+                }
+            }
             for (JsonNode c : m.path("tool_calls")) {
                 String id = c.path("id").asText();
                 if (answered.contains(id)) continue;
@@ -298,6 +308,143 @@ public final class FamiliarLoop {
             i = k - 1;
         }
         return out;
+    }
+
+    /**
+     * Normalize a conversation transcript before handing it to a different provider (e.g. mid-session
+     * {@code /model} switch across llama.cpp, OpenAI, Claude, Bedrock, or OpenRouter): deep-copies
+     * the history, closes any open tool calls, and strips provider-specific reasoning fields that
+     * other APIs reject with HTTP 400.
+     */
+    public static ArrayNode normalizeForProvider(ArrayNode history) {
+        ArrayNode base = history == null ? LENIENT.createArrayNode() : closeOpenCalls(history.deepCopy());
+        for (JsonNode m : base) {
+            if (!(m instanceof ObjectNode obj)) continue;
+            if (!"assistant".equals(obj.path("role").asText())) continue;
+            obj.remove(List.of("reasoning_items", "reasoning_details", "reasoning", "reasoning_content"));
+            if (!obj.has("tool_calls") && (!obj.has("content") || obj.get("content").isNull())) {
+                obj.put("content", "");
+            }
+        }
+        return base;
+    }
+
+    /** Outcome of an on-demand conversation compaction ({@code /compact [focus]}). */
+    public record CompactResult(ArrayNode history, String checkpoint, int messagesBefore,
+                                int messagesAfter, int tokensBefore, int tokensAfter) { }
+
+    /**
+     * Compact an ongoing conversation on demand ({@code /compact [focus]}): keeps the latest 2–4
+     * messages without splitting a tool-call batch, summarizes older messages via
+     * {@link DriveClient#classify} using {@link #SUMMARIZE_PROMPT} (appending {@code focus} when
+     * provided), and falls back to {@link Checkpoint#fromRecord} when the summary is unusable.
+     */
+    public static CompactResult compactConversation(DriveClient drive, ArrayNode history,
+                                                    String existingCheckpoint, String focus, int nctx) {
+        ObjectMapper mapper = drive != null ? drive.json() : LENIENT;
+        ArrayNode normalized = history == null ? mapper.createArrayNode() : closeOpenCalls(history.deepCopy());
+        int messagesBefore = normalized.size();
+        int tokensBefore = requestChars(normalized) / CHARS_PER_TOKEN;
+        String prior = existingCheckpoint == null ? "" : existingCheckpoint;
+        if (messagesBefore <= 2) {
+            return new CompactResult(normalized, prior, messagesBefore, messagesBefore, tokensBefore, tokensBefore);
+        }
+
+        int targetKeep = messagesBefore >= 6 ? 4 : 2;
+        int cut = messagesBefore - targetKeep;
+        // Never split between an assistant tool_calls message and its matching tool responses.
+        // Prefer advancing past a tool batch (keeping that finished turn in the compacted span)
+        // when at least 2 messages still remain in the tail; otherwise back up before the tool_calls.
+        if ("tool".equals(normalized.get(cut).path("role").asText())) {
+            int forward = cut;
+            while (forward < messagesBefore - 2 && "tool".equals(normalized.get(forward).path("role").asText())) {
+                forward++;
+            }
+            if (forward < messagesBefore - 2 && "assistant".equals(normalized.get(forward).path("role").asText())) {
+                forward++;
+            }
+            if (forward <= messagesBefore - 2 && !"tool".equals(normalized.get(forward).path("role").asText())) {
+                cut = forward;
+            } else {
+                while (cut > 0 && "tool".equals(normalized.get(cut).path("role").asText())) cut--;
+            }
+        }
+        if (cut <= 0 || cut >= messagesBefore) {
+            return new CompactResult(normalized, prior, messagesBefore, messagesBefore, tokensBefore, tokensBefore);
+        }
+
+        ArrayNode oldSpan = mapper.createArrayNode();
+        ArrayNode tail = mapper.createArrayNode();
+        for (int i = 0; i < messagesBefore; i++) {
+            if (i < cut) oldSpan.add(normalized.get(i));
+            else tail.add(normalized.get(i));
+        }
+
+        StringBuilder convo = new StringBuilder();
+        for (JsonNode m : oldSpan) {
+            String role = m.path("role").asText();
+            if (m.path("tool_calls").isArray()) {
+                for (JsonNode c : m.path("tool_calls")) {
+                    convo.append(role).append(" → ").append(c.path("function").path("name").asText())
+                            .append("(").append(preview(c.path("function").path("arguments").asText("")))
+                            .append(")\n");
+                }
+            }
+            String content = m.path("content").asText("");
+            if (!content.isBlank()) convo.append(role).append(": ").append(content).append('\n');
+        }
+        int effectiveCtx = nctx > 0 ? nctx : 16_384;
+        int recordChars = Math.min(SUMMARY_RECORD_CHARS, Math.max(4_000, effectiveCtx / 3 * CHARS_PER_TOKEN));
+        String old = convo.toString();
+        if (old.length() > recordChars) old = old.substring(old.length() - recordChars);
+
+        String cleanFocus = focus == null ? "" : focus.strip();
+        String sysPrompt = cleanFocus.isEmpty() ? SUMMARIZE_PROMPT
+                : SUMMARIZE_PROMPT + "\nFOCUS: preserve every detail, path, decision, and open thread related to: "
+                        + cleanFocus + "\n";
+        String userPrompt = (prior.isBlank() ? "" : "PRIOR CHECKPOINT (carry forward + update):\n" + prior.strip() + "\n\n")
+                + (cleanFocus.isEmpty() ? "" : "USER FOCUS FOR THIS COMPACTION: " + cleanFocus + "\n\n")
+                + "RECORD OF THE SESSION TO COMPACT:\n<<<\n" + old + "\n>>>\n\n" + SUMMARIZE_CLOSING;
+
+        String summary = null;
+        if (drive != null) {
+            ArrayNode sm = mapper.createArrayNode();
+            sm.addObject().put("role", "system").put("content", sysPrompt);
+            sm.addObject().put("role", "user").put("content", userPrompt);
+            int budget = Math.min(effectiveCtx / 3, SUMMARY_MAX_TOKENS);
+            String reply = drive.classify(sm, budget);
+            if (Checkpoint.defect(reply, false) == null) {
+                summary = Checkpoint.withoutSection(Checkpoint.text(reply), "Goal");
+            }
+        }
+        if (summary == null || summary.isBlank()) {
+            summary = Checkpoint.fromRecord(oldSpan, prior);
+        }
+
+        ArrayNode out = mapper.createArrayNode();
+        String checkpointMsg = "[EARLIER WORK — compacted checkpoint of the session so far]\n" + summary;
+        if (!tail.isEmpty() && "user".equals(tail.get(0).path("role").asText())) {
+            // Merge into the leading user message so strict Jinja templates never receive adjacent user turns.
+            JsonNode firstTail = tail.get(0);
+            ObjectNode merged = firstTail.isObject()
+                    ? (ObjectNode) firstTail.deepCopy()
+                    : mapper.createObjectNode().put("role", "user");
+            JsonNode contentNode = merged.path("content");
+            if (contentNode.isArray()) {
+                ArrayNode parts = (ArrayNode) contentNode;
+                parts.insert(0, mapper.createObjectNode().put("type", "text").put("text", checkpointMsg + "\n\n"));
+            } else {
+                String existing = contentNode.asText("");
+                merged.put("content", existing.isEmpty() ? checkpointMsg : checkpointMsg + "\n\n" + existing);
+            }
+            out.add(merged);
+            for (int i = 1; i < tail.size(); i++) out.add(tail.get(i));
+        } else {
+            out.addObject().put("role", "user").put("content", checkpointMsg);
+            out.addAll(tail);
+        }
+        int tokensAfter = requestChars(out) / CHARS_PER_TOKEN;
+        return new CompactResult(out, summary, messagesBefore, out.size(), tokensBefore, tokensAfter);
     }
 
     /**
@@ -621,7 +768,43 @@ public final class FamiliarLoop {
         this.multiConcern = false;
         return this;
     }
+
+    /**
+     * CONVERSATIONAL mode for interactive multi-turn chat: uses {@code tool_choice="auto"} so a plain
+     * assistant reply ends the turn directly without {@code task_done} ceremony, keeps the shared
+     * {@link LspClient} open across turns ({@code ownLsp = false}), and pins only standing session
+     * context instead of repeating turn 1 as {@code GOAL:}. Distinct from {@link #chat()} so existing
+     * callers such as {@code V1Server} keep their contract unchanged.
+     */
+    public FamiliarLoop conversational() {
+        this.conversational = true;
+        this.chatMode = true;
+        this.coding = false;
+        this.selfVerifyOn = false;
+        this.driveGate = false;
+        this.bootGate = false;
+        this.multiConcern = false;
+        this.deadlineTurn = false;
+        this.ownLsp = false;
+        return this;
+    }
+
+    /** Standing session context pinned in {@link #systemNow()} during {@link #conversational()} turns. */
+    public FamiliarLoop sessionContext(String standingContext) {
+        this.standingContext = standingContext == null ? "" : standingContext.strip();
+        return this;
+    }
+
+    /** The effective context window in tokens for this loop. */
+    public int contextWindow() { return nctx; }
+
+    /** The server's reported prompt token count from the last model call (0 until reported). */
+    public int lastPromptTokens() { return drive.lastPromptTokens(); }
+
     private boolean chatMode = false;
+    private boolean conversational = false;
+    private boolean ownLsp = true;
+    private String standingContext = "";
     // In chat the model writes its answer to the person as prose CONTENT, then calls task_done with a short
     // restatement as the summary. The person's answer is the prose, not the restatement — so the richest prose
     // content seen this turn is kept, and task_done shows it instead of the thinner summary (2026-09-18: the real
@@ -1598,7 +1781,9 @@ public final class FamiliarLoop {
      * many values were, for the one note a block of them ends with.
      */
     /** The tools whose {@code path} names the one file their answer quotes: their answer is masked by that file's kind ({@link Redactor#kindOf}). */
-    static final Set<String> FILE_TOOLS = Set.of("read_file", "write_file", "edit_file", "find_symbol", "replace_symbol");
+    static final Set<String> FILE_TOOLS = Set.of(
+            "read_file", "write_file", "edit_file", "find_symbol", "replace_symbol",
+            "remote_read", "remote_edit", "remote_write");
 
     static final class Masked {
         private int count;
@@ -3404,6 +3589,7 @@ public final class FamiliarLoop {
         try {
             return turns();
         } catch (Ceiling.Reached e) {
+            if (conversational) throw e;   // interactive chat pauses to let the person raise or disable the budget
             // the next call could have taken the run past the ceiling its caller set (run --max-usd): it was not made, and the run ends here
             log.info("  ↳ stopped at the run's ceiling, turn {}: {}", turnNow, e.getMessage());
             return new Result(false, ResultDocument.CEILING_REACHED + " " + e.getMessage(), turnNow);
@@ -3427,8 +3613,17 @@ public final class FamiliarLoop {
         lastHistory = history;
         if (carried != null) {
             // A later round of the same job: the conversation as the earlier round left it, then the follow-up of whoever gave the task.
-            history.addAll(closeOpenCalls(carried.history().deepCopy()));
-            history.addObject().put("role", "user").put("content", followUp + noCommitNote());
+            ArrayNode prior = closeOpenCalls(carried.history().deepCopy());
+            if (conversational && prior.isEmpty() && checkpoint != null && !checkpoint.isBlank()) {
+                prior.addObject().put("role", "user")
+                        .put("content", "[EARLIER WORK — compacted checkpoint of the session so far]\n" + checkpoint);
+            }
+            history.addAll(prior);
+            String userMsg = followUp != null ? followUp : goal;
+            history.addObject().put("role", "user").put("content", conversational ? userMsg : userMsg + noCommitNote());
+        } else if (conversational) {
+            // Turn 1 of an interactive conversation opens directly with the person's message, never a task_done kickoff.
+            history.addObject().put("role", "user").put("content", goal);
         } else
         // The kickoff names what finishing MEANS, and that differs by deliverable. The coding form
         // says "met and verified (build + tests pass)" — for a conversational turn that goal can
@@ -3490,7 +3685,7 @@ public final class FamiliarLoop {
             // "write a testing harness" ask ran 56 interactive turns that delegate would have
             // carried in the background. A suggestion, never an interception — deep legitimate
             // work continues; the model just learns the door exists mid-task.
-            if (chatMode && !delegateNudged && turn == 15) {
+            if (chatMode && !delegateNudged && turn == 15 && (!conversational || tools.has("delegate"))) {
                 delegateNudged = true;
                 history.addObject().put("role", "user").put("content",
                         "[harness note] This turn has grown into a sizeable task. If the REMAINING "
@@ -3816,10 +4011,10 @@ public final class FamiliarLoop {
                         turn, trimmed, nctx);
                 outBudget = outputBudget(messages);
             }
+            String wantToolChoice = proseAnswerTurn ? "none" : conversational ? "auto" : "required";
             try {
                 try {
-                    assistant = chatThroughRestarts(messages, turnTools, outBudget,
-                            proseAnswerTurn ? "none" : "required");
+                    assistant = chatThroughRestarts(messages, turnTools, outBudget, wantToolChoice);
                 } catch (RuntimeException first) {
                     int[] lio = contextOverflow(first.getMessage()) ? overflowOutput(first.getMessage()) : null;
                     if (lio != null && lio[1] + 512 < lio[0]) {
@@ -3840,8 +4035,7 @@ public final class FamiliarLoop {
                                 turn, counted, String.format("%.2f", charsPerToken), again);
                     }
                     outBudget = outputBudget(messages);
-                    assistant = chatThroughRestarts(messages, turnTools, outBudget,
-                            proseAnswerTurn ? "none" : "required");
+                    assistant = chatThroughRestarts(messages, turnTools, outBudget, wantToolChoice);
                 }
                 calibrate(requestChars(messages) + turnTools.toString().length(), drive.lastPromptTokens());
                 windowAfterAnswer();   // a server that loads on demand reports its window now, if it did not when the loop began
@@ -3920,7 +4114,7 @@ public final class FamiliarLoop {
             if (thought > 0) log.info("  ↳ thinking: {} chars this turn{}", thought, assistant.has("reasoning_details") ? " (reasoning_details kept for the next request)" : "");
             consecutiveDriveFailures = 0;
             observePlan(assistant.path("content").asText(""), assistant.path("reasoning_content").asText("")); // the plan's steps said done (orientation only)
-            if (chatMode) {
+            if (chatMode && !conversational) {
                 String c = unwrapToolMarkup(assistant.path("content").asText("").strip());
                 if (c.length() > bestChatProse.length()) bestChatProse = c;   // the longest is the real reply, not the "let me look" chatter
             }
@@ -3959,6 +4153,13 @@ public final class FamiliarLoop {
                         + "edit_file calls that add the rest), and give task_done a summary of a few paragraphs at most — a long "
                         + "answer goes in a file or in your message text, not in the summary.");
                 continue;
+            }
+            if (conversational && (!calls.isArray() || calls.isEmpty()) && !"length".equals(drive.lastFinishReason())) {
+                // Conversational mode runs with tool_choice="auto": plain prose with no tool_calls ends the turn
+                // directly using that final assistant message's text (never clobbered by earlier turn chatter).
+                String said = unwrapToolMarkup(assistant.path("content").asText("").strip());
+                log.info("turn {}: conversational reply without tool_calls ({} chars) — turn complete", turn, said.length());
+                return new Result(true, withDraft(said), turn);
             }
             if ((!calls.isArray() || calls.isEmpty()) && !drive.forcesToolCalls() && !"length".equals(drive.lastFinishReason())) {
                 // The drive cannot force a tool call (tool_choice is "auto"), so a reply of text alone is the model ending its
@@ -4014,6 +4215,8 @@ public final class FamiliarLoop {
             wordsWithoutAction = 0;
             int batchStart = history.size();
             for (var call : calls) {
+                // Honour user stop/cancel immediately between calls in a multi-tool batch; closeOpenCalls closes skipped calls.
+                if (cancelled.getAsBoolean()) break;
                 String name = call.path("function").path("name").asText();
                 String id = call.path("id").asText();
                 String argsRaw = call.path("function").path("arguments").asText("{}");
@@ -4055,7 +4258,14 @@ public final class FamiliarLoop {
                     if (reframedKeys.add(sig)) spinReframe = spinEscalation(name, args, spins);
                 } else {
                     callStart = System.currentTimeMillis();
-                    observation = tools.execute(name, args);
+                    if (conversational && !tools.has(name) && TaskDoneTool.NAME.equals(name)) {
+                        // Control tools are omitted in conversational mode, but a model or stub that still calls task_done ends cleanly.
+                        observation = args.path("summary").asText("(done)");
+                    } else if (conversational && !tools.has(name) && TaskBlockedTool.NAME.equals(name)) {
+                        observation = args.path("reason").asText("(blocked)");
+                    } else {
+                        observation = tools.execute(name, args);
+                    }
                     // MASK SECRETS BEFORE THE MODEL SEES THEM. Every tool result lands in the growing
                     // conversation and is sent to the drive; service logs carry connection strings with
                     // inline passwords and a config read for context carries whatever is in it. The note
@@ -4817,7 +5027,10 @@ public final class FamiliarLoop {
                     // restatement. Use the prose when the model wrote a substantial one; keep the summary when it
                     // did not (a turn that was pure tool work ends with the summary as its only words).
                     String answer = observation;
-                    if (chatMode) {
+                    if (conversational) {
+                        String prose = unwrapToolMarkup(assistant.path("content").asText("").strip());
+                        if (prose.length() > 200 && prose.length() > (observation == null ? 0 : observation.length())) answer = prose;
+                    } else if (chatMode) {
                         String prose = unwrapToolMarkup(assistant.path("content").asText("").strip());
                         if (prose.length() < bestChatProse.length()) prose = bestChatProse;
                         if (prose.length() > 200 && prose.length() > (observation == null ? 0 : observation.length())) answer = prose;
@@ -4901,6 +5114,10 @@ public final class FamiliarLoop {
                     for (JsonNode m : batch) if (!"tool".equals(m.path("role").asText())) history.add(m);
                 }
             }
+            if (cancelled.getAsBoolean()) {
+                log.info("  ↳ cancelled by the host during turn {}", turn);
+                return new Result(false, "cancelled by the host after " + turn + " turns", turn);
+            }
         }
         restoreBestGreen();      // capped run: if it hit green then thrashed, ship the green state
         restoreBestArtifact();   // capped run: still ship the best adapter, not the last thrash
@@ -4912,7 +5129,7 @@ public final class FamiliarLoop {
                     + "is the answer as gathered]", maxTurns);
         return new Result(false, "max turns (" + maxTurns + ") reached without task_done", maxTurns);
         } finally {
-            if (lsp != null) lsp.close();
+            if (ownLsp && lsp != null) lsp.close();
             Process p = checkProcess;
             if (p != null) p.destroyForcibly();
         }
@@ -5191,6 +5408,23 @@ public final class FamiliarLoop {
 
     /** The part of the system prompt that is the same on every turn of a run: what the model is here for, and the rules of the work. */
     private String systemRules() {
+        if (conversational) {
+            return """
+                    You are CodeZaiku, a coding and operations familiar in an ongoing conversation with a person.
+                    Reply directly in plain prose whenever no tool action is needed — a plain text reply ends your turn.
+                    Use tools whenever the person's message calls for reading, searching, editing, running commands, or looking up facts.
+
+                    Guidelines:
+                    - Match the work to the ask: answer questions and discuss plans in prose; edit files or run commands when asked to build, fix, or verify.
+                    - Read a file before editing it. Prefer edit_file for targeted edits and write_file for new files.
+                    - Use paths relative to the project root unless working in an explicitly allowed extra directory.
+                    - Verify code changes by running the project's build or tests via shell and reporting the actual result.
+                    - When a command output is truncated and saved as out-N, use read_output(id=...) to search or inspect specific lines instead of re-running the command.
+                    - When web tools are used to answer a question, cite the source URLs you actually read.
+                    - If a request conflicts with project memory, working agreements, or observed evidence, state the conflict plainly at the start of your reply, then follow the person's direction.
+                    - Keep scratch files under .codezaiku/scratch/ and clean them up before finishing.
+                    """;
+        }
         // In CHAT the mission line changes, and it must change HERE: the opening "make every
         // message a tool call that does real work" out-shouts any later kickoff. Measured
         // 2026-08-29: with only a user-role kickoff amendment, three different models asked to
@@ -5288,6 +5522,16 @@ public final class FamiliarLoop {
 
     /** The part of the system prompt that is rebuilt every turn: the plan, what is remembered, examples, the project's files, the goal, the files still owed, the check. */
     private String systemNow() {
+        if (conversational) {
+            StringBuilder sb = new StringBuilder();
+            if (!standingContext.isEmpty()) sb.append('\n').append(standingContext).append('\n');
+            String plan = planSection();
+            if (!plan.isEmpty()) sb.append(plan);
+            String mem = memory.pinned();
+            if (!mem.isEmpty()) sb.append(mem);
+            sb.append("\n\n").append(ProjectShape.render(projectRoot, (int) (nctx / 10 * charsPerToken)));
+            return sb.toString();
+        }
         return specCoverage()
                 + planSection()
                 + memory.pinned()
@@ -5808,8 +6052,8 @@ public final class FamiliarLoop {
         // The goal is stated by the harness. The summary used to open with its own "## Goal", written from the transcript alone:
         // "analyse one video clip" stood in the checkpoint for a goal that asked for a tool, an evaluation and a results file.
         ckpt.put("content", "[EARLIER WORK — compacted checkpoint of the session so far]\n"
-                + "## Goal\nUnchanged: the GOAL at the end of the system prompt, in full"
-                + (deliverables.isEmpty() ? "." : ", with the list of the files it names and which are written.") + "\n\n"
+                + (conversational ? "" : "## Goal\nUnchanged: the GOAL at the end of the system prompt, in full"
+                        + (deliverables.isEmpty() ? "." : ", with the list of the files it names and which are written.") + "\n\n")
                 + summary + filesBlock);
 
         history.removeAll();

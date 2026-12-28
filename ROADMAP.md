@@ -49,15 +49,6 @@ as 63%. Getting to a number worth printing means many more runs across several k
 PRs the two results overlap enough that we cannot honestly call one better. More scored PRs would
 settle it. A cleverer reviewer would not.
 
-**A conversation you can steer.** Today CodeZaiku takes a task and runs until it is done. There is no
-way to talk to it — to be asked a question when the goal is ambiguous, to redirect it halfway, or to
-follow up on what it just did without starting over. If you want that now, drive it from a host that
-provides the chat: `codezaiku mcp` exposes every surface as a tool, and Wyrdsekai summons it as a
-coding backend. Building it in would mean holding a conversation open across tasks — ACP sessions
-currently carry a working directory and permission decisions, not history — and it would need
-measuring rather than assuming, because deciding what to do from open-ended conversation is precisely
-what a small model is worst at.
-
 **Grow the card library.** Recon derives a fix when no card matches, and a fix that keeps working
 gets promoted into a card. That loop works; there just are not many validated cards yet. They come
 from running against real faults, which makes this downstream of the first item.

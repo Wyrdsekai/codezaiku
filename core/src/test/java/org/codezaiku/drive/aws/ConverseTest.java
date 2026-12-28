@@ -5,6 +5,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 /** A chat-completions request becomes a Converse request, and Converse's answer becomes a chat completion. */
@@ -77,5 +80,125 @@ class ConverseTest {
         ObjectNode cut = Converse.response(J.readTree("{\"output\":{\"message\":{\"content\":[{\"text\":\"and then\"}]}},\"stopReason\":\"max_tokens\",\"usage\":{\"inputTokens\":5,\"outputTokens\":9}}"), "m");
         assertEquals("length", cut.path("choices").get(0).path("finish_reason").asText());
         assertEquals(14, cut.path("usage").path("total_tokens").asLong());
+        assertFalse(cut.path("usage").has("cache_read_input_tokens"));
+        assertFalse(cut.path("usage").has("cache_creation_input_tokens"));
+
+        ObjectNode cached = Converse.response(J.readTree("{\"output\":{\"message\":{\"content\":[{\"text\":\"ok\"}]}},\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":100,\"outputTokens\":20,\"totalTokens\":120,\"cacheReadInputTokens\":80,\"cacheWriteInputTokens\":15}}"), "m");
+        assertEquals(80, cached.path("usage").path("cache_read_input_tokens").asLong());
+        assertEquals(15, cached.path("usage").path("cache_creation_input_tokens").asLong());
+    }
+
+    private static EventStream.Frame event(String type, String json) {
+        return new EventStream.Frame(Map.of(":message-type", "event", ":event-type", type), json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void replyAssemblesFullStreamWithThinkingTextToolUseSummaryAndPostStopMetadata() {
+        StringBuilder shown = new StringBuilder(), thought = new StringBuilder();
+        Converse.Reply reply = new Converse.Reply(shown::append, thought::append);
+        reply.frame(event("messageStart", "{\"role\":\"assistant\"}"));
+        assertFalse(reply.started(), "messageStart alone has not begun output");
+        // Real Bedrock omits contentBlockStart for reasoning/text blocks and sends it only for toolUse.
+        reply.frame(event("contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"Check \"}}}"));
+        reply.frame(event("contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first.\"}}}"));
+        reply.frame(event("contentBlockStop", "{\"contentBlockIndex\":0}"));
+        reply.frame(event("contentBlockDelta", "{\"contentBlockIndex\":1,\"delta\":{\"text\":\"Looking \"}}"));
+        reply.frame(event("contentBlockDelta", "{\"contentBlockIndex\":1,\"delta\":{\"text\":\"now. \"}}"));
+        reply.frame(event("contentBlockStop", "{\"contentBlockIndex\":1}"));
+        reply.frame(event("contentBlockStart", "{\"contentBlockIndex\":2,\"start\":{\"toolUse\":{\"toolUseId\":\"tu_1\",\"name\":\"web_search\"}}}"));
+        reply.frame(event("contentBlockDelta", "{\"contentBlockIndex\":2,\"delta\":{\"toolUse\":{\"input\":\"{\\\"q\\\":\\\"parish\\\"}\"}}}"));
+        reply.frame(event("contentBlockStop", "{\"contentBlockIndex\":2}"));
+        reply.frame(event("contentBlockStart", "{\"contentBlockIndex\":3,\"start\":{\"toolUse\":{\"toolUseId\":\"tu_2\",\"name\":\"task_done\"}}}"));
+        reply.frame(event("contentBlockDelta", "{\"contentBlockIndex\":3,\"delta\":{\"toolUse\":{\"input\":\"{\\\"sum\"}}}"));
+        reply.frame(event("contentBlockDelta", "{\"contentBlockIndex\":3,\"delta\":{\"toolUse\":{\"input\":\"mary\\\":\\\"All done\\\\nOK\\\"}\"}}}"));
+        reply.frame(event("contentBlockStop", "{\"contentBlockIndex\":3}"));
+        reply.frame(event("messageStop", "{\"stopReason\":\"tool_use\"}"));
+        // Bedrock sends metadata with usage AFTER messageStop; Reply must keep accepting frames.
+        reply.frame(event("metadata", "{\"usage\":{\"inputTokens\":120,\"outputTokens\":30,\"totalTokens\":150,\"cacheReadInputTokens\":90,\"cacheWriteInputTokens\":10}}"));
+
+        assertTrue(reply.started() && reply.complete() && reply.error() == null);
+        assertEquals("Check first.", thought.toString());
+        assertEquals("Looking now. All done\nOK", shown.toString(), "text deltas plus decoded task_done summary, excluding web_search args");
+
+        ObjectNode cc = reply.toChatCompletion("anthropic.claude");
+        JsonNode msg = cc.path("choices").get(0).path("message");
+        assertEquals("Looking now. ", msg.path("content").asText());
+        assertEquals("Check first.", msg.path("reasoning_content").asText());
+        assertEquals(2, msg.path("tool_calls").size());
+        assertEquals("tu_1", msg.path("tool_calls").get(0).path("id").asText());
+        assertEquals("{\"q\":\"parish\"}", msg.path("tool_calls").get(0).path("function").path("arguments").asText());
+        assertEquals("task_done", msg.path("tool_calls").get(1).path("function").path("name").asText());
+        assertEquals("{\"summary\":\"All done\\nOK\"}", msg.path("tool_calls").get(1).path("function").path("arguments").asText());
+        assertEquals("tool_calls", cc.path("choices").get(0).path("finish_reason").asText());
+        assertEquals(120, cc.path("usage").path("prompt_tokens").asLong());
+        assertEquals(30, cc.path("usage").path("completion_tokens").asLong());
+        assertEquals(150, cc.path("usage").path("total_tokens").asLong());
+        assertEquals(90, cc.path("usage").path("cache_read_input_tokens").asLong());
+        assertEquals(10, cc.path("usage").path("cache_creation_input_tokens").asLong());
+
+        // Tool-only reply with task_blocked and empty-arg tool produces null content and "{}" args.
+        StringBuilder blockedShown = new StringBuilder();
+        Converse.Reply toolOnly = new Converse.Reply(blockedShown::append, null);
+        toolOnly.frame(event("contentBlockStart", "{\"contentBlockIndex\":0,\"start\":{\"toolUse\":{\"toolUseId\":\"tu_3\",\"name\":\"task_blocked\"}}}"));
+        toolOnly.frame(event("contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"toolUse\":{\"input\":\"{\\\"reason\\\":\\\"Blocked\\\"}\"}}}"));
+        toolOnly.frame(event("contentBlockStart", "{\"contentBlockIndex\":1,\"start\":{\"toolUse\":{\"toolUseId\":\"tu_4\",\"name\":\"ping\"}}}"));
+        toolOnly.frame(event("messageStop", "{\"stopReason\":\"tool_use\"}"));
+        ObjectNode cc2 = toolOnly.toChatCompletion("m");
+        assertEquals("Blocked", blockedShown.toString());
+        assertTrue(cc2.path("choices").get(0).path("message").path("content").isNull());
+        assertEquals("{}", cc2.path("choices").get(0).path("message").path("tool_calls").get(1).path("function").path("arguments").asText());
+    }
+
+    @Test
+    void replyCapturesExceptionAndErrorFrames() {
+        Converse.Reply exc = new Converse.Reply(null, null);
+        exc.frame(new EventStream.Frame(
+                Map.of(":message-type", "exception", ":exception-type", "throttlingException"),
+                "{\"message\":\"Too many requests\"}".getBytes(StandardCharsets.UTF_8)));
+        assertEquals("throttlingException", exc.errorType());
+        assertEquals("Too many requests", exc.error());
+        assertFalse(exc.started() || exc.complete());
+
+        Converse.Reply err = new Converse.Reply(null, null);
+        err.frame(new EventStream.Frame(
+                Map.of(":message-type", "error", ":error-code", "ServiceUnavailable", ":error-message", "try again"),
+                new byte[0]));
+        assertEquals("ServiceUnavailable", err.errorType());
+        assertEquals("try again", err.error());
+    }
+
+    @Test
+    void replyWithoutMetadataOmitsUsageInsteadOfFabricatingZeroTokens() {
+        Converse.Reply reply = new Converse.Reply(null, null);
+        reply.frame(event("contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"hello\"}}"));
+        reply.frame(event("messageStop", "{\"stopReason\":\"end_turn\"}"));
+        ObjectNode cc = reply.toChatCompletion("anthropic.claude");
+        assertFalse(cc.has("usage"), "missing metadata must omit usage rather than fabricating 0 tokens: " + cc);
+    }
+
+    @Test
+    void requestSanitizesToolUseIdsConsistentlyAcrossToolUseAndToolResult() throws Exception {
+        JsonNode body = J.readTree("""
+            {"tools": [{"type": "function", "function": {"name": "read_file", "description": "read", "parameters": {"type": "object"}}}],
+             "messages": [
+               {"role": "user", "content": "read two files"},
+               {"role": "assistant", "content": "", "tool_calls": [
+                 {"id": "call:abc.1", "type": "function", "function": {"name": "read_file", "arguments": "{\\"path\\":\\"a\\"}"}},
+                 {"id": "call.abc:1", "type": "function", "function": {"name": "read_file", "arguments": "{\\"path\\":\\"b\\"}"}}
+               ]},
+               {"role": "tool", "tool_call_id": "call:abc.1", "content": "alpha"},
+               {"role": "tool", "tool_call_id": "call.abc:1", "content": "beta"}
+             ]}""");
+        ObjectNode req = Converse.request(body);
+        JsonNode asstBlocks = req.path("messages").get(1).path("content");
+        JsonNode resBlocks = req.path("messages").get(2).path("content");
+
+        String id1 = asstBlocks.get(0).path("toolUse").path("toolUseId").asText();
+        String id2 = asstBlocks.get(1).path("toolUse").path("toolUseId").asText();
+        assertTrue(id1.matches("[A-Za-z0-9_-]+"), "id1 must match Bedrock pattern: " + id1);
+        assertTrue(id2.matches("[A-Za-z0-9_-]+"), "id2 must match Bedrock pattern: " + id2);
+        assertNotEquals(id1, id2, "distinct raw ids colliding under sanitization must remain distinct");
+        assertEquals(id1, resBlocks.get(0).path("toolResult").path("toolUseId").asText());
+        assertEquals(id2, resBlocks.get(1).path("toolResult").path("toolUseId").asText());
     }
 }

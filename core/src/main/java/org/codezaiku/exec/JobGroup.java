@@ -321,20 +321,21 @@ public final class JobGroup {
         String k = key(project);
         ENDED.add(k);
         Group g = GROUPS.remove(k);
+        // A session can start sandboxed (creating a group) and later switch to full-access mode
+        // (creating a tag for unsandboxed commands), so both maps must always be drained together.
+        String tag = TAGS.remove(k);
         boolean died = DIED.remove(k) != null;
         Ended stopped = STOPPED.remove(k);
         Ended e;
-        if (g != null) e = endGroup(g, k);
-        else {
-            String tag = TAGS.remove(k);
-            if (tag == null) {
-                if (!died && stopped == null) return LAST.get(k);   // this job's end said already (a second call), or nothing to say
-                // its group ended from outside, or by a cancel, and no other made since: the end itself ended nothing
-                e = died ? new Ended(0, List.of(), true, null, null, false, GONE)
-                        : new Ended(0, List.of(), stopped.grouped(), stopped.noGroup(), null, stopped.groupsOnly());
-            } else {
-                e = endTagged(tag, NONE.getOrDefault(k, NO_SANDBOX));   // no NONE: the tag came from a launch with no sandbox
-            }
+        if (g == null && tag == null) {
+            if (!died && stopped == null) return LAST.get(k);   // this job's end said already (a second call), or nothing to say
+            // its group ended from outside, or by a cancel, and no other made since: the end itself ended nothing
+            e = died ? new Ended(0, List.of(), true, null, null, false, GONE)
+                    : new Ended(0, List.of(), stopped.grouped(), stopped.noGroup(), null, stopped.groupsOnly());
+        } else {
+            Ended ge = g != null ? endGroup(g, k) : null;
+            Ended te = tag != null ? endTagged(tag, NONE.getOrDefault(k, NO_SANDBOX)) : null;   // no NONE: the tag came from a launch with no sandbox
+            e = ge != null && te != null ? merged(ge, te) : ge != null ? ge : te;
         }
         if (stopped != null) e = withCancel(e, stopped);   // what a cancel of the job ended, beside what its end ended
         if (died && e.gone() == null) e = new Ended(e.count(), e.names(), e.grouped(), e.noGroup(), e.failed(), e.groupsOnly(), GONE, e.byCancel());
@@ -349,7 +350,12 @@ public final class JobGroup {
     public static List<Ended> endAll() {
         List<Ended> out = new ArrayList<>();
         for (String k : new ArrayList<>(GROUPS.keySet())) { Group g = GROUPS.get(k); if (g != null) out.add(end(g.project)); }
-        for (String k : new ArrayList<>(TAGS.keySet())) out.add(end(Path.of(k)));
+        for (String k : new ArrayList<>(TAGS.keySet())) {
+            if (TAGS.containsKey(k)) {
+                Ended e = end(Path.of(k));
+                if (e != null) out.add(e);
+            }
+        }
         return out;
     }
 
@@ -414,8 +420,12 @@ public final class JobGroup {
     public static synchronized Ended stop(Path project) {
         String k = key(project);
         Group g = GROUPS.remove(k);
+        // Mixed sandboxed + full-access sessions hold both a group and a tag; stop both while keeping
+        // the tag registered until end() because the job goes on after a cancel.
         String tag = TAGS.get(k);
-        Ended e = g != null ? endGroup(g, k) : tag == null ? null : endTagged(tag, NONE.getOrDefault(k, NO_SANDBOX));
+        Ended ge = g != null ? endGroup(g, k) : null;
+        Ended te = tag != null ? endTagged(tag, NONE.getOrDefault(k, NO_SANDBOX)) : null;
+        Ended e = ge != null && te != null ? merged(ge, te) : ge != null ? ge : te;
         if (e != null) STOPPED.merge(k, e, JobGroup::merged);   // two cancels of one job are said as one, at the job's end
         return e;
     }
@@ -444,7 +454,8 @@ public final class JobGroup {
             }
         }
         return new Ended(earlier.count() + later.count(), named(all), earlier.grouped() || later.grouped(), later.noGroup(),
-                later.failed() != null ? later.failed() : earlier.failed(), later.groupsOnly(), later.gone() != null ? later.gone() : earlier.gone());
+                later.failed() != null ? later.failed() : earlier.failed(), earlier.groupsOnly() || later.groupsOnly(),
+                later.gone() != null ? later.gone() : earlier.gone());
     }
 
     /** A name as {@link #named} writes one seen more than once: "sleep (3)". */

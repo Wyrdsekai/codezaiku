@@ -32,6 +32,8 @@ org.codezaiku.acp.McpServerFolderTest
 org.codezaiku.chat.ChatInterruptProcessTest
 org.codezaiku.chat.ChatTasksTest
 # a chat's turn begins its project's guard, whose helper is Python (found by a trace of the first tier: no word of the look shows it)
+org.codezaiku.chat.ConversationalChatTest
+org.codezaiku.chat.FullAccessAndRemoteChatTest
 org.codezaiku.chat.WebNoticeTest
 org.codezaiku.chat.PagePolicyTest
 org.codezaiku.chat.V1ServerTest

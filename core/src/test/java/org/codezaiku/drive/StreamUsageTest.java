@@ -30,7 +30,9 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
@@ -62,8 +64,8 @@ class StreamUsageTest {
     /** The tokens each answer that carried counts said it used: {prompt, completion}. */
     final List<long[]> answered = new CopyOnWriteArrayList<>();
 
-    /** How a streamed request is answered: counts on the last chunk; none; broken off by an error chunk after some text; refused for stream_options. */
-    enum Stream { USAGE, NO_USAGE, BREAKS, REFUSES_OPTIONS }
+    /** How a streamed request is answered: counts on the last chunk; none; broken off by an error chunk after some text; refused for stream_options; or plain JSON despite stream=true. */
+    enum Stream { USAGE, NO_USAGE, BREAKS, REFUSES_OPTIONS, JSON_ONLY }
     volatile Stream streams = Stream.USAGE;
     /** The router's own shape: the counts and the routing metadata on the final chunk, which repeats the finish_reason (OpenRouter's streaming page). */
     volatile boolean routerShape = false;
@@ -92,7 +94,11 @@ class StreamUsageTest {
                 JsonNode req = M.readTree(body);
                 bodies.add(req);
                 if (req.path("stream").asBoolean(false)) {
-                    if (streams == Stream.REFUSES_OPTIONS && req.has("stream_options")) {
+                    if (streams == Stream.JSON_ONLY) {
+                        b = plainFails
+                                ? "{\"error\":{\"message\":\"Provider returned error\",\"code\":502}}".getBytes(StandardCharsets.UTF_8)
+                                : M.writeValueAsBytes(plain());
+                    } else if (streams == Stream.REFUSES_OPTIONS && req.has("stream_options")) {
                         code = 400; b = "{\"error\":{\"message\":\"Unrecognized request argument supplied: stream_options\",\"type\":\"invalid_request_error\"}}".getBytes(StandardCharsets.UTF_8);
                     } else { type = "text/event-stream"; b = stream(req).getBytes(StandardCharsets.UTF_8); }
                 } else if (parseErrors.getAndDecrement() > 0) {
@@ -424,5 +430,109 @@ class StreamUsageTest {
         assertEquals(1, ledger.size(), "a line though no token was counted, so the record says requests went unmetered");
         assertEquals(0, ledger.get(0).path("prompt").asLong());
         assertEquals(bodies.size(), ledger.get(0).path("unreported").asInt(), "every answer of the session: " + ledger.get(0));
+    }
+
+    /** Streaming defaults ON when a sink is set on the calling thread unless CODEZAIKU_STREAM explicitly disables it. */
+    @Test
+    void streamingDefaultsOnWhenSinkIsSetAndRespectsExplicitOff() throws Exception {
+        Config.unset("CODEZAIKU_STREAM");
+        StringBuilder shown = new StringBuilder();
+        DriveClient.streamTo(shown::append);
+        DriveClient c = new DriveClient(drive, MODEL);
+
+        assertEquals("ready", c.chat(hello(), null, 32, "none").path("content").asText());
+        assertEquals("ready", shown.toString());
+        assertTrue(bodies.get(0).path("stream").asBoolean(false), "stream defaults ON when a sink is set");
+
+        for (String off : new String[]{"off", "false", "0"}) {
+            shown.setLength(0);
+            Config.set("CODEZAIKU_STREAM", off);
+            assertEquals("ready", c.chat(hello(), null, 32, "none").path("content").asText());
+            assertEquals("", shown.toString(), "CODEZAIKU_STREAM=" + off + " must disable streaming");
+            assertFalse(bodies.get(bodies.size() - 1).path("stream").asBoolean(true));
+        }
+    }
+
+    /** A proxy or stub answering application/json to stream=true is accepted directly without wasting a fallback request. */
+    @Test
+    void nonStreamingJsonResponseIsHandledDirectlyWithoutSecondRequest() throws Exception {
+        Config.unset("CODEZAIKU_STREAM");
+        streams = Stream.JSON_ONLY;
+        long[] job = new long[4];
+        DriveClient.countInto(job);
+        StringBuilder shown = new StringBuilder();
+        DriveClient.streamTo(shown::append);
+        DriveClient c = new DriveClient(drive, MODEL);
+
+        assertEquals("ready", c.chat(hello(), null, 32, "none").path("content").asText());
+        assertEquals(1, bodies.size(), "must not issue a second fallback request");
+        assertTrue(bodies.get(0).path("stream").asBoolean(false));
+        assertEquals("ready", shown.toString());
+        assertArrayEquals(new long[]{100, 0, 0, 5}, job);
+
+        shown.setLength(0);
+        finishes(SUMMARY);
+        ObjectNode msg = c.chat(hello(), aTool(), 32, "auto");
+        assertEquals(2, bodies.size(), "still one request for tool_calls JSON response");
+        assertEquals("task_done", msg.path("tool_calls").path(0).path("function").path("name").asText());
+        assertEquals(SUMMARY, shown.toString());
+        assertArrayEquals(new long[]{200, 0, 0, 10}, job);
+
+        // Reasoning content on JSON fast-path forwards to onThink, and a throwing UI callback never triggers a duplicate retry.
+        message = M.createObjectNode().put("role", "assistant").put("content", "final").put("reasoning_content", "thought");
+        StringBuilder thought = new StringBuilder();
+        DriveClient.streamTo(s -> { throw new RuntimeException("ui boom"); }, thought::append);
+        ObjectNode withThink = c.chat(hello(), null, 32, "none");
+        assertEquals(3, bodies.size(), "UI callback exception after accept() must not retry");
+        assertEquals("final", withThink.path("content").asText());
+        assertEquals("thought", thought.toString());
+
+        // Explicit JSON error object (without choices) propagates IllegalStateException without retrying as non-streaming.
+        plainFails = true;
+        DriveClient.streamTo(shown::append);
+        IllegalStateException err = assertThrows(IllegalStateException.class, () -> c.chat(hello(), null, 32, "none"));
+        assertTrue(err.getMessage().contains("Provider returned error"), err.getMessage());
+        assertEquals(4, bodies.size(), "JSON error object must not fall through to a duplicate plain request");
+    }
+
+    /** Per-thread stream sinks prevent concurrent web sessions on separate threads from overwriting each other. */
+    @Test
+    void streamSinksAreIsolatedPerThread() throws Exception {
+        Config.unset("CODEZAIKU_STREAM");
+        CyclicBarrier registered = new CyclicBarrier(2);
+        StringBuilder sinkA = new StringBuilder();
+        StringBuilder sinkB = new StringBuilder();
+        AtomicReference<Throwable> err = new AtomicReference<>();
+
+        Thread a = new Thread(() -> {
+            try {
+                DriveClient.streamTo(sinkA::append);
+                registered.await();
+                new DriveClient(drive, MODEL).chat(hello(), null, 32, "none");
+            } catch (Throwable t) {
+                err.compareAndSet(null, t);
+            } finally {
+                DriveClient.streamTo(null);
+            }
+        });
+        Thread b = new Thread(() -> {
+            try {
+                DriveClient.streamTo(sinkB::append);
+                registered.await();
+                new DriveClient(drive, MODEL).chat(hello(), null, 32, "none");
+            } catch (Throwable t) {
+                err.compareAndSet(null, t);
+            } finally {
+                DriveClient.streamTo(null);
+            }
+        });
+        a.start();
+        b.start();
+        a.join();
+        b.join();
+
+        assertEquals(null, err.get());
+        assertEquals("ready", sinkA.toString(), "thread A received only its own deltas");
+        assertEquals("ready", sinkB.toString(), "thread B received only its own deltas");
     }
 }

@@ -73,6 +73,8 @@ class ProcessStartsTest {
                 "the holder of a job's group: the sandbox's python (a system path, or found where no job writes) with CodeZaiku's own helper from ~/.codezaiku/sandbox, which makes the group's namespaces and runs nothing of the job's; and on macOS, where a job has no group, ps -E to find the processes that carry the job's tag, ps to see where the launches' keepers are, and perl with a program of its own text (getsid on the numbers ps gave) to see each process's session, each found where no job writes");
         outside("org.codezaiku.exec.NetProxy", 1,
                 "the sandbox's python (a system path, or found where no job writes) keeping a closed network's proxy, with the helper from ~/.codezaiku/sandbox");
+        outside("org.codezaiku.exec.RemoteOutside", 1,
+                "ssh, rsync, and scp for remote hosts explicitly attached by the user, found where no job writes and launched from a neutral empty folder with stdin detached via setsid on Linux");
         outside("org.codezaiku.exec.UvPython", 1,
                 "uv, found for the job where no job writes, run in a new empty folder of its own with the PATH cleaned (what it installs, and where, is row 21)");
         outside("org.codezaiku.gate.BehaviorDoorGate", 1,

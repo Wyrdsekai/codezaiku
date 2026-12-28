@@ -126,6 +126,8 @@ import org.codezaiku.exec.GitDirGuard;
 import org.codezaiku.exec.GitOutside;
 import org.codezaiku.exec.GitFolders;
 import org.codezaiku.exec.ProgramOutput;
+import org.codezaiku.exec.RemoteOutside;
+import org.codezaiku.exec.RemoteTarget;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.exec.Shell;
 
@@ -166,7 +168,7 @@ public final class FamiliarMain {
     private static final String MODEL = Config.get("CODEZAIKU_MODEL", "local-model");
 
     /** Reported by `codezaiku --version` and by the MCP server handshake. */
-    public static final String VERSION = "0.3.26";
+    public static final String VERSION = "0.4.0";
 
     /**
      * Lucene announces on every start that the vector incubator module is not enabled. It is
@@ -210,6 +212,7 @@ public final class FamiliarMain {
     public static void endWhatThisProgramStarted(boolean tell) {
         AtEnd.programEnds();   // first: a job whose command is stopped below does not claim its own end, nor start another model call
         ShellTool.stopRunning();
+        RemoteOutside.stopRunning();
         try { JobGroup.endAll(); } catch (RuntimeException ignored) { }   // every job's group, and what runs in it, before the put-back below
         try {
             // a job the MCP server started is not this program's to end here: a task's or async's goes on, and one a call waits for is
@@ -474,14 +477,39 @@ public final class FamiliarMain {
                     Config.get("CODEZAIKU_CHAT_MAX_TURNS", "0")));
             if (turns <= 0) turns = 1_000_000;   // "unlimited": far past any real conversation,
                                                  // small enough that + epilogue cannot overflow
+            double maxUsd = parseMaxUsd(flag(args, "--max-usd", null));
+            List<String> addDirs = flags(args, "--add-dir");
+            boolean fullAccess = hasFlag(args, "--full-access");
+            List<String> remotes = flags(args, "--remote");
+            for (String r : remotes) RemoteTarget.validateSpec(r);
             try {
                 SavedModels.Choice onModel = chosenOrExit(flag(args, "--drive", DEFAULT_DRIVE), modelFlag, Auto.Job.of("chat", "B", true, root));
-                ChatRepl chat = new ChatRepl(root, onModel.drive(), onModel.model(), mode, turns, flag(args, "--from", null)).entry(onModel.entry());
+                ChatRepl chat = new ChatRepl(root, onModel.drive(), onModel.model(), mode, turns, flag(args, "--from", null))
+                        .entry(onModel.entry())
+                        .fullAccess(fullAccess);
+                if (maxUsd > 0) chat.budget(maxUsd);
+                for (String d : addDirs) chat.addDir(Path.of(d));
+                for (String r : remotes) chat.addRemote(r);
                 int rc = chat.run();
                 while (chat.switchTo() != null) {   // /switch: the same terminal, the other project, where this one got to carried over
                     Path next = chat.switchTo(); String note = chat.switchNote();
+                    String curDrive = chat.currentDriveUrl();
+                    String curModel = chat.currentModel();
+                    SavedModels.Entry curEntry = chat.currentEntry();
+                    ChatConsent.Mode curMode = chat.currentMode();
+                    Ceiling curBudget = chat.budget();
+                    List<Path> curExtra = chat.extraDirs();
+                    List<String> curRemotes = chat.switchRemotes();
+                    String curActiveRemote = chat.switchActiveRemote();
                     System.out.println();
-                    chat = new ChatRepl(next, onModel.drive(), onModel.model(), mode, turns, null).entry(onModel.entry());
+                    // fullAccess intentionally stays OFF on the switched project so switching repos never widens trust silently.
+                    chat = new ChatRepl(next, curDrive, curModel, curMode, turns, null).entry(curEntry);
+                    if (curBudget != null) chat.budget(curBudget);
+                    for (Path d : curExtra) {
+                        if (!d.equals(next)) chat.addDir(d);
+                    }
+                    for (String r : curRemotes) chat.addRemote(r);
+                    if (curActiveRemote != null) chat.activeRemote(curActiveRemote);
                     chat.carry(note);
                     rc = chat.run();
                 }
@@ -492,7 +520,7 @@ public final class FamiliarMain {
             }
           } catch (IllegalArgumentException e) {
             System.err.println("codezaiku chat: " + e.getMessage());
-            System.err.println("usage: codezaiku chat [project] [--mode ask] [--drive URL] [--max-turns 8]");
+            System.err.println("usage: codezaiku chat [project] [--mode ask] [--drive URL] [--max-turns 8] [--max-usd N] [--add-dir DIR] [--full-access] [--remote HOST]");
             System.exit(2);
           }
         }
@@ -561,11 +589,24 @@ public final class FamiliarMain {
                 String host = flag(args, "--host", "127.0.0.1");   // loopback: no sign-in exists here
                 var mode = ChatConsent.Mode.fromConfig(flag(args, "--mode", Config.get("CODEZAIKU_CHAT_MODE")));
                 int turns = Integer.parseInt(flag(args, "--max-turns", Config.get("CODEZAIKU_CHAT_MAX_TURNS", "0"))); if (turns <= 0) turns = 1_000_000;
+                double maxUsd = parseMaxUsd(flag(args, "--max-usd", null));
+                boolean onNetwork = !(host.equals("127.0.0.1") || host.equals("localhost") || host.equals("::1"));
+                boolean fullAccess = hasFlag(args, "--full-access");
+                List<String> remotes = flags(args, "--remote");
+                boolean allowFullAccess = !onNetwork || hasFlag(args, "--allow-full-access");
+                boolean allowRemote = !onNetwork || hasFlag(args, "--allow-remote");
+                String netFlagErr = webNetworkFlagError(onNetwork, fullAccess, allowFullAccess, remotes, allowRemote);
+                if (netFlagErr != null) throw new IllegalArgumentException(netFlagErr);
+                for (String r : remotes) RemoteTarget.validateSpec(r);
                 Path webDir = Path.of(Config.get("CODEZAIKU_WEB_DIR", System.getProperty("user.home") + "/.codezaiku/web"));   // the kept list and the token
                 Path registry = webDir.resolve("projects");
                 SavedModels.Choice onModel = chosenOrExit(flag(args, "--drive", DEFAULT_DRIVE), modelFlag, Auto.Job.of("chat", "B", true, projects.isEmpty() ? Path.of(".") : projects.get(0)));
-                WebChat web = new WebChat(projects.isEmpty() && !Files.isRegularFile(registry) ? List.of(Path.of(".")) : projects, onModel.drive(), onModel.model(), onModel.entry(), mode, turns, registry);
-                boolean onNetwork = !(host.equals("127.0.0.1") || host.equals("localhost") || host.equals("::1"));
+                WebChat web = new WebChat(projects.isEmpty() && !Files.isRegularFile(registry) ? List.of(Path.of(".")) : projects, onModel.drive(), onModel.model(), onModel.entry(), mode, turns, registry)
+                        .allowFullAccess(allowFullAccess)
+                        .allowRemote(allowRemote)
+                        .fullAccess(fullAccess);
+                if (maxUsd > 0) web.budget(maxUsd);
+                for (String r : remotes) web.addRemote(r);
                 String token = flag(args, "--token", Config.get("CODEZAIKU_WEB_TOKEN", ""));
                 Path tokenFile = webDir.resolve("token");
                 if (onNetwork && token.isBlank()) token = WebChat.tokenKept(tokenFile);   // the network asks for a token; one is kept so it stays the same
@@ -583,7 +624,7 @@ public final class FamiliarMain {
                 System.exit(2);
             } catch (IllegalArgumentException e) {
                 System.err.println("codezaiku web: " + e.getMessage());
-                System.err.println("usage: codezaiku web [project] [--project <path>]... [--port 7072] [--host 127.0.0.1|0.0.0.0] [--token <word>] [--mode ask] [--drive URL]");
+                System.err.println("usage: codezaiku web [project] [--project <path>]... [--port 7072] [--host 127.0.0.1|0.0.0.0] [--token <word>] [--mode ask] [--drive URL] [--max-usd N] [--full-access] [--remote HOST] [--allow-full-access] [--allow-remote]");
                 System.exit(2);
             } catch (IOException | InterruptedException e) {
                 System.err.println("codezaiku web: " + e.getMessage());
@@ -1131,6 +1172,48 @@ public final class FamiliarMain {
         return def;
     }
 
+    /** Whether a boolean flag {@code --name} appears in argv. */
+    static boolean hasFlag(String[] args, String name) {
+        for (String a : args) if (a.equals(name)) return true;
+        return false;
+    }
+
+    /** Refuse unsafe flag combinations on network-bound web chats unless explicitly opted in. */
+    public static String webNetworkFlagError(boolean onNetwork, boolean fullAccess, boolean allowFullAccess,
+                                             List<String> remotes, boolean allowRemote) {
+        if (!onNetwork) return null;
+        if (fullAccess && !allowFullAccess) {
+            return "--full-access on a network-bound web chat requires --allow-full-access";
+        }
+        if (remotes != null && !remotes.isEmpty() && !allowRemote) {
+            return "--remote on a network-bound web chat requires --allow-remote";
+        }
+        return null;
+    }
+
+    /** Repeatable {@code --name value} flags from argv, in order. */
+    static List<String> flags(String[] args, String name) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < args.length; i++) {
+            if (!args[i].equals(name)) continue;
+            if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+                throw new IllegalArgumentException(name + " needs a value");
+            }
+            out.add(args[++i]);
+        }
+        return out;
+    }
+
+    private static double parseMaxUsd(String raw) {
+        if (raw == null) return 0;
+        String cleaned = raw.strip().startsWith("$") ? raw.strip().substring(1).strip() : raw.strip();
+        double v = Double.parseDouble(cleaned);
+        if (!Double.isFinite(v) || v <= 0) {
+            throw new IllegalArgumentException("--max-usd must be a positive number");
+        }
+        return v;
+    }
+
     private static void usage() { System.err.println(usageText()); }
 
     /** The usage text the program prints when it is given no verb it knows. */
@@ -1150,22 +1233,35 @@ public final class FamiliarMain {
                                                 every default; --yes takes them all.
 
             CHAT — sit down and talk to it (no host, no editor, no browser)
-              chat [project] [--mode ask] [--drive URL] [--from ID] [--max-turns N]
-                                                a conversation in one project. Just talk — it asks
-                                                before writing or running anything, and remembers
-                                                what you allow. Modes: plan (never acts) ·
-                                                ask (default) · auto-edit · yolo (never asks).
+              chat [project] [--mode ask] [--model NAME] [--drive URL] [--from ID] [--max-turns N]
+                   [--max-usd N] [--add-dir DIR]... [--full-access] [--remote HOST]...
+                                                a conversation in one project. Just talk — replies
+                                                stream live, history persists across turns, and it
+                                                asks before writing or running anything. Type /help
+                                                inside chat for all slash commands (/status, /model,
+                                                /compact, /budget, /add-dir, /full-access, /remote).
+                                                Modes: plan (never acts) · ask (default) · auto-edit ·
+                                                yolo (never asks).
+                --model NAME                    saved model name or model id for this session
+                --max-usd N                     optional per-session spend limit in USD (off by default)
+                --add-dir DIR                   allow reading/writing an extra local directory
+                --full-access                   turn off OS sandbox & project confinement for this session
+                --remote HOST                   attach an SSH host for brokered remote_* tools (repeatable)
               v1 [project] [--port 7071] [--host 127.0.0.1] [--drive URL]
                                                 the same conversation as an OpenAI-compatible
                                                 /v1/chat/completions endpoint (Open WebUI is the
                                                 GUI). Read-only tools: this wire cannot ask
                                                 permission, so nothing that needs it is offered.
-              web [project] [--project <path>]... [--port 7072] [--host 127.0.0.1] [--token <word>] [--mode ask] [--drive URL]
+              web [project] [--project <path>]... [--port 7072] [--host 127.0.0.1] [--token <word>]
+                  [--mode ask] [--model NAME] [--drive URL] [--max-usd N]
+                  [--full-access] [--remote HOST]... [--allow-full-access] [--allow-remote]
                                                 the chat in the browser, for several projects under
-                                                one server: the same chat as the terminal's, it asks
-                                                before it acts and you answer with buttons; switching
-                                                projects carries where you were. --host 0.0.0.0 opens
-                                                it to your network and asks the browser for a token once.
+                                                one server: the same chat as the terminal's, with live
+                                                status badges, a saved-model picker, and button
+                                                approvals; switching projects carries where you were.
+                                                --host 0.0.0.0 opens it to your network and requires a
+                                                token; pass --allow-full-access / --allow-remote to
+                                                permit /full-access or /remote on a network-bound server.
               sessions list|export|import [project] [--out F] [--force]
                                                 the chat store as an archive: export is backup,
                                                 import is restore (never overwrites unless --force).

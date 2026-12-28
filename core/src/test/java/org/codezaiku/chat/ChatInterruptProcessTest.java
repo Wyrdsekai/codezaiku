@@ -269,6 +269,9 @@ class ChatInterruptProcessTest {
         Process chat = start("chat", "PROJ");
         StringBuffer out = collect(chat);
         assertTrue(waitFor(() -> out.toString().contains("> "), 60_000), out.toString());
+        chat.getOutputStream().write("/plan on\n".getBytes(StandardCharsets.UTF_8));
+        chat.getOutputStream().flush();
+        assertTrue(waitFor(() -> out.toString().contains("plan: on"), 10_000), out.toString());
         chat.getOutputStream().write("Build a command-line tool that counts the words in a file.\n".getBytes(StandardCharsets.UTF_8));
         chat.getOutputStream().flush();
         assertTrue(asked.await(60, TimeUnit.SECONDS), "the plan was asked for: " + out);

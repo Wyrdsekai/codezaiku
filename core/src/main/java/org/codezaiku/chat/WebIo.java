@@ -18,7 +18,7 @@ public final class WebIo implements ChatIo {
 
     private final List<Entry> entries = new ArrayList<>();
     private long seq = 0;
-    private final StringBuilder partial = new StringBuilder(), thinking = new StringBuilder();
+    private final StringBuilder partial = new StringBuilder(), thinking = new StringBuilder(), toolOut = new StringBuilder();
     /** A line from the page and who sent it, for the transcript: the page says it when several people share a chat. */
     private record Said(String line, String who) { }
     private final LinkedBlockingQueue<Said> in = new LinkedBlockingQueue<>();
@@ -31,8 +31,19 @@ public final class WebIo implements ChatIo {
 
     private synchronized void add(String kind, String text) { entries.add(new Entry(++seq, kind, plain(text))); }
     private synchronized void flush() {
+        flushToolOut();
         if (thinking.length() > 0) { entries.add(new Entry(++seq, "think", thinking.toString())); thinking.setLength(0); }
         if (partial.length() > 0) { entries.add(new Entry(++seq, "out", partial.toString())); partial.setLength(0); }
+    }
+
+    private void emitToolOutLine() {
+        String line = toolOut.toString();
+        toolOut.setLength(0);
+        if (!line.isEmpty()) entries.add(new Entry(++seq, "out", "  | " + line));
+    }
+
+    private void flushToolOut() {
+        if (toolOut.length() > 0) emitToolOutLine();
     }
 
     @Override public String readLine(String prompt) {
@@ -47,8 +58,28 @@ public final class WebIo implements ChatIo {
         synchronized (this) { entries.add(new Entry(++seq, "me", line, said.who())); }
         return line;
     }
-    @Override public void println(String s) { synchronized (this) { if (thinking.length() > 0) { entries.add(new Entry(++seq, "think", thinking.toString())); thinking.setLength(0); } entries.add(new Entry(++seq, "out", plain(partial + s))); partial.setLength(0); } }
+    @Override public void println(String s) { synchronized (this) { flushToolOut(); if (thinking.length() > 0) { entries.add(new Entry(++seq, "think", thinking.toString())); thinking.setLength(0); } entries.add(new Entry(++seq, "out", plain(partial + s))); partial.setLength(0); } }
     @Override public void print(String s) { synchronized (this) { partial.append(plain(s)); } }
+    /**
+     * Keep streamed tool stdout/stderr off {@code partial}, which the browser renders as an assistant
+     * markdown bubble; emit prefixed lines that {@code cz-chat.js} groups inside {@code <details class="steps">}.
+     */
+    @Override public void printToolOut(String s) {
+        if (s == null || s.isEmpty()) return;
+        String clean = plain(s).replace("\r\n", "\n").replace('\r', '\n');
+        synchronized (this) {
+            int start = 0;
+            int nl;
+            while ((nl = clean.indexOf('\n', start)) >= 0) {
+                toolOut.append(clean, start, nl);
+                emitToolOutLine();
+                start = nl + 1;
+            }
+            if (start < clean.length()) {
+                toolOut.append(clean, start, clean.length());
+            }
+        }
+    }
     @Override public void printThinking(String s) { synchronized (this) { thinking.append(plain(s)); } }
     @Override public void printThinkingStart() { }
     @Override public void notifyLine(String s) { add("notify", s); }

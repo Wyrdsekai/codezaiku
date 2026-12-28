@@ -1,23 +1,28 @@
 package org.codezaiku.chat;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
+import java.util.regex.Pattern;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
 import org.codezaiku.tools.ToolRegistry;
-
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.Collections;
-import java.util.Optional;
-import java.util.Set;
-import java.util.regex.Pattern;
 /**
  * Ask the person, in the moment, instead of making them choose a mode up front.
  *
@@ -116,17 +121,31 @@ public final class ChatConsent implements ToolRegistry.Listener {
     private final Path projectFile;
     private final Path globalFile;
     private Mode mode;
+    private volatile boolean fullAccess;
+    private volatile Path projectRoot;
+    private volatile Path projectRootReal;
 
     public ChatConsent(Mode mode, Prompter prompter) {
         this(mode, prompter, null, null);
     }
 
     /** Where a ruling goes: an act outside the approved plan that the person allowed, written down as "Ruling: … — … — cost if wrong: …". */
-    private java.util.function.Consumer<String> rulings = r -> { };
-    public ChatConsent rulings(java.util.function.Consumer<String> sink) { this.rulings = sink == null ? r -> { } : sink; return this; }
+    private Consumer<String> rulings = r -> { };
+    public ChatConsent rulings(Consumer<String> sink) { this.rulings = sink == null ? r -> { } : sink; return this; }
     private void ruled(String tool, JsonNode args, String kind) {
         rulings.accept("Ruling: allowed " + describe(tool, args) + " outside the plan (" + kind + ") — the person said yes — cost if wrong: the work is wider than the plan shown");
     }
+
+    /** Sets the project root so outside-root and sensitive-path read consent can tell when a read leaves the project tree. */
+    public ChatConsent projectRoot(Path root) {
+        this.projectRoot = root == null ? null : root.toAbsolutePath().normalize();
+        this.projectRootReal = this.projectRoot == null ? null : realOf(this.projectRoot);
+        return this;
+    }
+
+    /** Session-scoped full-access awareness: enables outside-root and sensitive-path read checks. */
+    public void fullAccess(boolean on) { this.fullAccess = on; }
+    public boolean isFullAccess()      { return fullAccess; }
 
     /**
      * With {@code projectFile}/{@code globalFile}, standing answers can be PROMOTED to survive the
@@ -164,6 +183,21 @@ public final class ChatConsent implements ToolRegistry.Listener {
     }
 
     /**
+     * Whether a standing answer key may be promoted to a persisted {@code /trust} file.
+     * Remote-host approvals and sensitive credential reads stay strictly session-scoped so running
+     * {@code /trust project|global} never silently makes a remote machine or secret file trusted forever.
+     */
+    static boolean isPersistableKey(String key) {
+        if (key == null || key.isBlank()) return false;
+        if (key.startsWith("remote:")) return false;
+        if (key.startsWith("read ")) {
+            String p = key.substring("read ".length());
+            if (isSensitivePath(p) || isSensitiveScanRoot(p)) return false;
+        }
+        return true;
+    }
+
+    /**
      * Promote this session's standing answers into {@code scope}, so they hold next time.
      *
      * <p>Promotion is a deliberate command rather than a fifth key on the approval prompt. Adding
@@ -176,14 +210,21 @@ public final class ChatConsent implements ToolRegistry.Listener {
         var target = scope == Scope.PROJECT ? project : global;
         var file = scope == Scope.PROJECT ? projectFile : globalFile;
         if (scope == Scope.SESSION || file == null) return -1;
-        target.putAll(standing);
+        int promoted = 0;
+        for (Map.Entry<String, Boolean> e : standing.entrySet()) {
+            if (!isPersistableKey(e.getKey())) continue;
+            target.put(e.getKey(), e.getValue());
+            promoted++;
+        }
         try {
             Files.createDirectories(file.getParent());
             var sb = new StringBuilder("# Standing consent answers (" + scope.name().toLowerCase(Locale.ROOT)
                     + ") — written by /trust, one per line. Delete a line to be asked again.\n");
-            target.forEach((k, v) -> sb.append(v ? "allow " : "deny ").append(k).append('\n'));
+            target.forEach((k, v) -> {
+                if (isPersistableKey(k)) sb.append(v ? "allow " : "deny ").append(k).append('\n');
+            });
             Files.writeString(file, sb.toString(), StandardCharsets.UTF_8);
-            return standing.size();
+            return promoted;
         } catch (IOException e) {
             return -1;
         }
@@ -195,9 +236,14 @@ public final class ChatConsent implements ToolRegistry.Listener {
             for (String l : Files.readAllLines(file, StandardCharsets.UTF_8)) {
                 String t = l.strip();
                 // Anything unrecognised is IGNORED, not guessed at: a malformed line in a consent
-                // file must never become an allowance.
-                if (t.startsWith("allow ")) into.put(t.substring(6).strip(), true);
-                else if (t.startsWith("deny ")) into.put(t.substring(5).strip(), false);
+                // file must never become an allowance. Remote and sensitive-read keys are also skipped.
+                if (t.startsWith("allow ")) {
+                    String k = t.substring(6).strip();
+                    if (isPersistableKey(k)) into.put(k, true);
+                } else if (t.startsWith("deny ")) {
+                    String k = t.substring(5).strip();
+                    if (isPersistableKey(k)) into.put(k, false);
+                }
             }
         } catch (IOException ignored) {
             // Unreadable consent means "ask", which is the safe direction.
@@ -237,10 +283,340 @@ public final class ChatConsent implements ToolRegistry.Listener {
     }
 
     /** Tests set this to say which files exist; null asks the file system under the current directory. */
-    static volatile java.util.function.Predicate<String> FILE_EXISTS_FOR_TESTS;
+    static volatile Predicate<String> FILE_EXISTS_FOR_TESTS;
     private static boolean fileExists(String path) {
         if (FILE_EXISTS_FOR_TESTS != null) return FILE_EXISTS_FOR_TESTS.test(path);
-        try { return java.nio.file.Files.exists(java.nio.file.Path.of(path)); } catch (Exception e) { return false; }
+        try { return Files.exists(Path.of(path)); } catch (Exception e) { return false; }
+    }
+
+    /**
+     * Cross-OS check for credential, key, and privilege-file paths that must still ask for consent
+     * under {@code /full-access} (even in {@link Mode#YOLO}) so an accidental secret read never slips through.
+     */
+    public static boolean isSensitivePath(String path) {
+        if (path == null || path.isBlank()) return false;
+        String norm = normalizeForSensitiveCheck(path);
+        if (norm.isEmpty()) return false;
+
+        if (hasPathSegment(norm, ".ssh")
+                || hasPathSegment(norm, ".aws")
+                || hasPathSegment(norm, ".gnupg")) {
+            return true;
+        }
+        if (hasPathTail(norm, ".kube/config")
+                || hasPathTail(norm, ".codezaiku/config")
+                || hasPathTail(norm, ".codeplane/config")
+                || hasPathTail(norm, ".researchzosho/config")) {
+            return true;
+        }
+        if (norm.equals("/etc/shadow") || norm.equals("/etc/shadow-")
+                || norm.equals("/etc/sudoers") || norm.startsWith("/etc/sudoers.d/")) {
+            return true;
+        }
+        String base = baseName(norm);
+        if (base.equals(".netrc") || base.equals("_netrc")
+                || base.equals(".npmrc")
+                || base.equals(".pypirc")
+                || base.equals("id_rsa")
+                || base.equals("id_ed25519")
+                || base.equals("id_ecdsa")) {
+            return true;
+        }
+        // Only treat .pem/.key as sensitive under home directories so in-project test fixtures do not false-trigger.
+        return (base.endsWith(".pem") || base.endsWith(".key")) && isInHomeDir(norm);
+    }
+
+    private static String normalizeForSensitiveCheck(String path) {
+        String s = path.strip().replace('\\', '/').toLowerCase(Locale.ROOT);
+        s = s.replaceAll("/+", "/");
+        while (s.length() > 1 && s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        if (s.isEmpty()) return "";
+
+        boolean leadingSlash = s.startsWith("/");
+        String prefix = "";
+        String rest = s;
+        if (leadingSlash) {
+            prefix = "/";
+            rest = s.substring(1);
+        } else if (isWindowsDrivePath(s) && s.length() > 2 && s.charAt(2) == '/') {
+            prefix = s.substring(0, 3);
+            rest = s.substring(3);
+        }
+
+        Deque<String> parts = new ArrayDeque<>();
+        for (String seg : rest.split("/")) {
+            if (seg.isEmpty() || seg.equals(".")) continue;
+            if (seg.equals("..")) {
+                if (!parts.isEmpty() && !parts.peekLast().equals("..") && !parts.peekLast().equals("~")) {
+                    parts.removeLast();
+                } else if (!leadingSlash && prefix.isEmpty()) {
+                    parts.addLast("..");
+                }
+            } else {
+                parts.addLast(seg);
+            }
+        }
+        return prefix + String.join("/", parts);
+    }
+
+    private static boolean hasPathSegment(String norm, String segment) {
+        return norm.equals(segment)
+                || norm.startsWith(segment + "/")
+                || norm.endsWith("/" + segment)
+                || norm.contains("/" + segment + "/");
+    }
+
+    private static boolean hasPathTail(String norm, String tail) {
+        return norm.equals(tail) || norm.endsWith("/" + tail);
+    }
+
+    private static String baseName(String norm) {
+        int slash = norm.lastIndexOf('/');
+        return slash >= 0 ? norm.substring(slash + 1) : norm;
+    }
+
+    private static boolean isWindowsDrivePath(String slashPath) {
+        return slashPath.length() >= 2 && Character.isLetter(slashPath.charAt(0)) && slashPath.charAt(1) == ':';
+    }
+
+    private static boolean isInHomeDir(String norm) {
+        if (norm.startsWith("~/") || norm.startsWith("/home/") || norm.startsWith("/users/") || norm.startsWith("/root/")) {
+            return true;
+        }
+        if (norm.length() >= 9 && Character.isLetter(norm.charAt(0)) && norm.startsWith(":/users/", 1)) {
+            return true;
+        }
+        String userHome = System.getProperty("user.home", "");
+        if (!userHome.isBlank()) {
+            String h = normalizeForSensitiveCheck(userHome);
+            if (!h.isEmpty() && !h.equals("/") && norm.startsWith(h + "/")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Resolves symlinks via the closest existing ancestor so aliases cannot disguise outside or sensitive paths. */
+    private static Path realOf(Path p) {
+        Path existing = p;
+        int climbed = 0;
+        while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+            existing = existing.getParent();
+            climbed++;
+        }
+        if (existing == null) return p;
+        try {
+            Path real = existing.toRealPath();
+            return climbed == 0 ? real : real.resolve(existing.relativize(p)).normalize();
+        } catch (IOException e) {
+            // Dangling symlinks fail toRealPath(); follow the link target once lexically so escapes still register.
+            try {
+                Path target = Files.readSymbolicLink(existing);
+                Path parent = existing.getParent();
+                Path resolved = target.isAbsolute() || parent == null
+                        ? target.normalize()
+                        : parent.resolve(target).normalize();
+                return climbed == 0 ? resolved : resolved.resolve(existing.relativize(p)).normalize();
+            } catch (IOException ignored) {
+                return p;
+            }
+        }
+    }
+
+    /**
+     * Broad filesystem roots whose directory scans ({@code search_code}, {@code list_files}) would sweep
+     * across credentials or system configuration; prompted even in {@link Mode#YOLO}.
+     */
+    static boolean isSensitiveScanRoot(String path) {
+        if (path == null || path.isBlank()) return false;
+        String norm = normalizeForSensitiveCheck(path);
+        if (norm.isEmpty()) return false;
+        if (norm.equals("/") || norm.equals("~") || norm.equals("/etc") || norm.equals("/private/etc")
+                || norm.equals("/root") || norm.equals("/home") || norm.equals("/users")) {
+            return true;
+        }
+        if (norm.length() == 2 && isWindowsDrivePath(norm)) return true;
+        if (isDirectHomeRoot(norm)) return true;
+        String userHome = System.getProperty("user.home", "");
+        if (!userHome.isBlank()) {
+            String h = normalizeForSensitiveCheck(userHome);
+            if (!h.isEmpty() && norm.equals(h)) return true;
+            try {
+                String hr = normalizeForSensitiveCheck(realOf(Path.of(userHome).toAbsolutePath().normalize()).toString());
+                if (!hr.isEmpty() && norm.equals(hr)) return true;
+            } catch (RuntimeException ignored) { }
+        }
+        return false;
+    }
+
+    private static boolean isDirectHomeRoot(String norm) {
+        String rest = null;
+        if (norm.startsWith("/home/")) rest = norm.substring("/home/".length());
+        else if (norm.startsWith("/users/")) rest = norm.substring("/users/".length());
+        else if (norm.length() >= 9 && Character.isLetter(norm.charAt(0)) && norm.startsWith(":/users/", 1)) {
+            rest = norm.substring(9);
+        }
+        return rest != null && !rest.isEmpty() && !rest.contains("/");
+    }
+
+    private Path resolveCandidate(String rawTarget) {
+        String s = rawTarget.replace('\\', '/').strip();
+        if (isWindowsDrivePath(s) && !Path.of(s).isAbsolute()) {
+            return null;
+        }
+        if (s.equals("~") || s.startsWith("~/")) {
+            Path home = Path.of(System.getProperty("user.home", "")).toAbsolutePath().normalize();
+            return s.equals("~") ? home : home.resolve(s.substring(2)).normalize();
+        }
+        Path p = Path.of(s);
+        if (p.isAbsolute()) return p.normalize();
+        if (projectRoot != null) return projectRoot.resolve(p).normalize();
+        return null;
+    }
+
+    private boolean isOutsideProjectRoot(String rawTarget) {
+        if (projectRoot == null || rawTarget == null || rawTarget.isBlank()) return false;
+        String s = rawTarget.replace('\\', '/').strip();
+        if (s.equals(".")) return false;
+        // On non-Windows JVMs Path.of("C:/...") is treated as relative; flag cross-OS drive paths explicitly.
+        if (isWindowsDrivePath(s) && !isWindowsDrivePath(projectRoot.toString().replace('\\', '/'))) {
+            return true;
+        }
+        try {
+            Path candidate = resolveCandidate(s);
+            if (candidate == null) return true;
+            if (!candidate.startsWith(projectRoot)) return true;
+            Path real = realOf(candidate);
+            Path rootReal = projectRootReal != null ? projectRootReal : realOf(projectRoot);
+            return !real.startsWith(rootReal);
+        } catch (RuntimeException e) {
+            return true;   // unparseable path fails closed so consent prompts rather than silently allowing
+        }
+    }
+
+    private String resolveForSensitiveCheck(String rawTarget) {
+        String s = rawTarget.replace('\\', '/').strip();
+        if (isWindowsDrivePath(s) && !Path.of(s).isAbsolute()) return s;
+        try {
+            Path candidate = resolveCandidate(s);
+            if (candidate != null) return realOf(candidate).toString();
+            return s;
+        } catch (RuntimeException e) {
+            return s;
+        }
+    }
+
+    private static String extractReadTarget(String tool, JsonNode args) {
+        String raw = args == null ? "" : args.path("path").asText("");
+        if (raw.isBlank() && "list_files".equals(tool) && args != null) {
+            raw = args.path("dir").asText("");
+        }
+        return raw.strip();
+    }
+
+    private String checkFullAccessRead(String tool, JsonNode args) {
+        String target = extractReadTarget(tool, args);
+        if (target.isEmpty() || target.equals(".")) {
+            return null;
+        }
+        boolean outside = projectRoot != null && isOutsideProjectRoot(target);
+        Path candidate = null;
+        try { candidate = resolveCandidate(target); } catch (RuntimeException ignored) { }
+        String lexical = candidate != null ? candidate.toString() : target;
+        String resolvedReal = resolveForSensitiveCheck(target);
+        boolean isScanTool = "search_code".equals(tool) || "list_files".equals(tool);
+        // Only check the resolved host path when leaving the project (or for absolute/tilde targets with no projectRoot)
+        // so an in-project fixture under ~/src/... stays non-sensitive.
+        boolean checkResolved = outside || (projectRoot == null && candidate != null);
+        boolean sensitive = isSensitivePath(target)
+                || (checkResolved && (isSensitivePath(lexical) || isSensitivePath(resolvedReal)))
+                || (isScanTool && (isSensitiveScanRoot(target)
+                        || (checkResolved && (isSensitiveScanRoot(lexical) || isSensitiveScanRoot(resolvedReal)))));
+        if (!sensitive && !outside) {
+            return null;
+        }
+        if (!sensitive && mode == Mode.YOLO) {
+            return null;
+        }
+
+        // Key standing answers on the canonical resolved path so relative escapes like "../secret.pem"
+        // cannot dodge isPersistableKey() when /trust promotes session answers.
+        String canonicalPath = checkResolved ? resolvedReal : target;
+        String key = "read " + canonicalPath;
+        Boolean remembered = standing.get(key);
+        if (!sensitive) {
+            if (remembered == null) remembered = project.get(key);
+            if (remembered == null) remembered = global.get(key);
+        }
+        if (remembered != null) return remembered ? null : denial(key);
+
+        List<String> preview = sensitive
+                ? List.of("sensitive credential/config path: " + canonicalPath
+                                + (canonicalPath.equals(target) ? "" : " (via " + target + ")"),
+                          "sensitive paths still prompt before reading (even in yolo).")
+                : List.of("path outside project root (" + projectRoot + "): " + canonicalPath);
+        return switch (prompter.ask(key, preview)) {
+            case YES -> null;
+            case YES_ALWAYS -> { standing.put(key, true); yield null; }
+            case YES_ALL -> { if (mode != Mode.PLAN) mode = Mode.YOLO; yield null; }
+            case NO -> denial(key);
+            case NO_ALWAYS -> { standing.put(key, false); yield denial(key); }
+        };
+    }
+
+    /** Under full-access, shell commands inspecting env or paths outside the project must not bypass ASK/PLAN prompts. */
+    private boolean shellInspectsSensitiveOrOutside(JsonNode args) {
+        String cmd = args == null ? null : args.path("command").asText(null);
+        if (cmd == null || cmd.isBlank()) return true;
+        String c = cmd.strip();
+        for (String part : c.split(CHAIN)) {
+            String t = part.strip();
+            if (t.equals("env") || t.startsWith("env ") || t.equals("printenv") || t.startsWith("printenv ")) {
+                return true;
+            }
+        }
+        if (c.contains("..") || c.contains("$HOME") || c.contains("${HOME}")) {
+            return true;
+        }
+        for (String rawTok : c.split("\\s+")) {
+            String tok = stripQuotes(rawTok);
+            if (tok.isEmpty()) continue;
+            if (shellTokenLeavesProject(tok)) return true;
+            int eq = tok.indexOf('=');
+            if (eq > 0 && eq + 1 < tok.length()) {
+                String rhs = stripQuotes(tok.substring(eq + 1));
+                if (!rhs.isEmpty() && shellTokenLeavesProject(rhs)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static String stripQuotes(String s) {
+        String t = s;
+        while (t.length() >= 2 && ((t.startsWith("'") && t.endsWith("'")) || (t.startsWith("\"") && t.endsWith("\"")))) {
+            t = t.substring(1, t.length() - 1);
+        }
+        return t;
+    }
+
+    private boolean shellTokenLeavesProject(String tok) {
+        if (tok.startsWith("~")) return true;
+        if (tok.startsWith("/") || isWindowsDrivePath(tok.replace('\\', '/'))) {
+            return projectRoot == null || isOutsideProjectRoot(tok);
+        }
+        if (projectRoot != null && !tok.startsWith("-")) {
+            try {
+                Path p = Path.of(tok);
+                if (p.isAbsolute()) return isOutsideProjectRoot(tok);
+                Path candidate = projectRoot.resolve(p).normalize();
+                if (!candidate.startsWith(projectRoot)) return true;
+                Path rootReal = projectRootReal != null ? projectRootReal : realOf(projectRoot);
+                if (!realOf(candidate).startsWith(rootReal)) return true;
+            } catch (InvalidPathException ignored) {
+                // Non-path shell arguments such as grep patterns may contain characters invalid in Windows paths.
+            }
+        }
+        return false;
     }
 
     /** Whether the approved plan names what the command does: any word of the command (3+ letters, not a flag) that the plan mentions. */
@@ -258,6 +634,11 @@ public final class ChatConsent implements ToolRegistry.Listener {
     @Override
     public String permit(String tool, JsonNode args) {
         tool = canonical(tool);
+        if ("read_file".equals(tool) || "search_code".equals(tool) || "list_files".equals(tool)) {
+            if (fullAccess || (projectRoot != null && isOutsideProjectRoot(extractReadTarget(tool, args)))) {
+                return checkFullAccessRead(tool, args);
+            }
+        }
         if (mode == Mode.YOLO) {
             // What the person approved is the plan as shown: a NEW file the plan did not name is asked about once, even here. The
             // dashboard ask on a test box grew a server nobody asked for, in files the plan never mentioned (2026-10-17).
@@ -314,7 +695,7 @@ public final class ChatConsent implements ToolRegistry.Listener {
         // commands have large effects without touching a tracked file (`curl … | sh`, `docker run`,
         // `kubectl delete`). So consent uses its own, much narrower allowlist and asks about
         // everything else. It fails CLOSED: an unrecognised command is asked about.
-        if (isShell && inspects(args)) return null;
+        if (isShell && inspects(args) && !(fullAccess && shellInspectsSensitiveOrOutside(args))) return null;
 
         if (mode == Mode.PLAN) {
             // Nothing to ask: PLAN never acts. Say why, so the model treats it as a fact about the
@@ -400,6 +781,72 @@ public final class ChatConsent implements ToolRegistry.Listener {
     }
 
     /**
+     * Consent for a brokered remote-host action ({@code RemoteOutside.Asker}).
+     *
+     * <p>Standing approvals are strictly host-scoped and session-only (never persisted by {@link #trust}):
+     * approving read-only commands or a mutating verb on one host never unlocks another host, and
+     * {@link Mode#YOLO} does not bypass remote mutation prompts unless the person explicitly granted
+     * {@code always} for that host and verb.
+     */
+    public String remoteAct(String host, String key, String what, List<String> preview, boolean mutating) {
+        String h = host == null ? "" : host;
+        if (mode == Mode.PLAN && mutating) {
+            return "refused: mode is plan (read-only) — switch with /mode ask to allow changes on " + h;
+        }
+        String hostPrefix = "remote:" + h + ":";
+        String scopedKey;
+        if (key == null || key.isBlank()) {
+            scopedKey = hostPrefix + (mutating ? "act" : "read");
+        } else {
+            scopedKey = key.startsWith(hostPrefix) ? key : hostPrefix + key;
+        }
+        boolean sensitiveRead = !mutating && isSensitiveRemoteRead(hostPrefix, scopedKey, what);
+
+        Boolean exact = standing.get(scopedKey);
+        if (exact != null && (!sensitiveRead || !exact)) {
+            return exact ? null : "denied by the person (standing for this session): did not run on " + h;
+        }
+
+        return switch (prompter.ask("[" + h + "] " + what, preview == null ? List.of() : preview)) {
+            case YES -> null;
+            case YES_ALWAYS -> {
+                // Scope standing allows to the exact host+verb key and never cache sensitive-path reads.
+                if (!sensitiveRead) standing.put(scopedKey, true);
+                yield null;
+            }
+            // Answering "all" on a remote prompt permits this action without silently switching local mode to YOLO.
+            case YES_ALL -> null;
+            case NO -> "denied by the person: did not run on " + h;
+            case NO_ALWAYS -> {
+                standing.put(scopedKey, false);
+                yield "denied by the person (standing for this session): did not run on " + h;
+            }
+        };
+    }
+
+    private static boolean isSensitiveRemoteRead(String hostPrefix, String scopedKey, String what) {
+        String tail = scopedKey.startsWith(hostPrefix) ? scopedKey.substring(hostPrefix.length()) : scopedKey;
+        if (tail.startsWith("read:") && isSensitivePath(tail.substring("read:".length()).strip())) return true;
+        if (tail.startsWith("read ") && isSensitivePath(tail.substring("read ".length()).strip())) return true;
+        if (isSensitivePath(tail)) return true;
+        if (what != null) {
+            String w = what.strip();
+            if (w.startsWith("read sensitive file ")) {
+                String rest = w.substring("read sensitive file ".length()).strip();
+                int onIdx = rest.lastIndexOf(" on ");
+                String candidate = onIdx > 0 ? rest.substring(0, onIdx).strip() : rest;
+                if (isSensitivePath(candidate)) return true;
+            } else if (w.startsWith("read ")) {
+                String rest = w.substring(5).strip();
+                int onIdx = rest.lastIndexOf(" on ");
+                String candidate = onIdx > 0 ? rest.substring(0, onIdx).strip() : rest;
+                if (isSensitivePath(candidate)) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The key for a standing answer, and the text the person sees.
      *
      * <p>For shell it is the command's <b>first two words</b> — enough that "always allow
@@ -419,6 +866,19 @@ public final class ChatConsent implements ToolRegistry.Listener {
             for (String part : cmd.split(CHAIN)) {
                 String[] w = part.strip().split("\\s+");
                 if (w.length == 0 || w[0].isBlank()) continue;
+                if ("timeout".equals(w[0]) && w.length >= 3) {
+                    int idx = 1;
+                    while (idx < w.length && w[idx].startsWith("-")) {
+                        // -s SIG / -k DUR take a separate value argument
+                        if (w[idx].equals("-s") || w[idx].equals("-k")) idx += 2;
+                        else idx++;
+                    }
+                    if (idx + 1 < w.length) {
+                        // Include the wrapped command verb so "always" on `timeout 10 ssh ...` never covers every `timeout 10 <anything>`.
+                        heads.add(w[0] + " " + w[idx] + " " + w[idx + 1]);
+                        continue;
+                    }
+                }
                 heads.add(w.length >= 2 ? w[0] + " " + w[1] : w[0]);
             }
             if (heads.isEmpty()) return "run ``";

@@ -27,6 +27,62 @@ server, all runs the same day:
 The macOS run reached the model server through an ssh tunnel to `127.0.0.1`. The Debian package was
 installed and run on a second Linux machine before publishing.
 
+### Acceptance run for 0.4.0 (2026-12-27)
+
+Expanded 34-check `scripts/verify-platform.sh` pass (adding chat slash commands, unsafe `--remote` rejection, network-bound `web` `--allow-full-access`/`--allow-remote` gates, and Web UI status badges + `GET /models`) plus live cross-OS brokered remote-ops checks:
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 34 | 0 | 0 | a 27B on another machine on the LAN |
+| macOS arm64 | 26 | 0 | 3 | no drive (`http://127.0.0.1:9`); the 3 skips were model-dependent checks |
+| Windows 11 native | 8 | 0 | 0 | native PowerShell pass (`--version`, `doctor`, `--remote` validation, `web --host 0.0.0.0` gates, piped chat slash commands, `web` badges & `GET /models`) |
+| WSL2 | not re-run | | | |
+
+Live cross-OS brokered remote ops (`remote_exec`, `remote_write`, `remote_read`, `remote_edit`, `/undo remote`, `remote_transfer` push/pull, oversized `OutputStore` spill) passed 0-failure end-to-end against real Linux (GNU `rsync`), macOS arm64 (BSD `openrsync`), and Windows 11 (PowerShell + `scp` with CRLF preservation) targets.
+
+Two real cross-OS transfer defects were caught on hardware and fixed before release:
+
+- Apple's BSD `openrsync` on macOS rejected GNU-only `--protect-args` (`-s`) and `--no-links`/`--no-devices`/`--no-specials` (exit 12); `remote_transfer` now omits those GNU-only flags when either side is macOS while keeping `-rz` and `--chmod=Du=rwx,Fu=rw`.
+- Cygwin/MSYS `rsync` on Windows targets misparsed Windows drive paths (`C:\...`) under `/cygdrive/...`; Windows targets now transfer via `scp` with `/` path normalization.
+
+### Acceptance run for 0.3.26 (2026-12-16)
+
+The same 28-check pass, run on the 0.3.26 tarballs the day they were built:
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 28 | 0 | 0 | a 27B on another machine on the LAN |
+| macOS arm64 | 28 | 0 | 0 | the one `codezaiku model serve install` set up on the Mac itself: a 9B on Metal |
+| Windows 11 native | 14 | 0 | 0 | its own PowerShell pass, with fewer checks, on the release installed by `install.ps1` |
+| WSL2 | not re-run | | | |
+
+The Debian package installed, ran, and was removed and purged cleanly in a fresh Ubuntu 24.04 container.
+The Linux build with its own Java runtime ran in a Debian container that has no Java, and the tarball checked
+against its `SHA256SUMS` and ran on a second Linux machine. The whole suite of the exported tree (1,827 tests)
+passed on Java 25 and Java 21 on Linux and on the Mac, and the npm launcher's tests passed against the built
+release. The ops verbs ran on a second machine over `ssh://` as for 0.3.22, with the same two results. After the
+release, the install one-liner installed 0.3.26 in a fresh Ubuntu 24.04 container and on the Mac.
+
+New in this release's checks:
+
+- The update by itself, on Linux, macOS and Windows: 0.3.26 used only over MCP, with nothing set, while a newer
+  version made for the trial comes out on a server of the trial's own. The session that was running stayed on 0.3.26
+  to its end, and the next one ran the new version. On Linux that took 3 to 6 seconds, six runs out of six.
+- Windows: a file named `java.exe` in the folder CodeZaiku is started from is not run.
+
+Five results were red on the way, and each came from the check:
+
+- One test compared the sizes of two requests, which differ from run to run. It was changed.
+- One test of the public CI's set started a program. It now runs with the release checks only.
+- The Windows pass looked for the build's own Java where releases before this one put it. It was corrected and run
+  again on the same files.
+- The ops trial compares the server's other containers before and after. One was gone: a model server that its own proxy
+  stops after twenty idle minutes. None of the docker commands CodeZaiku ran or tried names it.
+- The update trial on Linux did not update in a folder `/tmp/cz-…`. CodeZaiku starts no program from a folder with such
+  a name, because its jobs can write there. The six runs above were in other folders.
+
+Not run for this release: WSL2, and a hosted model on any platform.
+
 ### Acceptance run for 0.3.25 (2026-12-15)
 
 The same 28-check pass, run on the 0.3.25 tarballs the day they were built:
@@ -273,6 +329,37 @@ one that runs, and a pointer names the one the next start runs (`current`, a lin
 `current.txt` on Windows, where a folder in use cannot be renamed). The `.deb` is updated by apt, the container
 image by a new image. On Windows, an install made by the installer before 0.3.26 keeps one version in place and
 cannot replace files it runs from: run the install command once more, and from then on it updates itself.
+
+## Remote chat across operating systems
+
+Interactive remote work (`--remote`, `/remote`) runs from Linux, macOS and Windows clients against Linux, macOS
+and Windows SSH targets. Behavior adapts to what each side supports:
+
+- **SSH multiplexing on the client:** Linux and macOS clients enable OpenSSH `ControlMaster=auto` with
+  `ControlPersist=10m` over a private mode-700 socket kept under 96 bytes (falling back to the system temp
+  directory when needed so macOS's 104-byte Unix-socket path limit is never exceeded). Sockets are closed cleanly
+  with `ssh -O exit` on `/remote off` and on chat exit. On Linux, `ssh`, `rsync` and `scp` run under `setsid -w`
+  so SSH stays detached from the chat terminal. Native Windows OpenSSH does not support Unix-domain
+  `ControlMaster` multiplexing, so Windows clients omit `ControlMaster` options automatically and open a fresh SSH
+  connection per call.
+- **File transfers (`rsync` with `scp` fallback):** `remote_transfer` probes both the local machine and the target
+  host for `rsync`. When both sides have `rsync`, transfers preview with `rsync --dry-run --itemize-changes` and
+  run `rsync -az`. When either side lacks `rsync` (common on Windows or minimal containers), transfers fall back
+  automatically to `scp` (using `-P` for custom ports and `-r` for directories; `--delete` is noted as ignored
+  under `scp`).
+- **Remote target dispatch:** on first use per attached host, CodeZaiku probes the target OS and `rsync`
+  availability:
+  - **Linux and macOS targets** run commands through a POSIX login shell (`bash -l`, falling back to `sh`) piped
+    over stdin with non-interactive defaults, an `EXIT`-trap nonce for exact exit codes, atomic file writes via
+    `mktemp` + mode preservation + `mv -f`, POSIX read-only classification, and out-of-band `SUDO_ASKPASS` retry
+    when `sudo` requires a password.
+  - **Windows PowerShell targets** run commands via `powershell -NoProfile -NonInteractive -EncodedCommand`
+    (UTF-16LE Base64, switching to `-Command -` over stdin above 6,000 encoded characters) with UTF-8 output,
+    atomic file writes via sibling temp file and `Move-Item -Force`, and a conservative fail-closed read-only
+    allowlist.
+  - **Legacy Windows `cmd.exe` targets (without PowerShell)** support `remote_exec` and `remote_read` via
+    `cmd /V:ON /C` and `type`; `remote_edit` and `remote_write` require PowerShell on the target and report that
+    rather than risking partial writes.
 
 ## Linux
 

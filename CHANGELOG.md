@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0
+
+What's new: interactive chat that talks and streams like a modern coding harness, a session `/full-access` escape hatch, brokered cross-OS remote-machine ops over SSH, and streaming across OpenAI and Amazon Bedrock.
+
+### New
+
+- **Conversational chat (`codezaiku chat` and `codezaiku web`).** Multi-turn conversations keep their structured message history in `<id>.messages.jsonl` (resuming older markdown-only sessions cleanly), reply naturally without forcing a tool call or a plan on every turn (`/plan` now defaults to `off`), and stream replies live by default.
+- **Better terminal input and mid-session controls.** The terminal prompt supports bracketed paste, `Alt+Enter` / `Ctrl+J`, trailing `\` and `"""` multiline blocks, and context-aware `Tab` completion for slash commands, `@path` files, saved models, and SSH aliases. New commands: `/status` (live session overview), `/compact [focus]` (on-demand history checkpoint), `/budget [<dollars>|off]` and `--max-usd` (optional per-session spend guard, off by default), and `/add-dir <path>` / `--add-dir` (open an extra local directory with confirmation).
+- **Mid-session `/model` switching across providers.** Switching models mid-conversation normalizes provider-specific fields so you can move between local servers, Claude, OpenAI, OpenRouter, and Bedrock in one thread without losing history or your active budget.
+- **Verbose tool output budgeting.** Oversized command output spills to a redacted session scratch store (`out-1`, `out-2`, ...) and the model searches or reads line ranges with `read_output` instead of filling the context window or re-running builds.
+- **Session full-access escape hatch (`/full-access`, `--full-access`).** Turns off the OS sandbox, closed-network proxy, and project-root file confinement for the current chat session only. It asks you to confirm, warns on hosted models (and re-prompts if you switch from a local to a hosted model mid-session), resets when the chat ends or on `/switch`, is never saved by `/trust`, still prompts before reading sensitive credential paths (even in `yolo`), and is disabled on network-bound `web --host 0.0.0.0` unless `--allow-full-access` is passed.
+- **Cross-OS remote-machine ops in chat (`--remote`, `/remote`).** Attach Linux, macOS, or Windows SSH targets with `--remote <host>` or `/remote add <host>` to unlock five brokered tools (`remote_exec`, `remote_read`, `remote_edit`, `remote_write`, `remote_transfer`) run by CodeZaiku outside the local sandbox using your own SSH credentials (`~/.ssh` never enters the sandbox). Supports GNU `rsync`, macOS BSD `openrsync`, and Windows `scp` with CRLF preservation, diff and dry-run previews, out-of-band `sudo` password prompting, host- and verb-scoped consent, redaction and untrusted output fencing, JSONL audit logging, the `CODEZAIKU_OPS_HALT` kill switch, `/undo remote`, and an `--allow-remote` gate on network-bound `web`.
+- **Streaming parity across providers and Web UI polish.** Added live SSE streaming for OpenAI Responses and pure-Java AWS `EventStream` streaming for Amazon Bedrock `ConverseStream` (with automatic fallback if IAM denies streaming). `codezaiku web` now displays live header badges (model, mode, context usage, budget, `FULL ACCESS`, and attached remotes), adds a saved-model picker backed by `GET /models`, and separates live streamed replies from thinking and tool output.
+
+### Bug fixes
+
+- Starting `codezaiku chat` in a large directory such as `$HOME` and approving a shell command could hang while snapshotting the directory for `/undo`; `ChatJournal` now bounds its tree walk and skips whole-tree snapshots on `$HOME` and filesystem roots.
+- Switching from sandboxed mode to `/full-access` within one session could leave tagged processes un-reaped at session end; `JobGroup` now drains both groups and tags together.
+- In interactive chat, the status ticker could interleave with streamed replies on the terminal, and `Ctrl-C` mid-turn could leave an unanswered user message in history; both are fixed.
+- A server responding to a streamed request with a plain `application/json` completion previously caused a duplicate fallback request; CodeZaiku now accepts the JSON completion directly.
+- Non-matching `edit_file` and `remote_edit` checks and shared text matching now preserve original CRLF line endings cleanly on Windows files.
+
 ## 0.3.26
 
 What's new: CodeZaiku now updates itself.

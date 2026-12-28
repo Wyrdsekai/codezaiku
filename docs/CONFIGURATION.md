@@ -81,9 +81,9 @@ Two details that matter if you are wiring this up:
 | `CODEZAIKU_REVIEW_PASSES` | `1` | How many independent passes `review` makes before merging findings. Raising it trades time for recall by unioning repeated passes: roughly a third of PRs yield findings on some runs and not others. It also multiplies false positives and costs N× the model time — hence off by default. Capped at 5. See LIMITATIONS.md for the measured figures. |
 | `CODEZAIKU_SEARXNG` | `http://localhost:8888` | Search backend for the research surface. Needs `json` in its `search.formats` — it is off by default in SearXNG. `doctor` and `setup` check it without searching: a search with no words, which SearXNG answers with "No query" in JSON when its JSON output is on, and its `/config`, for its version and the engines a plain search uses. No engine is asked, and no key is sent. |
 | `CODEZAIKU_OPS_AUTHORITY` | `propose` (`guarded` with `CODEZAIKU_OPS_REMEDIATE=on`) | Highest rung the operator may act at: `observe` < `localize` < `propose` < `guarded` < `unattended`. A ceiling given over MCP or in a POST to `serve` can only lower it; the ceiling you give at the command line (`codezaiku fix <scope> <ceiling>`) is yours and holds. A word that is none of the five is taken as `propose`, which applies no fix, with a warning. Start at `propose`. |
-| `CODEZAIKU_OPS_HALT` | unset | Set to `on` to force everything to `observe`. The kill switch. |
+| `CODEZAIKU_OPS_HALT` | unset | Set to `on` to force ops to `observe` and block all mutating remote chat actions (`remote_exec` mutations, `remote_edit`, `remote_write`, `remote_transfer`, `/undo remote`), while leaving read-only remote inspection available. The kill switch. |
 | `CODEZAIKU_OPS_ROLLBACK` | `on` | Snapshot before a destructive fix and restore if verification fails. Leave it on. |
-| `CODEZAIKU_OPS_AUDIT` | unset | Path for the JSON-lines audit trail. Set it if anything acts on your systems. |
+| `CODEZAIKU_OPS_AUDIT` | unset | Path for the JSON-lines audit trail. Records ops actions and brokered remote chat operations (redacted JSONL). When unset, remote chat writes its audit records to `~/.codezaiku/remote-audit.jsonl`. Set it if anything acts on your systems. |
 
 A working minimum:
 
@@ -108,7 +108,7 @@ export CODEZAIKU_OPS_AUDIT=$HOME/.codezaiku/audit.jsonl
 | `CODEZAIKU_OPS_RECON` | on | Derive a fix read-only when no card matches. |
 | `CODEZAIKU_OPS_PRECHECK` | on | Deterministic checks before the model spends a turn. Set `off` to measure raw model diagnosis. |
 | `CODEZAIKU_OPS_ALERT_WEBHOOK` | unset | POST target for harm and rollback events. What is posted is masked as the audit trail is: a password or key in it is replaced by `‹redacted›`. |
-| `CODEZAIKU_OPS_HALT_FILE` | unset | Path whose existence forces `observe`. Useful for external control. |
+| `CODEZAIKU_OPS_HALT_FILE` | unset | Path whose existence forces ops to `observe` and blocks mutating remote chat actions. Useful for external control. |
 | `CODEZAIKU_OPS_REMEDIATE` | unset | `on` raises the default ceiling from `propose` to `guarded` for surfaces that take no explicit ceiling argument. Prefer passing the ceiling per command. |
 | `CODEZAIKU_OPS_COMPOSE_PROJECT` | auto | Compose project name, when it cannot be derived from the scope. |
 | `CODEZAIKU_OPS_RUNBOOK` | unset | Runbook listing mode for the operator's prompt. |
@@ -204,7 +204,8 @@ CodeZaiku itself, with your own settings and credentials: see `CODEZAIKU_GIT_PUS
 Where the machine has no sandbox (Windows outside WSL2, a kernel without Landlock, `CODEZAIKU_SANDBOX=off`), a job
 on a local model runs its commands unsandboxed and says so; a job on a hosted model runs no commands: the shell and
 the other tools that run a program are not offered, and the first lines say why and what to do. On Windows, run
-CodeZaiku inside WSL2 to have the sandbox.
+CodeZaiku inside WSL2 to have the sandbox. In interactive `chat` and `web`, `/full-access` (or `--full-access`) turns
+off the sandbox and project-root file confinement for that session only, after explicit confirmation; see [SECURITY.md](../SECURITY.md). `--add-dir` and `/add-dir` open extra local directories alongside the project without turning off the sandbox.
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -239,7 +240,7 @@ file). See [LIMITATIONS.md](LIMITATIONS.md).
 | key | what it does |
 |---|---|
 | `CODEZAIKU_CHAT_MODE` | Default consent mode for `chat`: `plan` · `ask` (default) · `auto-edit` · `yolo`. |
-| `CODEZAIKU_CHAT_MAX_TURNS` | Loop-turn cap per chat turn for unattended runs; `0` = unlimited (the default — interactively, YOU are the cap). Either way, a turn ends when the model has answered three times in a row in words without calling a tool, and the chat shows what it said: CodeZaiku asks for a tool call, and a model server that does not hold the model to that would otherwise be asked again and again. |
+| `CODEZAIKU_CHAT_MAX_TURNS` | Loop-turn cap per chat turn for unattended runs; `0` = unlimited (the default — interactively, YOU are the cap). Interactive chat runs with `tool_choice="auto"`, so a plain answer ends a turn cleanly. |
 | `CODEZAIKU_CHAT_DIR` | Where sessions, project memory and the undo journal live (default `~/.codezaiku/chat`). |
 | `CODEZAIKU_UNDO_DEPTH` | How many agent steps `/undo` can walk back (default 10, or the turn cap if higher). |
 | `CODEZAIKU_SEARXNG` | SearXNG endpoint for `web_search`. Setting it (or the Brave key) is what puts web tools into chat. |
@@ -254,7 +255,7 @@ Every search and every page read through a service is counted, by month and by s
 | `CODEZAIKU_FETCH_MAX_BYTES` | The largest document `web_fetch` reads (default 25 MB); the body and its decompression are capped. |
 | `CODEZAIKU_RESEARCH_WORKERS` / `_WORKER_TURNS` / `_ROUNDS` | Fan-out research: parallel sub-researchers (4), their turn budget (14), critic rounds (2). |
 | `CODEZAIKU_DELEGATE_DRIVE` / `CODEZAIKU_DELEGATE_MODEL` | Sub-agents from `delegate` run HERE instead of the chat's drive — frontier judgment, local labor. |
-| `CODEZAIKU_STREAM` | Unset: the chat shows the whole reply when it is ready (the default). `on`: the reply as it is written. `all`: also the model's thinking, dimmed. A streamed reply's tokens are counted as a whole reply's are. A reply that breaks off part-way is marked where it broke and asked for again whole. |
+| `CODEZAIKU_STREAM` | Unset or `on` (default): `chat` and `web` stream replies live as they are written across all four drive backends (OpenAI-compatible SSE, Claude Messages SSE, OpenAI Responses SSE, and Amazon Bedrock `ConverseStream`). `all`: also streams the model's thinking, dimmed (`/thinking on|off` toggles thinking mid-session). `off` (or `false`, `0`): wait and show the whole reply when ready. A streamed reply's tokens are counted as a whole reply's are. A reply that breaks off part-way is marked where it broke and asked for again whole. |
 | `CODEZAIKU_MCP_SERVERS` | `name=command;name2=command2` — spawns MCP stdio servers whose tools join chat as `mcp_<server>_<tool>`, consent-gated per call. Each line is a program and its arguments, quoted as a shell quotes them; it is not run by your login shell, so a function or an alias of your profile is not there (a line that uses one fails to start, and says so). A server starts in a folder of CodeZaiku's own, not in the project: `{project}` in a line is the project's path, for a server that works on it, e.g. `files=npx -y @modelcontextprotocol/server-filesystem {project}`. |
 | `CODEZAIKU_MCP_LINKS` | The MCP servers, by name, whose answers' web addresses the model may open: `codezaiku config set mcp.links "search, docs"`. Unset, no server's are; see SECURITY.md, "Other MCP servers". |
 | `CODEZAIKU_MCP_TIMEOUT_SECONDS` | How long a call to an MCP server waits with no answer and no progress notification. Default 60. |
@@ -294,6 +295,17 @@ A hosted drive is just `CODEZAIKU_DRIVE=https://api.anthropic.com` (no path) plu
 better kept as a saved model (`codezaiku model add …`, the rows `model.<name>.*` above) with its key kept for its host
 (`key.<host>`), and chosen per job with `--model <name>`; `codezaiku spend` says what the jobs cost. See
 [MODELS.md](MODELS.md), "Saved models, chosen per job".
+
+### Chat and web command-line flags
+
+| Flag | Commands | What it does |
+|---|---|---|
+| `--max-usd <amount>` | `chat`, `web` | Optional per-session spending limit in US dollars (off by default; needs prices for the active model). When reached, the chat pauses to let you raise the limit, turn it off, or stop. Managed mid-session with `/budget [<dollars>\|off]`. |
+| `--add-dir <dir>` | `chat` (repeatable) | Allow reading and writing an extra local directory alongside the project. Managed mid-session with `/add-dir [path \| remove <path>]`. |
+| `--full-access` | `chat`, `web` | Start the session with the OS sandbox and project-root file confinement turned off. Session-only and never persisted; toggled with `/full-access on\|off`. On a network-bound `web` server (`--host 0.0.0.0`), requires `--allow-full-access`. |
+| `--remote <host>` | `chat`, `web` (repeatable) | Attach a remote SSH host (`[user@]host[:port]`, bracketed IPv6, or `~/.ssh/config` alias) to the session for brokered remote tools. Managed mid-session with `/remote add\|use\|list\|off`. On a network-bound `web` server, requires `--allow-remote`. |
+| `--allow-full-access` | `web` | Permit `--full-access` and `/full-access` when `web` listens on a non-loopback address (`--host 0.0.0.0`). Disabled by default on network-bound servers. |
+| `--allow-remote` | `web` | Permit `--remote` and `/remote` when `web` listens on a non-loopback address (`--host 0.0.0.0`). Disabled by default on network-bound servers. |
 
 **OpenAI's own API.** `CODEZAIKU_DRIVE=https://api.openai.com` (or the host word `openai` in `codezaiku model add`) is spoken to
 through the Responses API, since its current models refuse tools on the chat-completions endpoint. `CODEZAIKU_REASONING_EFFORT`

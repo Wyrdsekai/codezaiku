@@ -1,21 +1,23 @@
 package org.codezaiku.chat;
 
+import org.codezaiku.Config;
 import org.codezaiku.exec.Descent;
+
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.ArrayDeque;
-import java.util.Deque;
-import java.util.LinkedHashMap;
-import java.util.Map;
-
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
-import org.codezaiku.Config;
+import java.util.Map;
+import java.util.Set;
 /**
  * CodeZaiku's own undo: pre-images journaled per STEP, no git anywhere.
  *
@@ -60,16 +62,21 @@ final class ChatJournal {
     static final int DEFAULT_DEPTH = 10;
     /** Trees up to this many files get a full pre-copy before a mutating shell command. */
     static final int MAX_TREE_FILES = 2000;
+    /** Hard cap on walked entries so preShell() never hangs walking a huge directory like $HOME. */
+    static final int MAX_TREE_ENTRIES = 8000;
+    static final int MAX_TREE_DEPTH = 32;
 
     /** One mutating step's pre-images. */
     private static final class TurnRecord {
         final String label;
         final int turn;
         final Path dir;                                        // this turn's storage
-        final Map<String, Path> preImages = new LinkedHashMap<>();   // rel path -> saved copy
-        final Map<String, Boolean> existed = new LinkedHashMap<>();  // rel path -> was on disk
+        final Map<String, Path> preImages = new LinkedHashMap<>();   // rel or abs path -> saved copy
+        final Map<String, Boolean> existed = new LinkedHashMap<>();  // rel or abs path -> was on disk
+        final Set<String> outsidePaths = new HashSet<>();      // keys explicitly captured outside projectRoot under fullAccess
         Path treeCopy;                                         // whole-tree snapshot, or null
         boolean shellNotCovered;                               // a mutating shell ran uncovered
+        boolean shellFullAccess;                               // uncovered specifically because full-access shell can touch outside paths
         final List<String> notCopied = new ArrayList<>();      // files that could not be copied when journaled: said by the undo
 
         TurnRecord(int turn, String label, Path dir) { this.turn = turn; this.label = label; this.dir = dir; }
@@ -80,6 +87,7 @@ final class ChatJournal {
     private final int depth;
     private final Deque<TurnRecord> records = new ArrayDeque<>();
     private TurnRecord current;
+    private volatile boolean fullAccess;
 
     ChatJournal(Path projectRoot, Path store) {
         this(projectRoot, store, DEFAULT_DEPTH);
@@ -108,6 +116,10 @@ final class ChatJournal {
     int depth() { return depth; }
     int recorded() { return records.size(); }
 
+    /** Allows pre-image capture for edits outside {@code projectRoot} during session full-access mode. */
+    public void fullAccess(boolean on) { this.fullAccess = on; }
+    public boolean isFullAccess()      { return fullAccess; }
+
     private int stepSeq = 0;
 
     /** Start journaling one mutating step — one agent action that changes something. */
@@ -118,12 +130,87 @@ final class ChatJournal {
         while (records.size() > depth) drop(records.removeLast());
     }
 
+    /** Resolves symlinks via the closest existing ancestor so an in-project link to an outside file is recognized as outside. */
+    private static Path realOf(Path p) {
+        Path existing = p;
+        int climbed = 0;
+        while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+            existing = existing.getParent();
+            climbed++;
+        }
+        if (existing == null) return p;
+        try {
+            Path real = existing.toRealPath();
+            return climbed == 0 ? real : real.resolve(existing.relativize(p)).normalize();
+        } catch (IOException e) {
+            try {
+                Path target = Files.readSymbolicLink(existing);
+                Path parent = existing.getParent();
+                Path resolved = target.isAbsolute() || parent == null
+                        ? target.normalize()
+                        : parent.resolve(target).normalize();
+                return climbed == 0 ? resolved : resolved.resolve(existing.relativize(p)).normalize();
+            } catch (IOException ignored) {
+                return p;
+            }
+        }
+    }
+
+    private static void setPosixPerms(Path p, String perms) {
+        try {
+            Files.setPosixFilePermissions(p, PosixFilePermissions.fromString(perms));
+        } catch (UnsupportedOperationException | IOException ignored) {
+            // Windows and non-POSIX filesystems do not support POSIX mode bits.
+        }
+    }
+
+    private Path resolveTarget(String rawPath) {
+        String trimmed = rawPath.replace('\\', '/').strip();
+        Path lexical;
+        if (fullAccess && (trimmed.equals("~") || trimmed.startsWith("~/"))) {
+            Path home = Path.of(System.getProperty("user.home", ".")).toAbsolutePath().normalize();
+            lexical = trimmed.equals("~") ? home : home.resolve(trimmed.substring(2)).normalize();
+        } else {
+            lexical = projectRoot.resolve(rawPath).normalize();
+        }
+        if (!fullAccess) return lexical;
+        Path real = realOf(lexical);
+        Path rootReal = realOf(projectRoot);
+        if (real.startsWith(rootReal)) {
+            return projectRoot.resolve(rootReal.relativize(real)).normalize();
+        }
+        return real;
+    }
+
     /** Called from the tool listener, BEFORE write_file/edit_file executes. */
     void preWrite(String relPath) {
         if (current == null || relPath == null || relPath.isBlank()) return;
+        Path f = resolveTarget(relPath);
+        if (!f.startsWith(projectRoot)) {
+            if (!fullAccess) return;   // default mode stays strictly confined to projectRoot via Descent
+            String key = f.toString();
+            if (current.preImages.containsKey(key) || current.existed.containsKey(key)) return;
+            if (!Files.exists(f)) {
+                current.existed.put(key, false);   // undo of a creation is a deletion
+                current.outsidePaths.add(key);
+                return;
+            }
+            if (!Files.isRegularFile(f)) return;   // skip directories, pipes, sockets, and devices
+            try {
+                Files.createDirectories(current.dir);
+                setPosixPerms(current.dir, "rwx------");
+                Path copy = current.dir.resolve(Integer.toHexString(key.hashCode()) + "-" + current.existed.size() + ".pre");
+                Files.copy(f, copy, StandardCopyOption.REPLACE_EXISTING);
+                setPosixPerms(copy, "rw-------");
+                current.preImages.put(key, copy);
+                current.existed.put(key, true);
+                current.outsidePaths.add(key);
+            } catch (IOException e) {
+                current.notCopied.add(key + " (" + e.getMessage() + ")");
+            }
+            return;
+        }
         if (current.preImages.containsKey(relPath) || current.existed.containsKey(relPath)) return;
-        Path f = projectRoot.resolve(relPath).normalize();
-        if (!f.startsWith(projectRoot)) return;
         if (!Descent.isFileIn(projectRoot, f)) {
             current.existed.put(relPath, false);   // undo of a creation is a deletion
             return;
@@ -149,9 +236,20 @@ final class ChatJournal {
     /** Called BEFORE a mutating shell command. Copies the tree when it is small enough. */
     void preShell() {
         if (current == null || current.treeCopy != null) return;
+        if (fullAccess) {
+            // An unsandboxed shell command can touch files anywhere on the host, so a project-only tree snapshot would be misleading.
+            current.shellNotCovered = true;
+            current.shellFullAccess = true;
+            return;
+        }
+        if (isBroadHostRoot(projectRoot)) {
+            // Never attempt a whole-tree copy of a user's home directory or filesystem root.
+            current.shellNotCovered = true;
+            return;
+        }
         try {
             var files = listTree();
-            if (files.size() > MAX_TREE_FILES) {
+            if (files == null || files.size() > MAX_TREE_FILES) {
                 current.shellNotCovered = true;         // honest: too big to promise a rewind
                 return;
             }
@@ -178,12 +276,14 @@ final class ChatJournal {
         if (n < 1) n = 1;
         int restored = 0, created = 0, removed = 0;
         boolean partial = false;
+        boolean fullAccessShell = false;
         var labels = new ArrayList<String>();
         var notCopied = new ArrayList<String>();
         for (int i = 0; i < n && !records.isEmpty(); i++) {
             TurnRecord r = records.pop();
             labels.add(r.label);
             partial |= r.shellNotCovered;
+            fullAccessShell |= r.shellFullAccess;
             notCopied.addAll(r.notCopied);
             try {
                 if (r.treeCopy != null) {
@@ -203,22 +303,37 @@ final class ChatJournal {
                             restored++;
                         }
                     }
-                    for (Path rel : now) {
-                        if (!then.contains(rel.toString())) {
-                            deleteProject(projectRoot.resolve(rel));
-                            removed++;
+                    if (now != null) {
+                        for (Path rel : now) {
+                            if (!then.contains(rel.toString())) {
+                                deleteProject(projectRoot.resolve(rel));
+                                removed++;
+                            }
                         }
+                    } else {
+                        partial = true;
                     }
                 }
                 {
                     for (var e : r.existed.entrySet()) {
-                        Path f = projectRoot.resolve(e.getKey());
-                        if (e.getValue()) {
-                            Descent.copyBack(r.preImages.get(e.getKey()), projectRoot, f, false);
-                            restored++;
-                        } else if (deleteProject(f)) {
-                            removed++;
-                            created++;
+                        Path f = projectRoot.resolve(e.getKey()).normalize();
+                        if (f.startsWith(projectRoot)) {
+                            if (e.getValue()) {
+                                Descent.copyBack(r.preImages.get(e.getKey()), projectRoot, f, false);
+                                restored++;
+                            } else if (deleteProject(f)) {
+                                removed++;
+                                created++;
+                            }
+                        } else if (r.outsidePaths.contains(e.getKey())) {
+                            if (e.getValue()) {
+                                if (f.getParent() != null) Files.createDirectories(f.getParent());
+                                Files.copy(r.preImages.get(e.getKey()), f, StandardCopyOption.REPLACE_EXISTING);
+                                restored++;
+                            } else if (Files.deleteIfExists(f)) {
+                                removed++;
+                                created++;
+                            }
                         }
                     }
                 }
@@ -232,8 +347,11 @@ final class ChatJournal {
                 + " (" + restored + " file(s) restored" + (removed > 0 ? ", " + removed + " removed" : "") + ")"
                 + " — " + String.join("; ", labels);
         if (partial) {
-            what += " — PARTIAL: a shell command in the range ran without a tree snapshot"
-                    + " (tree larger than " + MAX_TREE_FILES + " files); its changes remain";
+            what += fullAccessShell
+                    ? " — PARTIAL: a shell command in the range ran in full-access mode without a tree snapshot"
+                      + " (unsandboxed commands can touch paths outside the project); its changes remain"
+                    : " — PARTIAL: a shell command in the range ran without a tree snapshot"
+                      + " (tree larger than " + MAX_TREE_FILES + " files); its changes remain";
         }
         if (!notCopied.isEmpty()) {
             what += " — PARTIAL: " + notCopied.size() + " file(s) could not be copied when the step was journaled, so they were not rewound: "
@@ -247,13 +365,32 @@ final class ChatJournal {
         return Descent.deleteIn(projectRoot, f);
     }
 
-    /** Non-ignored project files, relative: walked by descent, no link followed (Descent). Skips {@code .git} and the store's own droppings. */
+    private static boolean isBroadHostRoot(Path root) {
+        if (root == null || root.getParent() == null) return true;
+        String homeProp = System.getProperty("user.home", "");
+        if (!homeProp.isBlank()) {
+            Path home = Path.of(homeProp).toAbsolutePath().normalize();
+            if (root.equals(home)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Non-ignored project files, relative: walked by descent, no link followed (Descent).
+     * Returns {@code null} when the walk hits {@link #MAX_TREE_ENTRIES} so huge trees like {@code $HOME}
+     * stop immediately instead of materializing every path before checking {@link #MAX_TREE_FILES}.
+     */
     private List<Path> listTree() {
         var out = new ArrayList<Path>();
         Path own = projectRoot.resolve(".codezaiku");
-        for (Path p : Descent.filesIn(projectRoot, projectRoot, d -> d.getFileName().toString().equals(".git") || d.getFileName().toString().equals("build")
-                || d.equals(own), Integer.MAX_VALUE, Integer.MAX_VALUE)) {
-            Path rel = projectRoot.relativize(p);
+        List<Descent.Entry> walked = Descent.walkIn(projectRoot, projectRoot,
+                d -> d.getFileName().toString().equals(".git") || d.getFileName().toString().equals("build")
+                        || d.equals(own),
+                MAX_TREE_DEPTH, MAX_TREE_ENTRIES);
+        if (walked.size() >= MAX_TREE_ENTRIES) return null;
+        for (Descent.Entry e : walked) {
+            if (!e.file()) continue;
+            Path rel = projectRoot.relativize(e.path());
             String s = rel.toString();
             if (s.startsWith(".git/") || s.startsWith(".codezaiku/")
                     || s.contains("/.git/") || s.startsWith("build/") || s.contains("/build/")) continue;

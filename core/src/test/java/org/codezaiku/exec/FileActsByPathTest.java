@@ -77,18 +77,18 @@ class FileActsByPathTest {
                 "the program's own launcher, at setup");
         may("org.codezaiku.acp.AcpServer", 2,
                 "the folder an ACP client names, looked at when its session begins, before any job; the console's own stream, which is no path");
-        may("org.codezaiku.chat.ChatConsent", 5,
-                "the consent lists in ~/.codezaiku/chat; and whether a file a command names exists, which only chooses whether the person is asked (a job can make or remove that file itself)");
-        may("org.codezaiku.chat.ChatJournal", 8,
-                "the undo copies in the chat store, ~/.codezaiku/chat/<project id>, which no job writes; the project's own files go by descent, as streams");
+        may("org.codezaiku.chat.ChatConsent", 8,
+                "the consent lists in ~/.codezaiku/chat; canonicalizing paths (exists, toRealPath, readSymbolicLink) so escaping symlinks cannot bypass outside-root or sensitive-path prompts; and whether a file a command names exists, which only chooses whether the person is asked");
+        may("org.codezaiku.chat.ChatJournal", 19,
+                "the undo copies in the chat store (~/.codezaiku/chat/<project id>), which no job writes, with POSIX 0700/0600 permissions and canonical pre-image capture/restore for outside-root files and escaping symlinks during session full-access mode; in-project files go by descent");
         may("org.codezaiku.chat.ChatLogs", 1,
                 "the chat's log in ~/.codezaiku/chat/<project id>/logs");
         may("org.codezaiku.chat.ChatMemory", 9,
                 "the chat's memory in ~/.codezaiku/chat/<project id>");
-        may("org.codezaiku.chat.ChatRepl", 10,
-                "~/.codezaiku's own files (the web projects, the committer's git settings, the research jobs read), the folder the person names to /switch, and a .git folder above the project, where no job writes");
-        may("org.codezaiku.chat.ChatSession", 14,
-                "the sessions in ~/.codezaiku/chat/<project id>: the id is read by descent, taken only as a plain name, once per process, so no job moves the store");
+        may("org.codezaiku.chat.ChatRepl", 12,
+                "~/.codezaiku's own files (the web projects, the committer's git settings, the research jobs read), the folder the person names to /switch or /add-dir (--add-dir, canonicalized to refuse roots, home, system and sensitive dirs), and a .git folder above the project, where no job writes");
+        may("org.codezaiku.chat.ChatSession", 22,
+                "the sessions in ~/.codezaiku/chat/<project id> (.md, .log.jsonl, and atomic temp-to-final .messages.jsonl): the id is read by descent, taken only as a plain name, once per process, so no job moves the store");
         may("org.codezaiku.chat.ChatTasks", 6,
                 "the background tasks' logs in the chat store, a folder no task may write but its own log: each made new by this program, what stood at its name removed as itself, its end read with no link followed");
         may("org.codezaiku.chat.SessionArchive", 10,
@@ -127,6 +127,10 @@ class FileActsByPathTest {
                 "reads /proc only, never a project's file, every file of it as bytes (procText): which processes are in a job's PID namespace (their ns/pid link, or its device and inode compared with the namespace this program holds, their stat for their name, parent and start time); the group's PID namespace held open from its first process's /proc entry (ns/pid), that entry's link and identity read before and after the open; the first process's ns/pid link read before and after a look where the namespace could not be held, and, where a job has no group, which carry its tag (their stat, then their environ); a process's start time again before it is signalled, and whether it is a zombie (its stat); and whether this system has /proc. On macOS the record of a job's launches in ~/.codezaiku/sandbox/groups, which no job writes: its folder made, read at the job's end, removed; and whether macOS's own perl, /usr/bin/perl, a system folder no job writes, is there to lead a launch");
         may("org.codezaiku.exec.Programs", 18,
                 "the finder: looks at the programs on the person's PATH and their real paths, every folder a job writes left out before the look (so no job steers which one runs), and the entries of a PATH folder to see a link that leads into such a folder; the record of the projects jobs have run in, ~/.codezaiku/jobs-ran-in, which no job writes (made, written by rename, read); the names of the folders in ~/.codezaiku/envs, once, to start that record");
+        may("org.codezaiku.exec.RemoteOutside", 17,
+                "its own harness folders only: remote-undo backups in the chat store (0700/0600), SSH ControlMaster sockets in ~/.codezaiku/remote/m (or /tmp fallback verified non-symlink, owner-only 0700 via NOFOLLOW_LINKS), the neutral empty cwd, remote-audit.jsonl, CODEZAIKU_OPS_HALT_FILE, /usr/bin/setsid, and /dev/null");
+        may("org.codezaiku.exec.RemoteTarget", 2,
+                "reads ~/.ssh/config for local slash-command tab completion of SSH host aliases only, never exposed to the model");
         may("org.codezaiku.exec.RulePaths", 11,
                 "the walk that refuses a link inside a folder jobs write (no link followed), writeOwnFile (a new name renamed into place), and looks at /dev/shm and the person's sandbox.write folders");
         may("org.codezaiku.exec.Sandbox", 52,
@@ -193,8 +197,10 @@ class FileActsByPathTest {
                 "~/.codezaiku/worktree-branch; the worktree's own real path as a key");
         may("org.codezaiku.tools.EditTelemetry", 2,
                 "the telemetry file the person names");
-        may("org.codezaiku.tools.PathScope", 13,
-                "the path's check (real paths); and the acts where they do not go by descent (no sandbox: a job may do what the person may), a copy onto the same file told by the path there");
+        may("org.codezaiku.tools.OutputStore", 5,
+                "the session's scratch folder for oversized command outputs (~/.codezaiku/chat/<project>/outputs, 0700/0600): written redacted and read back only by validated sequential id (out-N)");
+        may("org.codezaiku.tools.PathScope", 14,
+                "the path's check (real paths and extra allowed directories); and the acts where they do not go by descent (no sandbox, explicitly allowed extra directories, or full-access mode), a copy onto the same file told by the path there");
         may("org.codezaiku.tools.ProjectEnv", 10,
                 "~/.codezaiku/envs and this project's folder in it; whether another's project still exists; whether a venv's python stands (a link to the system's), which only sets VIRTUAL_ENV for sandboxed commands");
         may("org.codezaiku.tools.ReadDepSourceTool", 17,

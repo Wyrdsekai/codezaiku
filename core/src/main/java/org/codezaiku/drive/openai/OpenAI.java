@@ -8,7 +8,10 @@ import org.codezaiku.drive.SendGate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -20,6 +23,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -44,7 +50,19 @@ public final class OpenAI {
     /** What the current models can write at most in one reply, when no refusal has said otherwise. */
     static final int DEFAULT_MAX_OUTPUT = 128_000;
 
-    public interface Transport { Answer send(String method, URI uri, Map<String, String> headers, String body, Duration timeout) throws Exception; }
+    public interface Transport {
+        Answer send(String method, URI uri, Map<String, String> headers, String body, Duration timeout) throws Exception;
+
+        /** Streaming exchange: on a 2xx answer with a non-null {@code onLine}, delivers SSE lines as they arrive. */
+        default Answer send(String method, URI uri, Map<String, String> headers, String body, Duration timeout, Consumer<String> onLine) throws Exception {
+            Answer a = send(method, uri, headers, body, timeout);
+            if (onLine != null && a.status() / 100 == 2 && a.body() != null) {
+                for (String line : a.body().split("\r?\n")) onLine.accept(line);
+                return new Answer(a.status(), "", a.headers());
+            }
+            return a;
+        }
+    }
     public record Answer(int status, String body, Map<String, String> headers) {
         public String header(String name) { for (var e : headers.entrySet()) if (e.getKey().equalsIgnoreCase(name)) return e.getValue(); return null; }
     }
@@ -56,19 +74,6 @@ public final class OpenAI {
     }
 
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(15)).build();
-    private static final Transport REAL = (method, uri, headers, body, timeout) -> {
-        HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(timeout);
-        headers.forEach(b::header);
-        b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
-        boolean[] answered = new boolean[1];
-        long t0 = System.nanoTime();
-        HttpResponse<String> r;
-        try { r = HTTP.send(b.build(), info -> { answered[0] = true; return HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8); }); }
-        catch (IOException e) { throw answered[0] ? e : SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000); }
-        Map<String, String> h = new ConcurrentHashMap<>();
-        r.headers().map().forEach((k, v) -> { if (!v.isEmpty()) h.put(k, v.get(0)); });
-        return new Answer(r.statusCode(), r.body(), h);
-    };
 
     private final String base;
     private final Supplier<String> key;
@@ -78,17 +83,95 @@ public final class OpenAI {
     private volatile long waitUntilMillis;
     /** What each request of a reply passes as it is sent: the run's ceiling, when the drive has one. */
     private volatile SendGate gate = SendGate.OPEN;
+    /** The SSE stream currently being read, closed by {@link #abort} because blocking reads ignore thread interrupts. */
+    private volatile InputStream activeStream;
+    /** Set by {@link #abort} so calls racing headers or sleeping between retries stop immediately. */
+    private volatile boolean aborted;
 
     /** Every request of a reply passes {@code g} as it is about to be sent, and tells it when an answer says nothing was generated. */
     public OpenAI gate(SendGate g) { this.gate = g == null ? SendGate.OPEN : g; return this; }
 
+    /** Closes any SSE stream in flight so user cancel stops the call immediately rather than waiting for the idle timeout. */
+    public void abort() {
+        aborted = true;
+        InputStream s = activeStream;
+        if (s != null) { try { s.close(); } catch (IOException ignored) { } }
+    }
+
+    /** Clears the abort flag once a cancelled call has unwound so the next call may proceed. */
+    public void resumeAfterAbort() { aborted = false; }
+
     /** {@code key}: read per call, so a key rotated in the settings takes effect without a restart. */
-    public OpenAI(String base, Supplier<String> key) { this(base, key, REAL, ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }); }
+    public OpenAI(String base, Supplier<String> key) { this(base, key, null, ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }); }
 
     OpenAI(String base, Supplier<String> key, Transport transport, LongConsumer sleeper) {
         this.base = (base == null || base.isBlank() ? BASE : base.strip()).replaceAll("/+$", "").replaceAll("/v1$", "");
         this.key = key == null ? () -> "" : key;
-        this.transport = transport; this.sleeper = sleeper;
+        this.transport = transport == null ? realTransport() : transport;
+        this.sleeper = sleeper;
+    }
+
+    private Transport realTransport() {
+        return new Transport() {
+            @Override public Answer send(String method, URI uri, Map<String, String> headers, String body, Duration timeout) throws Exception {
+                if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
+                HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(timeout);
+                headers.forEach(b::header);
+                b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+                boolean[] answered = new boolean[1];
+                long t0 = System.nanoTime();
+                HttpResponse<String> r;
+                try { r = HTTP.send(b.build(), info -> { answered[0] = true; return HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8); }); }
+                catch (IOException e) { throw answered[0] ? e : SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000); }
+                Map<String, String> h = new ConcurrentHashMap<>();
+                r.headers().map().forEach((k, v) -> { if (!v.isEmpty()) h.put(k, v.get(0)); });
+                return new Answer(r.statusCode(), r.body(), h);
+            }
+
+            @Override public Answer send(String method, URI uri, Map<String, String> headers, String body, Duration timeout, Consumer<String> onLine) throws Exception {
+                if (onLine == null) return send(method, uri, headers, body, timeout);
+                if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
+                HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(timeout);
+                headers.forEach(b::header);
+                b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+                long t0 = System.nanoTime();
+                HttpResponse<InputStream> r;
+                try { r = HTTP.send(b.build(), HttpResponse.BodyHandlers.ofInputStream()); }
+                catch (IOException e) { throw SendGate.noAnswer(e, (System.nanoTime() - t0) / 1_000_000); }
+                Map<String, String> h = new ConcurrentHashMap<>();
+                r.headers().map().forEach((k, v) -> { if (!v.isEmpty()) h.put(k, v.get(0)); });
+                InputStream in = r.body();
+                if (r.statusCode() / 100 != 2) {
+                    try (in) { return new Answer(r.statusCode(), new String(in.readAllBytes(), StandardCharsets.UTF_8), h); }
+                }
+                // HttpRequest.timeout ends once response headers arrive; without an idle watchdog a stalled SSE connection blocks forever.
+                AtomicLong lastLine = new AtomicLong(System.nanoTime());
+                AtomicBoolean over = new AtomicBoolean(false);
+                Thread watchdog = new Thread(() -> {
+                    while (!over.get()) {
+                        try { Thread.sleep(Math.min(1000L, Math.max(50L, timeout.toMillis() / 4))); } catch (InterruptedException e) { return; }
+                        if (!over.get() && System.nanoTime() - lastLine.get() > timeout.toNanos()) { try { in.close(); } catch (IOException ignored) { } return; }
+                    }
+                }, "openai-stream-watchdog");
+                watchdog.setDaemon(true);
+                activeStream = in;
+                if (aborted) {
+                    activeStream = null;
+                    try { in.close(); } catch (IOException ignored) { }
+                    throw new IOException("aborted");
+                }
+                watchdog.start();
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) { lastLine.set(System.nanoTime()); onLine.accept(line); }
+                } finally {
+                    activeStream = null;
+                    over.set(true);
+                    watchdog.interrupt();
+                }
+                return new Answer(r.statusCode(), "", h);
+            }
+        };
     }
 
     private String key() { String k = key.get(); if (k == null) return ""; k = k.strip(); return k.regionMatches(true, 0, "Bearer ", 0, 7) ? k.substring(7).strip() : k; }
@@ -112,10 +195,19 @@ public final class OpenAI {
 
     /** A chat-completions request in, a chat completion out. The output asked for is capped at what the model can write. */
     public ObjectNode chat(String model, JsonNode chatCompletionsBody, Duration timeout) {
+        return chat(model, chatCompletionsBody, timeout, null, null);
+    }
+
+    /** A chat-completions request in, a chat completion out; streams SSE deltas when either callback is non-null. */
+    public ObjectNode chat(String model, JsonNode chatCompletionsBody, Duration timeout, Consumer<String> onText, Consumer<String> onThinking) {
         if (key().isEmpty()) throw new Refused(401, "OpenAI needs a key. Keep one for its host (`codezaiku model key openai --file <file>`), or, when OpenAI is the model server the settings name, put it in the settings (`codezaiku config set api.key <your key>`); keys are made at platform.openai.com.");
         ObjectNode request = Responses.request(chatCompletionsBody, model, chatCompletionsBody.path("reasoning_effort").asText(""));
         int cap = maxOutput(model);
         if (request.path("max_output_tokens").asInt(0) > cap) request.put("max_output_tokens", cap);
+        if (onText != null || onThinking != null) {
+            request.put("stream", true);
+            return chatStream(model, request, timeout, onText, onThinking);
+        }
         Answer a;
         try { a = call("POST", base + "/v1/responses", request.toString(), timeout, gate); }
         catch (Refused r) {
@@ -134,18 +226,117 @@ public final class OpenAI {
         return Responses.response(reply, model);
     }
 
+    private ObjectNode chatStream(String model, ObjectNode request, Duration timeout, Consumer<String> onText, Consumer<String> onThinking) {
+        try {
+            return callStream(base + "/v1/responses", request.toString(), model, timeout, gate, onText, onThinking);
+        } catch (Refused r) {
+            Matcher m = Pattern.compile("max_output_tokens.*?<= (\\d+)").matcher(r.getMessage());
+            if (r.status != 400 || !m.find()) throw r;
+            int learnt = Integer.parseInt(m.group(1));
+            OUTPUTS.put(model, learnt);
+            request.put("max_output_tokens", Math.min(request.path("max_output_tokens").asInt(), learnt));
+            return callStream(base + "/v1/responses", request.toString(), model, timeout, gate, onText, onThinking);
+        }
+    }
+
+    private ObjectNode callStream(String url, String body, String model, Duration timeout, SendGate gate, Consumer<String> onText, Consumer<String> onThinking) {
+        if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
+        long wait = waitUntilMillis - System.currentTimeMillis();
+        if (wait > 0) { log.info("openai: the minute's tokens are nearly spent; waiting {} s for the reset", wait / 1000); sleeper.accept(Math.min(wait, 60_000)); }
+        long overloadWait = 2_000;
+        for (int attempt = 1; ; attempt++) {
+            if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
+            Responses.Reply reply = new Responses.Reply(onText, onThinking);
+            String sent = gate.sending(body);   // the request as it goes, held to the run's ceiling: each one, a resend too
+            Answer a;
+            try {
+                if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
+                a = transport.send("POST", URI.create(url), headers(true), sent, timeout, reply::line);
+            }
+            catch (Exception e) {
+                if (!reply.started() && SendGate.neverReached(e)) gate.generatedNothing();   // it reached no server: it costs nothing
+                if (reply.started()) throw new Refused(0, "OpenAI stopped in the middle of a reply (" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()) + ").");
+                throw new Refused(0, "OpenAI could not be reached: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            }
+            int s = a.status();
+            if (s != 200) {
+                if (!reply.started()) gate.generatedNothing();   // an error status: nothing was generated, and nothing is counted for it
+                String message = message(a.body());
+                if (s == 429) {
+                    if (message.contains("insufficient_quota") || body(a.body()).path("error").path("code").asText("").equals("insufficient_quota"))
+                        throw new Refused(429, "OpenAI: the account has no credit left for this; " + message);
+                    if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
+                    long ms = retryAfterMillis(a);
+                    if (attempt > 6) throw new Refused(429, "OpenAI rate limit, still after six waits: " + message);
+                    if (ms <= 0) ms = Math.min(5_000L * attempt, 60_000);
+                    log.warn("openai 429 (try {}/6), waiting {} s: {}", attempt, Math.max(1, ms / 1000), message);
+                    sleeper.accept(Math.min(ms, 120_000));
+                    continue;
+                }
+                if (s >= 500) {
+                    if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
+                    if (attempt > 5) throw new Refused(s, "OpenAI HTTP " + s + " after five tries: " + message);
+                    log.warn("openai HTTP {} (try {}/5), waiting {} s: {}", s, attempt, overloadWait / 1000, message);
+                    sleeper.accept(overloadWait);
+                    overloadWait = Math.min(overloadWait * 2, 30_000);
+                    continue;
+                }
+                throw new Refused(s, "OpenAI HTTP " + s + ": " + message);
+            }
+            pace(a);
+            if (reply.error() != null) {
+                String code = reply.errorCode() == null ? "" : reply.errorCode();
+                // Retrying after output started would duplicate text already shown and hide tokens already billed.
+                if (!reply.started()) {
+                    gate.generatedNothing();
+                    if (code.equals("insufficient_quota") || reply.error().contains("insufficient_quota"))
+                        throw new Refused(429, "OpenAI: the account has no credit left for this; " + reply.error());
+                    if (code.equals("rate_limit_exceeded") || code.equals("rate_limit_error")) {
+                        if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
+                        if (attempt > 6) throw new Refused(429, "OpenAI rate limit, still after six waits: " + reply.error());
+                        long ms = retryAfterMillis(a);
+                        if (ms <= 0) ms = Math.min(5_000L * attempt, 60_000);
+                        log.warn("openai stream rate limit (try {}/6), waiting {} s: {}", attempt, Math.max(1, ms / 1000), reply.error());
+                        sleeper.accept(Math.min(ms, 120_000));
+                        continue;
+                    }
+                    if (code.equals("server_error") || code.equals("overloaded_error") || code.equals("internal_error") || code.equals("service_unavailable")) {
+                        if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
+                        if (attempt > 5) throw new Refused(s, "OpenAI stream error after five tries: " + reply.error());
+                        log.warn("openai stream {} (try {}/5), waiting {} s: {}", code, attempt, overloadWait / 1000, reply.error());
+                        sleeper.accept(overloadWait);
+                        overloadWait = Math.min(overloadWait * 2, 30_000);
+                        continue;
+                    }
+                    throw new Refused(s, "OpenAI could not answer: " + reply.error());
+                }
+                throw new Refused(s, "OpenAI stopped the reply: " + reply.error());
+            }
+            if (!reply.complete()) {
+                if (!reply.started()) gate.generatedNothing();
+                throw new Refused(s, "OpenAI's reply ended before it was complete.");
+            }
+            return reply.response(model);
+        }
+    }
+
     /** The call, with the waiting the limits ask for: the headers' wait on a 429, a growing wait on a 5xx, and the minute's reset when the headers say it is nearly spent. */
     Answer call(String method, String url, String body, Duration timeout) { return call(method, url, body, timeout, SendGate.OPEN); }
 
     /** {@code gate}: what a request that makes the model write passes as it is about to be sent, each time it is sent. */
     Answer call(String method, String url, String body, Duration timeout, SendGate gate) {
+        if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
         long wait = waitUntilMillis - System.currentTimeMillis();
         if (wait > 0) { log.info("openai: the minute's tokens are nearly spent; waiting {} s for the reset", wait / 1000); sleeper.accept(Math.min(wait, 60_000)); }
         Answer a;
         long overloadWait = 2_000;
         for (int attempt = 1; ; attempt++) {
+            if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
             String sent = body == null ? null : gate.sending(body);   // the request as it goes, held to the run's ceiling: each one, a resend too
-            try { a = transport.send(method, URI.create(url), headers(body != null), sent, timeout); }
+            try {
+                if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
+                a = transport.send(method, URI.create(url), headers(body != null), sent, timeout);
+            }
             catch (Exception e) {
                 if (body != null && SendGate.neverReached(e)) gate.generatedNothing();   // it reached no server: it costs nothing
                 throw new RuntimeException("OpenAI could not be reached: " + e.getMessage(), e);
@@ -157,6 +348,7 @@ public final class OpenAI {
             if (s == 429) {
                 if (message.contains("insufficient_quota") || body(a.body()).path("error").path("code").asText("").equals("insufficient_quota"))
                     throw new Refused(429, "OpenAI: the account has no credit left for this; " + message);
+                if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
                 long ms = retryAfterMillis(a);
                 if (attempt > 6) throw new Refused(429, "OpenAI rate limit, still after six waits: " + message);
                 if (ms <= 0) ms = Math.min(5_000L * attempt, 60_000);
@@ -165,6 +357,7 @@ public final class OpenAI {
                 continue;
             }
             if (s >= 500) {
+                if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "OpenAI call was aborted.");
                 if (attempt > 5) throw new Refused(s, "OpenAI HTTP " + s + " after five tries: " + message);
                 log.warn("openai HTTP {} (try {}/5), waiting {} s: {}", s, attempt, overloadWait / 1000, message);
                 sleeper.accept(overloadWait);

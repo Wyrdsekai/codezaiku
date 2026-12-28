@@ -162,6 +162,27 @@ public final class Sandbox {
     // ── the job's model ─────────────────────────────────────────────────────────────────────────────────────────────
 
     private static final Map<String, Boolean> HOSTED = new ConcurrentHashMap<>();
+    private static final Set<String> FULL_ACCESS = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Session-only opt-in to run commands directly on this host without the OS sandbox or closed-network proxy
+     * (toggled via {@code /full-access} in chat; never persisted across sessions).
+     */
+    public static void fullAccess(Path project, boolean on) {
+        if (project == null) return;
+        if (on) FULL_ACCESS.add(key(project));
+        else FULL_ACCESS.remove(key(project));
+    }
+
+    /** Clears session full-access mode for {@code project} (called on chat exit). */
+    public static void clearFullAccess(Path project) {
+        fullAccess(project, false);
+    }
+
+    /** Whether session full-access mode is active for {@code project}. */
+    public static boolean isFullAccess(Path project) {
+        return project != null && FULL_ACCESS.contains(key(project));
+    }
 
     /**
      * Said by a job when it has chosen its model: whether what the project's commands print goes to a hosted API.
@@ -175,12 +196,23 @@ public final class Sandbox {
         GitDirGuard.began(project);              // the repository's own settings, hooks and info as they are now: what a command changes is put back
     }
 
+    /** For Tier-1 unit tests: sets only the hosted flag without running git or guard probes. */
+    static void hostedForTests(Path project, boolean hosted) {
+        if (project != null) HOSTED.put(key(project), hosted);
+    }
+
+    /** For Tier-1 unit tests: clears the hosted flag recorded for {@code project}. */
+    static void clearHostedForTests(Path project) {
+        if (project != null) HOSTED.remove(key(project));
+    }
+
     private static boolean hosted(Path project) {
         return project != null && Boolean.TRUE.equals(HOSTED.get(key(project)));
     }
 
     /** How a command of this project reaches the network: by the setting, the job's model and what the machine gives. */
     public static Net net(Path project) {
+        if (isFullAccess(project)) return Net.OPEN;                      // session full-access uses the host network directly
         Found f = found();
         if (!f.on()) return Net.OPEN;                                    // no sandbox: no closing either
         String v = Config.get(NETWORK, "auto").strip().toLowerCase(Locale.ROOT);
@@ -354,11 +386,12 @@ public final class Sandbox {
     private static String key(Path project) { return SandboxRules.real(project).toString(); }
 
     /**
-     * Whether this job runs commands at all: yes in a sandbox, yes on a local model, no for a hosted model with no
-     * sandbox, since a command could then read any file of the person's and its output would go to the host.
+     * Whether this job runs commands at all: yes in a sandbox, yes in session full-access mode, yes on a local model,
+     * no for a hosted model with no sandbox, since a command could then read any file of the person's and its output
+     * would go to the host.
      */
     public static boolean commandsRun(Path project) {
-        return found().on() || !hosted(project);
+        return found().on() || isFullAccess(project) || !hosted(project);
     }
 
     /** Why this job runs no commands, for the model that calls one anyway and for the tool's own error. */
@@ -370,8 +403,15 @@ public final class Sandbox {
 
     /** The lines a job prints at its start about how its commands run. */
     public static List<String> lines(Path project, boolean hosted) {
-        Found f = found();
         List<String> out = new ArrayList<>();
+        if (isFullAccess(project)) {
+            out.add("sandbox: OFF (full-access mode for this session — commands run directly on this host with your environment and network)");
+            if (hosted) {
+                out.add("  warning: hosted model active — whatever a command prints (even after redaction) may be sent to the model host.");
+            }
+            return out;
+        }
+        Found f = found();
         if (f.on()) {
             Folders at = null;
             try { at = folders(project); } catch (IOException e) { /* said by the first command */ }
@@ -908,8 +948,16 @@ public final class Sandbox {
         private Consumer<Map<String, String>> edit;
         private boolean fixed;
         private String named;
+        private boolean unsandboxed;
+        private boolean fullAccess;
 
         private Launch(Path project) { this.project = project == null ? Path.of(".").toAbsolutePath().normalize() : project; }
+
+        /** True after {@link #shell} or {@link #command} built an unsandboxed process (no OS sandbox or full-access mode). */
+        public boolean isUnsandboxed() { return unsandboxed; }
+
+        /** True after {@link #shell} or {@link #command} intentionally bypassed the sandbox for session full-access mode. */
+        public boolean isFullAccess() { return fullAccess; }
 
         /** Folders or files this one command may also read: a grader's script beside the project, a program's own files. */
         public Launch read(Path... more) { read.addAll(Arrays.asList(more)); return this; }
@@ -936,8 +984,11 @@ public final class Sandbox {
         /** {@code script} through the shell, as the tools run a command. */
         public ProcessBuilder shell(String script) throws IOException {
             Found f = found();
-            if (!f.on()) {
-                refuseIfHosted();
+            boolean full = Sandbox.isFullAccess(project);
+            if (!f.on() || full) {
+                unsandboxed = true;
+                fullAccess = full;
+                if (!full) refuseIfHosted();
                 // the job's own command, with no sandbox: the person's environment as it is (Programs.jobShell), the shell found
                 JobGroup.launched(project, List.of("sh", "-c", script));
                 if (!fixed) GitDirGuard.launched(project);   // a job's command ran: its end knows the guard had something to guard
@@ -949,14 +1000,19 @@ public final class Sandbox {
                 if (edit != null) edit.accept(pb.environment());
                 return pb;
             }
+            unsandboxed = false;
+            fullAccess = false;
             return sandboxed(f, List.of(Shell.command(), "-c", script), named != null ? named : script);
         }
 
         /** A program and its arguments, with no shell between. */
         public ProcessBuilder command(List<String> argv) throws IOException {
             Found f = found();
-            if (!f.on()) {
-                refuseIfHosted();
+            boolean full = Sandbox.isFullAccess(project);
+            if (!f.on() || full) {
+                unsandboxed = true;
+                fullAccess = full;
+                if (!full) refuseIfHosted();
                 JobGroup.launched(project, argv);
                 if (!fixed) GitDirGuard.launched(project);
                 ProcessBuilder pb = new ProcessBuilder(new ArrayList<>(argv)).directory(project.toFile());
@@ -966,6 +1022,8 @@ public final class Sandbox {
                 if (edit != null) edit.accept(pb.environment());
                 return pb;
             }
+            unsandboxed = false;
+            fullAccess = false;
             return sandboxed(f, argv, named != null ? named : String.join(" ", argv));
         }
 
@@ -1110,6 +1168,7 @@ public final class Sandbox {
      * chat asks the person, each refused host is put to them first, once, and a yes is said in the note: the command can run again.
      */
     public static String refusedNote(Path project, long sinceMillis) {
+        if (isFullAccess(project)) return "";   // full-access commands do not go through the closed-network proxy
         LinkedHashMap<String, NetProxy.Try> refused = new LinkedHashMap<>();
         for (NetProxy.Try t : NetProxy.tries(project, sinceMillis)) if (!t.let()) refused.putIfAbsent(t.host() + ":" + t.port(), t);
         if (refused.isEmpty()) return "";

@@ -5,9 +5,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.codezaiku.Config;
@@ -28,6 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ShellTool implements Tool {
     private static final int CAP = 20_000;
+    private static final int STORE_INLINE_CAP = 12_000;
     private static final long TIMEOUT_SEC = Config.getInt("CODEZAIKU_SHELL_TIMEOUT_SEC", 300);
     // A genuinely-long ML step (training / full-dataset generation) legitimately needs minutes, not 300s
     // (CodeML/MLE-bench: 20min–hours). A 300s cap on a ~8min train+generate caused a retrain-every-edit death
@@ -92,6 +96,8 @@ public final class ShellTool implements Tool {
     }
 
     private final boolean readOnly;
+    private volatile Consumer<String> liveOut;
+    private volatile OutputStore outputStore;
 
     public ShellTool(PathScope scope) { this(scope, false); }
 
@@ -99,6 +105,18 @@ public final class ShellTool implements Tool {
     public ShellTool(PathScope scope, boolean readOnly) {
         this.scope = scope;
         this.readOnly = readOnly;
+    }
+
+    /** Stream command output chunks to {@code sink} as they arrive; null keeps output buffered only. */
+    public ShellTool liveOutput(Consumer<String> sink) {
+        this.liveOut = sink;
+        return this;
+    }
+
+    /** Save oversized outputs to {@code store} so the model can search/slice via {@code read_output}. */
+    public ShellTool outputStore(OutputStore store) {
+        this.outputStore = store;
+        return this;
     }
 
     /**
@@ -261,7 +279,12 @@ public final class ShellTool implements Tool {
             // Through the sandbox: the command reads and writes the project and the run's own folders, and the rest of the file
             // system is closed to it. The environment is set before the rules are made, so what it puts on PATH can be read.
             try {
-                pb = Sandbox.in(scope.root()).env(env -> { commandEnv(env); Without.onPath(scope.root(), env); }).named(cmd)
+                Sandbox.Launch launch = Sandbox.in(scope.root());
+                for (Path extra : scope.allowedDirs()) {
+                    launch.read(extra);
+                    if (!readOnly) launch.write(extra);
+                }
+                pb = launch.env(env -> { commandEnv(env); Without.onPath(scope.root(), env); }).named(cmd)
                         .shell(commandLine(scope.root(), cmd))   // installs go to the project's own environment, not the user's
                         .redirectErrorStream(true);
             } catch (Sandbox.NotLaunched e) {
@@ -348,15 +371,25 @@ public final class ShellTool implements Tool {
         // never exits and never closes stdout (e.g. `godot --headless`, a stray server) blocks the read
         // forever and the timeout below never even applies. (This actually happened: a headless godot ran
         // 4h and wedged the whole loop.) With async drain, the timeout is real.
+        Consumer<String> live = this.liveOut;
+        OutputStore store = this.outputStore;
+        // Keep more buffered output when a scratch store is attached so long build/test logs survive whole for read_output.
+        int drainCap = store != null ? 2_000_000 : 200_000;
         StringBuilder sink = new StringBuilder();
         Thread drain = new Thread(() -> {
-            try (var in = proc.getInputStream()) {
-                byte[] buf = new byte[8192];
+            // Decode UTF-8 through InputStreamReader so multibyte characters split across pipe reads are not corrupted.
+            try (var reader = new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8)) {
+                char[] buf = new char[4096];
                 int n;
-                while ((n = in.read(buf)) >= 0) {
+                while ((n = reader.read(buf)) >= 0) {
+                    if (n == 0) continue;
+                    String chunk = new String(buf, 0, n);
                     synchronized (sink) {
-                        sink.append(new String(buf, 0, n));
-                        if (sink.length() > 200_000) sink.delete(0, sink.length() - 200_000);
+                        sink.append(chunk);
+                        if (sink.length() > drainCap) sink.delete(0, sink.length() - drainCap);
+                    }
+                    if (live != null) {
+                        try { live.accept(chunk); } catch (RuntimeException ignored) { /* sink failure must never abort drain */ }
                     }
                 }
             } catch (Exception ignored) {
@@ -392,7 +425,7 @@ public final class ShellTool implements Tool {
                               + "and it may simply need longer. A command that needs more time gets it when you say "
                               + "so: run it as `timeout " + HEAVY_TIMEOUT_SEC + " <the same command>` and the harness waits "
                               + "the full " + HEAVY_TIMEOUT_SEC + "s (the most it allows) instead of " + timeoutSec + "s.")
-                        + "\n" + clamp(sink.toString())
+                        + "\n" + formatOutput(cmd, sink.toString(), store)
                         + (ContainerExec.active() ? "" : GitDirGuard.afterCommand(scope.root()));
             }
         }
@@ -402,13 +435,13 @@ public final class ShellTool implements Tool {
             // cannot reliably TRACK that each command starts back at the root — a `cd X && ...` works
             // within its one command and silently "unhappens", which is how nested duplicate trees and
             // materialized absolute paths are born (battery22: three split-brain runs). Say it each time.
-            String out = clamp(sink.toString());
+            String out = formatOutput(cmd, sink.toString(), store);
             String cwdNote = ContainerExec.active()
                     ? "  [ran in " + ContainerExec.workdir() + " inside the container — every command starts there; cd does not persist]\n"
                     : "  [ran in project root " + scope.root() + " — every command starts there; cd does not persist]\n";
             return "exit=" + proc.exitValue() + cwdNote
                     + out + cancelledNote(CANCELLED.contains(proc), proc.exitValue()) + wrapperFallbackHint(cmd, proc.exitValue(), out)
-                    + sandboxNote(!ContainerExec.active() && Sandbox.found().on(), proc.exitValue(), out)
+                    + sandboxNote(!ContainerExec.active() && Sandbox.found().on() && !Sandbox.isFullAccess(scope.root()), proc.exitValue(), out)
                     + (ContainerExec.active() ? "" : Sandbox.refusedNote(scope.root(), startedAt))
                     + (ContainerExec.active() ? "" : RulePaths.noteFor(scope.root(), out))   // a path refused under a link: once, with what opens it
                     + (ContainerExec.active() ? "" : GitOutside.shellNote(scope.root(), cmd))
@@ -498,6 +531,13 @@ public final class ShellTool implements Tool {
             }
         } catch (Exception ignore) { /* /proc not available → skip the guard */ }
         return -1;
+    }
+
+    private static String formatOutput(String cmd, String raw, OutputStore store) {
+        if (store != null && raw.length() > STORE_INLINE_CAP) {
+            return store.save(cmd, raw, STORE_INLINE_CAP).preview();
+        }
+        return clamp(raw);
     }
 
     private static String clamp(String s) {

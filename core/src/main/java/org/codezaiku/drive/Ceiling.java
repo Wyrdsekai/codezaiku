@@ -32,7 +32,7 @@ public final class Ceiling {
     /** Prices of a model whose calls cost nothing: the ceiling never binds on it. */
     public static final double[] FREE = new double[]{0, 0};
 
-    private final double amount;
+    private double amount;
     private double spent;
     private boolean stopped;
     /** Of {@code spent}, what was taken as a call's worst case because its cost never came back. */
@@ -45,7 +45,20 @@ public final class Ceiling {
 
     public Ceiling(double amount) { this.amount = amount; }
 
-    public double amount() { return amount; }
+    public synchronized double amount() { return amount; }
+
+    /**
+     * Raises or lowers the ceiling mid-session (e.g. interactive chat {@code /budget}): keeps cumulative
+     * {@code spent} intact and clears the stop state so subsequent calls can proceed under the new limit.
+     */
+    public synchronized void limit(double newAmount) {
+        if (!Double.isFinite(newAmount) || newAmount <= 0)
+            throw new IllegalArgumentException("budget must be a positive number");
+        this.amount = newAmount;
+        this.stopped = false;
+        this.why = "";
+        this.loweredSaid = false;
+    }
     public synchronized double spent() { return spent; }
     /** Whether a call was held back: the run ended at the ceiling. */
     public synchronized boolean stopped() { return stopped; }

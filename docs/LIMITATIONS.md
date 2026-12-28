@@ -48,8 +48,10 @@ quietly measuring the model's style before reading it as a ceiling.
 
 **Coding is capability-bound.** *(model, not harness)*
 - SWE-bench Lite (django subset): **≈1/8 (12.5%)** on the 9B — the open-small-model range.
-- M1 bug-fix-from-stack-trace maintenance task: **≈38% at K=8, on the 30B.** High variance. Every run
-  that reached a green state passed; the failures never got there.
+- Fixing a bug from its stack trace, in an existing project (M1): **5 of 8 runs on the 9B, 14 of 16 on the 30B.**
+  Earlier versions of this page said 38% on the 30B (3 of 8). That was with reference text from the library added to
+  every error, which led the model away from the fault. It is now left out in a project that already has code, and
+  the numbers above are without it.
 - Refactoring (M7): **0/8 on both tiers.** Structural, not incidental — refactoring has no test oracle,
   so the loop has no signal to converge on.
 - CodeZaiku is **not** a replacement for a frontier coding agent and does not claim to be.
@@ -186,6 +188,9 @@ A coding job's commands run in an operating-system sandbox on Linux and macOS (*
   settings file is out of its reach; a key exported in a running program's environment is not. The job's first lines
   say when the environment CodeZaiku was started from holds one.
 - **Windows.** There is no sandbox on native Windows; see [PLATFORMS.md](PLATFORMS.md).
+- **Session `/full-access` in chat.** Opting into `/full-access` (or `--full-access`) intentionally turns off the
+  OS sandbox and closed-network proxy for that chat session only; it resets when the chat ends or on `/switch`.
+  See [SECURITY.md](../SECURITY.md).
 
 What it costs: on Linux a command cannot list the machine's processes (`ps`, a program built with the address
 sanitizer and Node's `process.memoryUsage()` need `CODEZAIKU_SANDBOX_READ=/proc`), cannot create a UNIX-domain
@@ -244,16 +249,27 @@ instrument, not a weak model.** Before believing a number, ask what would look i
 instrument were broken, then check that by hand.
 
 
-## Chat (0.2.0)
+## Chat
 
+- **Live streaming is on by default across all four drive backends** (OpenAI-compatible SSE, Claude
+  Messages SSE, OpenAI Responses SSE, and Amazon Bedrock `ConverseStream`). If Bedrock IAM denies
+  `InvokeModelWithResponseStream`, CodeZaiku falls back to non-streamed `Converse` for the rest of
+  the session; if an OpenAI-compatible proxy returns plain `application/json` or a stream breaks
+  mid-reply, it handles or retries the reply whole. `CODEZAIKU_STREAM=off` disables streaming.
 - **`codezaiku web` on the network is a token over plain HTTP** — the token travels once, when the
   browser is given it, and rides as a cookie after. Fine on a home network; on one you do not trust,
-  reach the machine over a tunnel such as Tailscale. Named people sign in with a password over the same plain HTTP.
+  reach the machine over a tunnel such as Tailscale. Named people sign in with a password over the
+  same plain HTTP. Network-bound `web` servers (`--host 0.0.0.0`) disable `/full-access` and
+  `/remote` by default unless started with `--allow-full-access` or `--allow-remote`.
 - **macOS: stopping a chat's turn with SIGINT when its input is a pipe is measured on Linux only.**
 - **`codezaiku v1` cannot ask permission** — the wire has no mid-turn callback, so it serves
-  read-only tools by design. Anything that writes or runs belongs in the terminal chat.
-- **`/undo` cannot cover background work** — a `run_background` or `delegate` step mutates after
-  its turn ends, and the undo report says PARTIAL for any range containing one rather than
-  promising a rewind it cannot deliver.
+  read-only tools by design. Anything that writes or runs belongs in the terminal or browser chat.
+- **`/undo` scope and partial rewinds** — local `/undo` cannot cover background work
+  (`run_background` or `delegate`), mutating shell commands in trees larger than 2,000 files, or
+  any shell command run in `/full-access` mode (unsandboxed commands can touch paths outside the
+  project, so no project tree snapshot is taken). In each of those cases `/undo` reports `PARTIAL`
+  rather than promising a rewind it cannot deliver. `/undo remote` restores individual remote files
+  changed by `remote_edit` or `remote_write` from pre-edit backups (up to 20 per session, removing
+  newly created files), and does not cover `remote_exec` shell commands or `remote_transfer`.
 - **Web research needs a configured backend** — with neither `CODEZAIKU_SEARXNG` nor
   `CODEZAIKU_BRAVE_KEY` set, chat has no web tools and will say so rather than invent sources.

@@ -221,6 +221,8 @@ does not look up a host it refuses.
 - **A fallback model** (`fallback`): a job whose model does not answer runs on the saved model it names, and sends it what it
   would have sent the first.
 - **An alert webhook** (`CODEZAIKU_OPS_ALERT_WEBHOOK`): the ops commands post their alerts to it, masked as the audit trail is.
+- **Session full-access mode (`/full-access`, `--full-access`):** turns off the OS sandbox and closed-network proxy for local commands in that chat session only ("Session full-access mode").
+- **Brokered remote hosts (`--remote`, `/remote`):** CodeZaiku runs `ssh`, `rsync` and `scp` to the hosts you attach using your own SSH credentials ("Brokered remote tools").
 - **`codezaiku model serve install`** and **`codezaiku install researchzosho`:** they download from Hugging Face and GitHub, and
   refuse a file whose checksum is not the one recorded for it ("A model on your own machine"). `codezaiku model serve check`
   asks Hugging Face and GitHub about each recorded file without downloading it.
@@ -264,7 +266,7 @@ All on 2026-11-26, Linux, version 0.3.20 before its release, each in a new setti
 While CodeZaiku carries out something a model asked for, it opens a web address only when the address was given:
 
 - **you wrote it**: in the task, in a chat message, or in the project's instruction file (`FAMILIAR.md`, `CLAUDE.md`,
-  `AGENTS.md`) as it was when the conversation began. An address you wrote without `http://` counts too: a name
+  `AGENTS.md`, `GEMINI.md`) as it was when the conversation began. An address you wrote without `http://` counts too: a name
   (`example.org/page`), and a machine by its numbers, alone or with a port or a path (`192.168.1.1`, `192.168.1.20:8096/web`);
 - **a search returned it**, or **a page read from a given address holds it**, in its text or as a link;
 - **a file of the project holds it, as the file was before the job began**: a README's links, a manifest's URLs. A file
@@ -803,6 +805,97 @@ Signing out is a button. The same request from another site is refused, as every
 
 `codezaiku v1` serves no pages, only JSON for another program; its answers say the same: nothing in them is loaded
 or run.
+
+## Session full-access mode (`/full-access`)
+
+Interactive `chat` and `web` sessions start sandboxed to the project folder. When a task requires direct host
+access outside the project (system configuration, tooling outside the sandbox, unrestricted local network),
+`/full-access on` (or `--full-access`) turns off the OS sandbox, the closed-network proxy and project-root file
+confinement for that session only.
+
+The guardrails around it:
+
+- **Session-only, never persisted.** Full-access mode is never written to configuration and never promoted by
+  `/trust`. It resets to sandboxed mode when the chat ends or when you `/switch` to another project.
+- **Explicit confirmation and hosted-model warning.** `/full-access on` states what it unlocks, warns when the
+  active model is hosted (data read outside the project may be sent to that provider), and requires an explicit
+  `y` or `yes` answer; blank input leaves it off.
+- **Local-to-hosted switch prompt.** If you switch mid-session with `/model` from a local model to a hosted model
+  while full-access is active, CodeZaiku asks whether to keep full-access (`[y/N]`) and turns it off unless you
+  explicitly answer yes.
+- **Sensitive-path read consent, even in `yolo`.** While full-access is on (or for any read outside the project root,
+  including via `/add-dir` or escaping symlinks), file-reading tools (`read_file`, `search_code`, `list_files`) resolve
+  symlinks canonically (`toRealPath`) and still prompt before reading sensitive credential or privilege paths
+  (`~/.ssh`, `~/.aws`, `~/.gnupg`, `.kube/config`, `.codezaiku/config`, `.codeplane/config`, `.researchzosho/config`,
+  `/etc/shadow`, `/etc/sudoers`, `/etc/sudoers.d/*`, `.netrc`, `_netrc`, `.npmrc`, `.pypirc`, `id_rsa`,
+  `id_ed25519`, `id_ecdsa`, and `*.pem` or `*.key` files under home directories) or scanning root/home/`/etc`.
+  Those approvals are never persisted by `/trust`. Reads outside the project root prompt in non-`yolo` modes, and under
+  full-access non-`yolo` shell commands touching `env`/`printenv`, `~`/`$HOME`, `..`, or outside paths are prompted
+  rather than auto-allowed.
+- **Scoped `/add-dir` and disabled by default on network-bound `web`.** `/add-dir` requires confirmation and refuses
+  filesystem roots, home directories, `/etc`, `/usr`, `/var`, `/proc`, `/sys`, and sensitive paths unless full-access
+  is active. When `codezaiku web` listens on a non-loopback address (`--host 0.0.0.0`), `/full-access`, `--full-access`
+  and `/add-dir` are refused unless the server was started with `--allow-full-access`.
+
+What this leaves:
+
+- An unsandboxed shell command runs with your full account privileges, environment and network. A command can read
+  sensitive files or reach external hosts without passing through the file-read path check, and its output (even
+  after redaction) goes to the active model.
+- `/undo` cannot take a tree snapshot before an unsandboxed shell command (it marks the step `PARTIAL`), because
+  an unsandboxed command can change files outside the project.
+
+## Brokered remote tools (`--remote`, `/remote`)
+
+To work on remote machines from chat without handing SSH credentials to the local coding sandbox, CodeZaiku
+brokers `remote_exec`, `remote_read`, `remote_edit`, `remote_write` and `remote_transfer` itself outside the
+sandbox (`exec/RemoteOutside`), following the same isolation model as `GitOutside`.
+
+- **Your `~/.ssh` never enters the local sandbox.** CodeZaiku launches `ssh`, `rsync` and `scp` itself outside the
+  sandbox from an empty CodeZaiku-owned directory (`~/.codezaiku/remote/empty`), resolving binaries outside
+  job-writable folders. Local sandboxed commands still receive neither your SSH keys nor `SSH_AUTH_SOCK`.
+- **Explicit session host allowlist.** Only hosts you explicitly attach with `--remote <host>` or
+  `/remote add <host>` may be reached. Host specs are strictly validated (rejecting leading `-` option injection,
+  whitespace, control characters, shell metacharacters and invalid ports). Concrete `Host` aliases from
+  `~/.ssh/config` are read only for local tab completion and are never exposed to the model.
+- **Host-scoped consent, even in `yolo`.** Every remote action previews what will run and asks for confirmation.
+  Standing approvals (`always`) are strictly host- and verb-scoped (`remote:<host>:read` for non-sensitive
+  `remote_read`, `remote:<host>:<verb>` for commands and mutations) and are session-only (never persisted by
+  `/trust`). Sensitive remote file reads (such as `/etc/shadow` or SSH keys) always prompt explicitly and are
+  never auto-waived by standing read approvals or cached. Approving one host never unlocks another. `yolo` mode
+  does not skip remote mutation prompts unless you grant `always` for that host and verb; `plan` mode omits
+  mutating remote tools and refuses mutating `remote_exec` commands.
+- **Diff and dry-run previews.** `remote_edit` and `remote_write` fetch the current file and show an ANSI-stripped
+  unified diff before writing atomically through a sibling temp file. `remote_transfer` validates remote paths
+  against shell metacharacters, runs `rsync --dry-run --itemize-changes --protect-args` first when both sides have
+  `rsync` (using `-rz --no-links --no-devices --no-specials` on `pull`, never `-a`; falling back to `scp` on
+  Windows clients or when `rsync` is absent), and keeps the local path confined to the local `PathScope`.
+- **Out-of-band `sudo` askpass.** When a POSIX remote command fails because `sudo` needs a password, CodeZaiku
+  prompts you directly without echo (`readSecret`, never stored in shell or chat history), writes an ephemeral
+  mode-700 `SUDO_ASKPASS` helper over SSH stdin (so the password never appears in `ps` arguments), removes it in
+  `EXIT`/`INT`/`TERM`/`HUP` traps while running the user command in a subshell, and scrubs the password from live
+  output, captured output, transcripts and logs so it never enters model context.
+- **Redaction and untrusted fencing.** ANSI escapes and control characters are stripped, `Redactor` masks secrets
+  (source-aware across the whole file before slicing in `remote_read`), oversized outputs spill to the session
+  output store (staying fenced on every subsequent `read_output` call), and all remote output is fenced
+  (`<<<remote-output` / `remote-output>>>`, with delimiter neutralization) as untrusted evidence.
+- **Audit trail and kill switch.** Every remote action and denial appends a redacted JSON-lines record (`ts`,
+  `host`, `action`, `detail`, `exit`, `mutating`, `denied`) to `CODEZAIKU_OPS_AUDIT`, or to
+  `~/.codezaiku/remote-audit.jsonl` when unset. Setting `CODEZAIKU_OPS_HALT=on` or creating
+  `CODEZAIKU_OPS_HALT_FILE` blocks all mutating remote actions (`remote_exec` mutations, `remote_edit`,
+  `remote_write`, `remote_transfer`, `/undo remote`) while leaving read-only inspection available.
+- **Disabled by default on network-bound `web`.** When `codezaiku web` listens on a non-loopback address
+  (`--host 0.0.0.0`), `--remote` and `/remote` are refused unless the server was started with `--allow-remote`.
+
+What this leaves:
+
+- SSH connects with `StrictHostKeyChecking=accept-new` using your own SSH keys and config. A changed host key is
+  refused; a first-time host key is accepted automatically unless your own SSH config sets stricter rules.
+- Read-only command classification on POSIX targets uses a strict pure-inspection allowlist (rejecting shells,
+  interpreters, `env`/`xargs`, command substitution, and redirections other than `2>&1` and `2>/dev/null`); on
+  Windows and unknown targets it fails closed except for a small single-command allowlist. Any mutating
+  `remote_exec` command runs with the remote account's full privileges and cannot be rewound by `/undo remote`
+  (which restores individual `remote_edit` and `remote_write` files from pre-edit backups only).
 
 ## Other MCP servers
 

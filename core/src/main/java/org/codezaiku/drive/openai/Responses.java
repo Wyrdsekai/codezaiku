@@ -4,10 +4,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.codezaiku.drive.DriveClient.SummaryStream;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * Between the chat format the rest of the program speaks (chat completions) and OpenAI's Responses API, the way to its current models.
@@ -156,6 +160,105 @@ public final class Responses {
         usage.putObject("prompt_tokens_details").put("cached_tokens", cached);
         usage.putObject("completion_tokens_details").put("reasoning_tokens", u.path("output_tokens_details").path("reasoning_tokens").asLong(0));
         return out;
+    }
+
+    /**
+     * An SSE stream from {@code /v1/responses}, emitting live text and thinking deltas while holding the terminal
+     * {@code response} object so {@link #response(String)} yields the exact same shape (including encrypted reasoning
+     * items and usage) as a non-streamed call.
+     */
+    public static final class Reply {
+        private final Consumer<String> onText;
+        private final Consumer<String> onThinking;
+        private final Map<Integer, String> toolNames = new HashMap<>();
+        private final Map<Integer, SummaryStream> summaries = new HashMap<>();
+        private ObjectNode finalResponse;
+        private boolean started;
+        private boolean complete;
+        private String error;
+        private String errorCode;
+
+        public Reply(Consumer<String> onText, Consumer<String> onThinking) {
+            this.onText = onText;
+            this.onThinking = onThinking;
+        }
+
+        /** One raw SSE line. Ignores blank lines, comments, {@code event:} headers, and {@code [DONE]}. */
+        public void line(String line) {
+            if (line == null || !line.startsWith("data:")) return;
+            String data = line.substring(5).strip();
+            if (data.isEmpty() || "[DONE]".equals(data)) return;
+            JsonNode e;
+            try { e = J.readTree(data); } catch (Exception ignored) { return; }
+            switch (e.path("type").asText("")) {
+                case "response.output_item.added" -> {
+                    JsonNode item = e.path("item");
+                    String itemType = item.path("type").asText("");
+                    if ("function_call".equals(itemType)) {
+                        String name = item.path("name").asText("");
+                        if (!name.isEmpty()) toolNames.put(e.path("output_index").asInt(0), name);
+                        started = true;
+                    } else if ("message".equals(itemType) || "reasoning".equals(itemType)) {
+                        started = true;
+                    }
+                }
+                case "response.output_text.delta" -> {
+                    started = true;
+                    String delta = e.path("delta").asText("");
+                    if (onText != null && !delta.isEmpty()) onText.accept(delta);
+                }
+                case "response.reasoning_summary_text.delta", "response.reasoning_text.delta" -> {
+                    started = true;
+                    String delta = e.path("delta").asText("");
+                    if (onThinking != null && !delta.isEmpty()) onThinking.accept(delta);
+                }
+                case "response.function_call_arguments.delta" -> {
+                    started = true;
+                    String delta = e.path("delta").asText("");
+                    if (onText != null && !delta.isEmpty()) {
+                        int idx = e.path("output_index").asInt(0);
+                        String name = toolNames.get(idx);
+                        if ("task_done".equals(name) || "task_blocked".equals(name)) {
+                            // The coding loop runs with tool_choice=required so prose arrives inside the finishing tool's arguments.
+                            summaries.computeIfAbsent(idx, k -> new SummaryStream(
+                                    "task_done".equals(name) ? "summary" : "reason", onText)).feed(delta);
+                        }
+                    }
+                }
+                case "response.completed", "response.incomplete" -> {
+                    JsonNode resp = e.path("response");
+                    if (resp.isObject()) {
+                        finalResponse = (ObjectNode) resp.deepCopy();
+                        complete = true;
+                    }
+                }
+                case "response.failed" -> {
+                    JsonNode err = e.path("response").path("error");
+                    if (!err.isObject()) err = e.path("error");
+                    errorCode = err.path("code").asText(err.path("type").asText(""));
+                    String msg = err.path("message").asText("");
+                    error = !msg.isBlank() ? msg : (!errorCode.isBlank() ? errorCode : "response failed");
+                }
+                case "error" -> {
+                    // Responses API sends either flat {type:"error",code,message} or nested {type:"error",error:{...}}.
+                    JsonNode err = e.path("error").isObject() ? e.path("error") : e;
+                    errorCode = err.path("code").asText(err == e ? "" : err.path("type").asText(""));
+                    String msg = err.path("message").asText("");
+                    error = !msg.isBlank() ? msg : (!errorCode.isBlank() ? errorCode : "stream error");
+                }
+                default -> { }
+            }
+        }
+
+        public boolean started() { return started; }
+        public boolean complete() { return complete; }
+        public String error() { return error; }
+        public String errorCode() { return errorCode; }
+
+        /** Converts the terminal Responses payload through {@link Responses#response(JsonNode, String)} so every field matches non-streamed calls. */
+        public ObjectNode response(String model) {
+            return Responses.response(finalResponse == null ? J.createObjectNode() : finalResponse, model);
+        }
     }
 
     private static void content(JsonNode content, ArrayNode parts) {

@@ -30,9 +30,9 @@ You need an **OpenAI-compatible model server**, and a **JDK 21+** unless you tak
 own Java runtime (from 0.3.2, one per platform; the installer picks one when Java is missing). CodeZaiku
 ships no weights.
 
-Linux is the supported platform. macOS runs the coding and research surfaces (and can operate remote
-Linux hosts over ssh); Windows works under WSL2. There is a container image. See
-**[PLATFORMS.md](docs/PLATFORMS.md)**.
+Linux is the reference platform. macOS runs the coding and research surfaces, and can operate remote
+Linux hosts over ssh. Windows 11 works natively with Git for Windows, without the sandbox, and under WSL2
+with it. A Dockerfile builds a container image. See **[PLATFORMS.md](docs/PLATFORMS.md)**.
 
 ### Three ways to use it
 
@@ -100,7 +100,7 @@ somewhere else, `CODEZAIKU_VERSION` pins a release.
 dependency, so `apt` installs one for you:
 
 ```bash
-sudo apt install ./codezaiku_0.1.1_all.deb
+sudo apt install ./codezaiku_*_all.deb
 ```
 
 The one-liners deliberately do not install a JRE themselves: a script piped into a shell should not
@@ -141,13 +141,13 @@ after that it updates itself too.
 <summary>Other ways: tarball by hand, .deb, from source</summary>
 
 ```bash
-tar xzf codezaiku-0.1.1.tar.gz          # unpacks a ready-to-run ./codezaiku
+tar xzf codezaiku-*.tar.gz              # unpacks a ready-to-run ./codezaiku
 ./codezaiku/bin/codezaiku --version     # works immediately
 sudo mv codezaiku /opt/codezaiku
 sudo ln -s /opt/codezaiku/bin/codezaiku /usr/local/bin/codezaiku
 ```
 
-On Debian or Ubuntu, `sudo apt install ./codezaiku_0.1.1_all.deb` — it installs to `/opt/codezaiku`,
+On Debian or Ubuntu, `sudo apt install ./codezaiku_*_all.deb` — it installs to `/opt/codezaiku`,
 links `/usr/bin/codezaiku`, and lets apt pull a JRE. The systemd unit it ships is disabled; nothing
 starts on its own.
 
@@ -203,7 +203,7 @@ and why `codezaiku smoke` is the check that matters.
 ### Debian / Ubuntu
 
 ```bash
-sudo apt install ./codezaiku_0.1.1_all.deb     # build it: packaging/deb/build-deb.sh
+sudo apt install ./codezaiku_*_all.deb         # build it: packaging/deb/build-deb.sh
 ```
 
 Installs to `/opt/codezaiku` with `/usr/bin/codezaiku`. A systemd unit is included but **not
@@ -215,7 +215,7 @@ Every release asset ships with `SHA256SUMS` and a Sigstore bundle (`<asset>.sigs
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify codezaiku-0.1.1.tar.gz --repo Wyrdsekai/codezaiku \
+gh attestation verify codezaiku-*.tar.gz --repo Wyrdsekai/codezaiku \
   --predicate-type https://codezaiku.org/attestation/release/v1
 ```
 
@@ -246,14 +246,44 @@ or a hosted API. You type what you want — "why does the login test fail?", "ad
 uploader", "find out how other projects handle this" — and it reads your code, makes changes,
 runs commands, or searches the web, then reports back. You steer it turn by turn.
 
+Each chat keeps a persistent multi-turn message transcript that carries across turns and resumes
+with `/resume`. Replies stream live by default (`CODEZAIKU_STREAM=off` turns streaming off), and
+chat runs with `tool_choice="auto"`, so a plain answer ends the turn without forcing a tool call.
+The terminal prompt handles multiline and pasted input (`Alt+Enter` or `Ctrl+J` inserts a newline,
+a trailing `\` or `"""` opens a block, bracketed paste keeps pasted text together, and `Tab`
+completes slash commands, `@path` files, models and SSH aliases). At startup it reads the first
+existing project instruction file among `FAMILIAR.md`, `CLAUDE.md`, `AGENTS.md` and `GEMINI.md`.
+
 By default it asks before changing or running anything, and shows you the exact change first.
-You answer once, or "always" for that command. `/undo` reverses what it did, step by step.
-Conversations are saved and can be resumed later, and `/remember` keeps a fact available in
-every future conversation in that project. It can push a branch, bring in a remote's new commits,
-and read or open the project's pull requests on GitHub: CodeZaiku does these itself with your own
-git credentials and `gh`, after you say yes to a question that shows where, what and by whom. `/switch <project>` moves the chat to another project in the same terminal and tells it where you
-were. `/help` inside the chat lists everything else —
-background tasks, delegating work to a second agent, switching models, cost tracking.
+You answer once, or "always" for that command. `/undo` reverses local steps one by one.
+`/compact [focus]` summarizes older turns into a structured checkpoint when a session grows long.
+`/status` prints the current model, mode, context usage, spend/budget, extra directories and attached remotes.
+`/budget <dollars>` (or `--max-usd`) sets a per-session spending limit and pauses to ask whether
+to raise, disable or stop when reached; it is off by default. `/add-dir <path>` (or `--add-dir`)
+opens an extra local directory alongside the project. `/model` switches mid-session across local
+servers and hosted providers, normalizing the conversation history between provider schemas.
+`/remember` keeps a fact available in every future conversation in that project. It can push a
+branch, bring in a remote's new commits, and read or open the project's pull requests on GitHub:
+CodeZaiku does these itself with your own git credentials and `gh`, after you say yes to a question
+that shows where, what and by whom. `/switch <project>` moves the chat to another project in the
+same terminal and tells it where you were. `/help` inside the chat lists everything else —
+background tasks, delegating work to a second agent, cost tracking and session tools.
+
+For explicit host-level work outside the project, `/full-access on` (or `--full-access`) turns off
+the OS sandbox and project-root file confinement for the current session only. It asks you to
+confirm, warns when a hosted model is active, resets when the chat ends or on `/switch`, is never
+persisted by `/trust`, and still asks before reading sensitive credential paths. See
+[SECURITY.md](SECURITY.md).
+
+You can also work on remote machines from the same chat session, alongside your local project.
+Attach one or more hosts with `--remote <host>` or `/remote add <host>`, switch the default host
+with `/remote use <host>`, inspect attached hosts with `/remote list`, and detach with
+`/remote off [host]`. CodeZaiku exposes five brokered tools — `remote_exec`, `remote_read`,
+`remote_edit`, `remote_write` and `remote_transfer` — executed by CodeZaiku outside the local
+sandbox over your own SSH, `rsync` and `scp` credentials. Every remote action is limited to
+explicitly attached hosts, previews diffs or `rsync --dry-run` output before changing anything,
+asks with host-scoped consent, logs a redacted audit record, and lets `/undo remote` restore the
+last remote file edit.
 
 `codezaiku v1 ~/myproject` serves the same assistant as an OpenAI-compatible API
 (`/v1/chat/completions`), so a chat UI like Open WebUI can be the front end. Over that wire it
@@ -262,14 +292,19 @@ anything that would need it.
 
 `codezaiku web` is the chat in the browser, for several projects under one server: open
 `http://127.0.0.1:7072/`, pick a project or add one by its folder, and talk. It is the same chat as
-the terminal's, so it asks before it writes or runs anything, and you answer with buttons on the
-page. Each project keeps its own conversation. Moving to another project is a click, and "switch"
-also carries where you were, so the next thing you say there starts from it. It listens on this
-machine only unless you say `--host 0.0.0.0`, which opens it to your network; it then prints a token
-and the addresses to type, and the browser asks for the token once. On this machine it carries out a form only from
-its own page and answers only to 127.0.0.1 or localhost, so another web page you have open cannot work it. From the menu's People page you
-can name others: a viewer sees every page and every chat as it runs and can type nothing, an owner can
-do all you can. Each signs in with a name and a password.
+the terminal's, with streaming replies, live status badges in the header (active model, permission
+mode, context window usage, active spend budget, `FULL ACCESS` with a quick `off` button, and
+attached remote hosts with a quick `off` button), and a saved-model picker in the sidebar. It asks
+before it writes or runs anything, and you answer with buttons on the page. Each project keeps its
+own conversation. Moving to another project is a click, and "switch" also carries where you were,
+so the next thing you say there starts from it. It listens on this machine only unless you say
+`--host 0.0.0.0`, which opens it to your network; it then prints a token and the addresses to type,
+and the browser asks for the token once. On a network-bound web server (`--host 0.0.0.0`),
+`/full-access` and `/remote` are disabled by default unless you explicitly pass
+`--allow-full-access` or `--allow-remote`. On this machine it carries out a form only from its own
+page and answers only to 127.0.0.1 or localhost, so another web page you have open cannot work it.
+From the menu's People page you can name others: a viewer sees every page and every chat as it runs
+and can type nothing, an owner can do all you can. Each signs in with a name and a password.
 
 **Research a question**
 

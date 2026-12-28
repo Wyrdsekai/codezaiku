@@ -55,11 +55,31 @@ All of them are the loop above with a different tool surface, goal shape, and ve
 | Surface | Entry | Tools | Verified by |
 |---|---|---|---|
 | **Coding** | `code`, `loop`, `decompose` | read/write/edit/shell, LSP symbol replace | project's own tests + boot check |
+| **Chat** | `chat` (terminal), `web` (browser) | local coding tools (sandboxed by default, optional session-only `/full-access`) + brokered remote SSH tools when hosts are attached | the person, turn by turn |
 | **Operations** | `fix`, `watch`, `investigate`, `serve` | scoped shell | the stack's own health endpoint |
 | **Operations (whole machine)** | `triage`, `watch-machine` | scoped shell, per stack | each stack's own health endpoint |
 | **Security** | `secure` | read-only shell | deterministic sensors + syscall detector |
 | **Research** | `research` | web search/fetch, memory recall | the answer must cite fetched sources |
 | **Review** | `review` | read-only shell + read | (report only) |
+
+### Interactive chat
+
+`chat` and `web` run the same loop in conversational mode (`FamiliarLoop.conversational()`):
+
+- **Persistent transcript and compaction.** The wire-level message history carries across turns and is
+  saved beside the session (`.messages.jsonl`) for `/resume`. Structured compaction summarizes older
+  turns automatically at the context window threshold or on demand via `/compact [focus]`, without
+  splitting tool-call batches. Switching models mid-session (`/model`) normalizes the transcript
+  across provider schemas.
+- **`tool_choice="auto"` and live streaming.** Unlike autonomous `code`/`run` jobs (which require tool
+  calls until `task_done`), interactive chat uses `tool_choice="auto"` so a plain answer finishes the
+  turn cleanly. Replies stream live by default across all four drive backends: OpenAI-compatible SSE,
+  Claude Messages SSE, OpenAI Responses SSE, and Amazon Bedrock `ConverseStream` (AWS EventStream).
+- **Local sandbox, optional `/full-access`, and brokered remote tools.** Local commands stay in the OS
+  sandbox by default, with an explicit session-only `/full-access` escape hatch when unsandboxed host
+  work is required. When remote hosts are attached (`--remote` / `/remote`), `exec/RemoteOutside`
+  brokers `remote_exec`, `remote_read`, `remote_edit`, `remote_write` and `remote_transfer` outside
+  the local sandbox using the user's own SSH credentials, with host-scoped consent and audit logging.
 
 ### Being driven by another program
 
@@ -267,10 +287,12 @@ otherwise.
   things a deterministic sensor already flagged, never nominate one itself. §6 covers why.
 - **Sandboxed by the operating system, not by containers.** A coding job's commands run on the host under
   Landlock (Linux) or `sandbox-exec` (macOS), limited to the project folder and the job's own folders; see
-  *Sandbox* in CONFIGURATION.md. The operations surface runs on its target on purpose, bounded by timeouts and
-  the guard stack.
-- **No UI.** The interfaces are the CLI, MCP (stdio JSON-RPC), ACP and HTTP (`serve`). Anything richer
-  belongs in a client built against those, which is why none ships here.
+  *Sandbox* in CONFIGURATION.md. Interactive chat adds a session-only `/full-access` escape hatch for
+  explicit unsandboxed host work and brokered remote SSH tools when remote hosts are attached. The
+  operations surface runs on its target on purpose, bounded by timeouts and the guard stack.
+- **No dashboard and no desktop app.** For a person there is the command line, the chat in the terminal (`chat`)
+  and the same chat in the browser (`web`). For another program there are `run`, ACP, MCP, HTTP (`serve`) and an
+  OpenAI-compatible API (`v1`). Anything richer belongs in a client built against those.
 
 Each of these is a deliberate choice rather than an unfinished edge, and the reasoning behind them is
 the same throughout: simpler mechanisms that could be measured beat elaborate ones that could not.

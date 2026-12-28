@@ -40,4 +40,27 @@ class WebIoTest {
         io.println("\u001B[2m  done · 4 step(s)\u001B[0m"); var e = io.snapshot(0).entries(); assertEquals("  done · 4 step(s)", e.get(e.size() - 1).text(), "the terminal's colour codes are not for a page");
         io.status("working"); assertEquals("working", io.snapshot(0).status()); io.clearStatus(); assertEquals("", io.snapshot(0).status());
     }
+
+    @Test
+    void printToolOutNeverContaminatesPartialAndEmitsStepPrefixedLines() {
+        WebIo io = new WebIo();
+        io.printToolOut("part1 ");
+        io.printToolOut("\u001B[32mpart2\u001B[0m\nline2");
+        var mid = io.snapshot(0);
+        assertEquals("", mid.partial(), "live tool output must never contaminate assistant prose partial");
+        assertEquals(1, mid.entries().size());
+        assertEquals("out", mid.entries().get(0).kind());
+        assertEquals("  | part1 part2", mid.entries().get(0).text());
+
+        // Subsequent println flushes trailing unterminated tool output cleanly before the narrated line.
+        io.println("    → 2 lines");
+        var end = io.snapshot(0);
+        assertEquals("", end.partial());
+        assertEquals(3, end.entries().size());
+        assertEquals("  | line2", end.entries().get(1).text());
+        assertEquals("    → 2 lines", end.entries().get(2).text());
+        assertTrue(WebChat.SCRIPTS.get("chat").contains("(\\\\u2192|\\\\| )")
+                || WebChat.SCRIPTS.get("chat").contains("(\\u2192|\\| )"),
+                "cz-chat.js isStep must group tool output lines inside <details class=\"steps\">");
+    }
 }

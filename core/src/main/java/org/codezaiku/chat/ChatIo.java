@@ -3,17 +3,25 @@ package org.codezaiku.chat;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
+import org.jline.keymap.KeyMap;
+import org.jline.reader.Binding;
+import org.jline.reader.Candidate;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.LineReader;
 import org.jline.reader.LineReaderBuilder;
+import org.jline.reader.ParsedLine;
+import org.jline.reader.Reference;
 import org.jline.reader.UserInterruptException;
+import org.jline.reader.impl.DefaultParser;
 import org.jline.terminal.Terminal;
 import org.jline.terminal.TerminalBuilder;
-
-import java.lang.reflect.Proxy;
-import java.nio.file.Path;
 /**
  * The terminal seam.
  *
@@ -28,13 +36,40 @@ import java.nio.file.Path;
  */
 public interface ChatIo extends AutoCloseable {
 
-    /** One line, or null at end of input. */
+    /** One line, or null at end of input. Used for short single-line prompts such as consent questions. */
     String readLine(String prompt);
+
+    /**
+     * One user message, or null at end of input. Separate from {@link #readLine} so interactive
+     * terminals can support multiline editing (bracketed paste, {@code Alt+Enter}/{@code Ctrl+J},
+     * trailing {@code \} continuation, and {@code """} blocks) and tab completion on the main chat
+     * prompt without altering single-line consent prompts or piped scripts.
+     */
+    default String readMessage(String prompt) { return readLine(prompt); }
+
+    /**
+     * Read a secret out-of-band (such as a sudo password) without echoing characters or saving them
+     * in history. Returns {@code null} when cancelled or on non-interactive transports.
+     */
+    default String readSecret(String prompt) { return null; }
+
+    /**
+     * Attach context-aware tab completion for {@link #readMessage}: given the line up to the cursor
+     * and the current word being typed, return candidate replacements for that word.
+     */
+    default void completer(BiFunction<String, String, List<String>> completions) { }
 
     void println(String s);
 
     /** Without a newline — for streamed deltas. */
     default void print(String s) { println(s); }
+
+    /**
+     * Live output streamed from a running tool (such as shell stdout/stderr). Dimmed in an
+     * interactive terminal after clearing the status line so live output never collides with the
+     * spinner; plain on pipes and the web UI.
+     */
+    default void printToolOut(String s) { print(s); }
 
     /**
      * The model's inner voice — reasoning, streamed while it thinks. HIDDEN unless the person opts
@@ -122,13 +157,20 @@ public interface ChatIo extends AutoCloseable {
         }
     }
 
-    /** Interactive: history, line editing, and ctrl-C that cancels the line rather than the session. */
+    /** Interactive: history, line editing, multiline input, completion, and ctrl-C that cancels the line rather than the session. */
     final class Jline implements ChatIo {
+        private static final String INSERT_NEWLINE = "codezaiku-insert-newline";
+
         private final Terminal terminal;
         private final LineReader reader;
         private volatile boolean statusShown = false;
-        /** True while readLine waits for the person: an approval question, or the prompt between turns. */
+        /** True while readLine/readMessage/readSecret waits for the person: keeps status lines off live prompts. */
         private volatile boolean reading = false;
+        /** True only inside readMessage so Ctrl+J / Alt+Enter insert newlines there and still accept single-line prompts. */
+        private volatile boolean multilineKeys = false;
+        /** True only inside readMessage so Tab never pops up /commands on consent or secret prompts. */
+        private volatile boolean completing = false;
+        private volatile BiFunction<String, String, List<String>> completionProvider;
 
         @Override public synchronized void status(String s) {
             // Never over a question. The approval prompt ("[y]es / [a]lways … > ") is printed without a newline and
@@ -151,26 +193,91 @@ public interface ChatIo extends AutoCloseable {
             this.terminal = terminal;
             // History survives the process, beside the sessions — ↑ on a fresh start recalls last
             // week's prompts, which little-coder ships and which costs one variable here.
+            // Escape and quote chars are cleared on DefaultParser so pasted code, Windows paths,
+            // apostrophes and trailing '\' are never silently stripped or held for an unclosed quote,
+            // and DISABLE_EVENT_EXPANSION stops '!' in pasted stack traces from triggering history expansion.
             this.reader = LineReaderBuilder.builder().terminal(terminal)
+                    .parser(new DefaultParser().escapeChars(new char[0]).quoteChars(new char[0]))
+                    .completer(this::complete)
+                    .option(LineReader.Option.BRACKETED_PASTE, true)
+                    .option(LineReader.Option.DISABLE_EVENT_EXPANSION, true)
+                    .option(LineReader.Option.CASE_INSENSITIVE, true)
+                    .option(LineReader.Option.AUTO_LIST, true)
+                    .option(LineReader.Option.AUTO_MENU, true)
+                    .variable(LineReader.SECONDARY_PROMPT_PATTERN, "... ")
                     .variable(LineReader.HISTORY_FILE,
                             Path.of(System.getProperty("user.home"),
                                     ".codezaiku", "chat", "history"))
                     .build();
+            this.reader.getWidgets().put(INSERT_NEWLINE, () -> {
+                if (multilineKeys) {
+                    reader.getBuffer().write('\n');
+                    return true;
+                }
+                reader.callWidget(LineReader.ACCEPT_LINE);
+                return true;
+            });
+            Reference insertNewline = new Reference(INSERT_NEWLINE);
+            for (String mapName : List.of(LineReader.MAIN, LineReader.EMACS, LineReader.VIINS)) {
+                KeyMap<Binding> km = this.reader.getKeyMaps().get(mapName);
+                if (km == null) continue;
+                // Alt+Enter (CR or LF), Ctrl+J, and Shift+Enter CSI u / xterm modifyOtherKeys sequences.
+                km.bind(insertNewline,
+                        KeyMap.alt("\r"),
+                        KeyMap.alt("\n"),
+                        KeyMap.ctrl('J'),
+                        "\u001b[13;2u",
+                        "\u001b[27;2;13~");
+            }
         }
 
-        @Override public void print(String s) {
+        @Override public void completer(BiFunction<String, String, List<String>> completions) {
+            this.completionProvider = completions;
+        }
+
+        private void complete(LineReader r, ParsedLine line, List<Candidate> candidates) {
+            if (!completing) return;
+            BiFunction<String, String, List<String>> provider = completionProvider;
+            if (provider == null || line == null) return;
+            String full = line.line() == null ? "" : line.line();
+            int cursor = Math.max(0, Math.min(line.cursor(), full.length()));
+            String beforeCursor = full.substring(0, cursor);
+            String word = line.word() == null ? "" : line.word();
+            List<String> items;
+            try {
+                items = provider.apply(beforeCursor, word);
+            } catch (RuntimeException e) {
+                return;
+            }
+            if (items == null) return;
+            for (String item : items) {
+                if (item == null || item.isEmpty()) continue;
+                // Directory suggestions end with '/' so completing @dir/ keeps the cursor ready for the next segment.
+                boolean complete = !item.endsWith("/");
+                candidates.add(new Candidate(item, item, null, null, null, null, complete));
+            }
+        }
+
+        @Override public synchronized void print(String s) {
             clearStatus();
             terminal.writer().print(s);
             terminal.writer().flush();
         }
 
-        @Override public void printThinking(String s) {
+        @Override public synchronized void printToolOut(String s) {
+            if (s == null || s.isEmpty()) return;
             clearStatus();
             terminal.writer().print("\u001b[2m" + s + "\u001b[0m");
             terminal.writer().flush();
         }
 
-        @Override public void printThinkingStart() {
+        @Override public synchronized void printThinking(String s) {
+            clearStatus();
+            terminal.writer().print("\u001b[2m" + s + "\u001b[0m");
+            terminal.writer().flush();
+        }
+
+        @Override public synchronized void printThinkingStart() {
             clearStatus();
             terminal.writer().print("\u001b[2m[thinking]\u001b[0m\n");
             terminal.writer().flush();
@@ -204,7 +311,117 @@ public interface ChatIo extends AutoCloseable {
             }
         }
 
-        @Override public void println(String s) {
+        @Override public String readMessage(String prompt) {
+            clearStatus();
+            reading = true;
+            multilineKeys = true;
+            completing = true;
+            try {
+                String first = reader.readLine(prompt);
+                if (first == null) return null;
+                return collectMultiline(first, () -> {
+                    try {
+                        return reader.readLine("... ");
+                    } catch (EndOfFileException e) {
+                        // Ctrl-D on a continuation prompt finishes the draft instead of exiting the chat.
+                        return null;
+                    }
+                });
+            } catch (UserInterruptException e) {
+                return "";
+            } catch (EndOfFileException e) {
+                return null;
+            } finally {
+                completing = false;
+                multilineKeys = false;
+                reading = false;
+            }
+        }
+
+        @Override public String readSecret(String prompt) {
+            clearStatus();
+            reading = true;
+            try {
+                // '\0' suppresses echo AND JLine's SimpleMaskingCallback.history() returns null,
+                // so typed secrets never appear on screen or in ~/.codezaiku/chat/history.
+                return reader.readLine(prompt, '\0');
+            } catch (UserInterruptException | EndOfFileException e) {
+                return null;
+            } finally {
+                reading = false;
+            }
+        }
+
+        /**
+         * Complete a multiline message when {@code first} opens a {@code """} block or ends with a
+         * trailing {@code \}. Kept package-private so tests can exercise every boundary without a tty.
+         */
+        static String collectMultiline(String first, Supplier<String> nextLine) {
+            if (first == null) return null;
+            String norm = first.replace("\r\n", "\n");
+            if (norm.startsWith("\"\"\"")) {
+                String afterOpen = norm.substring(3);
+                int closeIdx = afterOpen.indexOf("\"\"\"");
+                if (closeIdx >= 0) {
+                    // A pasted block with trailing text after its closing """ (e.g. a Python/Java docstring
+                    // followed by code) is already complete rather than an unclosed fence.
+                    if (afterOpen.substring(closeIdx + 3).isBlank()) {
+                        return stripFenceNewlines(afterOpen.substring(0, closeIdx));
+                    }
+                    return norm;
+                }
+                var b = new StringBuilder();
+                boolean started = false;
+                if (!afterOpen.isEmpty()) {
+                    String head = afterOpen.startsWith("\n") ? afterOpen.substring(1) : afterOpen;
+                    if (!head.isEmpty()) {
+                        b.append(head);
+                        started = true;
+                    }
+                }
+                while (true) {
+                    String rawNext = nextLine.get();
+                    if (rawNext == null) break;
+                    String next = rawNext.replace("\r\n", "\n");
+                    if (next.strip().equals("\"\"\"")) break;
+                    if (next.endsWith("\"\"\"")) {
+                        String tail = next.substring(0, next.length() - 3);
+                        if (!tail.isEmpty()) {
+                            if (started) b.append('\n');
+                            b.append(tail);
+                        }
+                        break;
+                    }
+                    if (started) b.append('\n');
+                    b.append(next);
+                    started = true;
+                }
+                return b.toString();
+            }
+            if (!norm.endsWith("\\")) return norm;
+            var b = new StringBuilder(norm.substring(0, norm.length() - 1));
+            while (true) {
+                String rawNext = nextLine.get();
+                if (rawNext == null) break;
+                String next = rawNext.replace("\r\n", "\n");
+                if (next.endsWith("\\")) {
+                    b.append('\n').append(next, 0, next.length() - 1);
+                } else {
+                    b.append('\n').append(next);
+                    break;
+                }
+            }
+            return b.toString();
+        }
+
+        private static String stripFenceNewlines(String s) {
+            String norm = s.replace("\r\n", "\n");
+            int start = norm.startsWith("\n") ? 1 : 0;
+            int end = norm.endsWith("\n") && norm.length() > start ? norm.length() - 1 : norm.length();
+            return norm.substring(start, end);
+        }
+
+        @Override public synchronized void println(String s) {
             clearStatus();
             terminal.writer().println(s);
             terminal.writer().flush();

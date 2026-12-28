@@ -65,7 +65,42 @@ public final class Claude {
 
     private static final ObjectMapper J = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
-    private static final Transport REAL = (method, uri, headers, body, idle, onLine) -> {
+
+    private final String base;
+    private final Transport transport;
+    private final Supplier<String> key;
+    private final LongConsumer pause;
+    /** What each request of a reply passes as it is sent: the run's ceiling, when the drive has one. */
+    private volatile SendGate gate = SendGate.OPEN;
+    /** The SSE stream currently being read, closed by {@link #abort} because blocking reads ignore thread interrupts. */
+    private volatile InputStream activeStream;
+    /** Set by {@link #abort} so calls racing headers or sleeping between retries stop immediately. */
+    private volatile boolean aborted;
+
+    /** Every request of a reply passes {@code g} as it is about to be sent, and tells it when an answer says nothing was generated. */
+    public Claude gate(SendGate g) { this.gate = g == null ? SendGate.OPEN : g; return this; }
+
+    /** Closes any SSE stream in flight so user cancel stops the call immediately rather than waiting for the idle timeout. */
+    public void abort() {
+        aborted = true;
+        InputStream s = activeStream;
+        if (s != null) { try { s.close(); } catch (IOException ignored) { } }
+    }
+
+    /** Clears the abort flag once a cancelled call has unwound so the next call may proceed. */
+    public void resumeAfterAbort() { aborted = false; }
+
+    public Claude(String base, Supplier<String> key) { this(base, key, null, ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }); }
+
+    Claude(String base, Supplier<String> key, Transport transport, LongConsumer pause) {
+        this.base = base.strip().replaceAll("/+$", "").replaceAll("(?i)/v1/messages$", "").replaceAll("(?i)/v1$", "");
+        this.key = key;
+        this.transport = transport == null ? this::sendReal : transport;
+        this.pause = pause;
+    }
+
+    private Answer sendReal(String method, URI uri, Map<String, String> headers, String body, Duration idle, Consumer<String> onLine) throws Exception {
+        if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
         HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(idle);
         headers.forEach(b::header);
         b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
@@ -86,28 +121,22 @@ public final class Claude {
             }
         }, "claude-stream-watchdog");
         watchdog.setDaemon(true);
+        activeStream = in;
+        if (aborted) {
+            activeStream = null;
+            try { in.close(); } catch (IOException ignored) { }
+            throw new IOException("aborted");
+        }
         watchdog.start();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) { lastLine.set(System.nanoTime()); onLine.accept(line); }
-        } finally { over.set(true); watchdog.interrupt(); }
+        } finally {
+            activeStream = null;
+            over.set(true);
+            watchdog.interrupt();
+        }
         return new Answer(r.statusCode(), "");
-    };
-
-    private final String base;
-    private final Transport transport;
-    private final Supplier<String> key;
-    private final LongConsumer pause;
-    /** What each request of a reply passes as it is sent: the run's ceiling, when the drive has one. */
-    private volatile SendGate gate = SendGate.OPEN;
-
-    /** Every request of a reply passes {@code g} as it is about to be sent, and tells it when an answer says nothing was generated. */
-    public Claude gate(SendGate g) { this.gate = g == null ? SendGate.OPEN : g; return this; }
-
-    public Claude(String base, Supplier<String> key) { this(base, key, REAL, ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }); }
-
-    Claude(String base, Supplier<String> key, Transport transport, LongConsumer pause) {
-        this.base = base.strip().replaceAll("/+$", "").replaceAll("(?i)/v1/messages$", "").replaceAll("(?i)/v1$", ""); this.key = key; this.transport = transport; this.pause = pause;
     }
 
     /**
@@ -151,10 +180,14 @@ public final class Claude {
         String payload = request.toString();
         Map<String, String> headers = headers();
         for (int attempt = 1; ; attempt++) {
+            if (aborted || Thread.currentThread().isInterrupted()) throw new Refused(0, "The Claude API call was aborted.");
             Messages.Reply reply = new Messages.Reply();
             Answer a;
             String sent = gate.sending(payload);   // the request as it goes, held to the run's ceiling: each one, a resend too
-            try { a = transport.send("POST", URI.create(base + "/v1/messages"), headers, sent, idle, line -> { if (line.startsWith("data:")) reply.take(line.substring(5).strip(), onText, onThinking); }); }
+            try {
+                if (aborted || Thread.currentThread().isInterrupted()) throw new IOException("aborted");
+                a = transport.send("POST", URI.create(base + "/v1/messages"), headers, sent, idle, line -> { if (line.startsWith("data:")) reply.take(line.substring(5).strip(), onText, onThinking); });
+            }
             catch (Exception e) {
                 if (!reply.started() && SendGate.neverReached(e)) gate.generatedNothing();   // it reached no server: it costs nothing
                 if (reply.started()) throw new Refused(0, "The Claude API stopped in the middle of a reply (" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()) + ").");
@@ -164,7 +197,7 @@ public final class Claude {
             if (!reply.started() && (a.status() / 100 != 2 || reply.error() != null)) gate.generatedNothing();
             boolean busy = a.status() == 429 || a.status() >= 500 || "overloaded_error".equals(reply.errorType()) || "rate_limit_error".equals(reply.errorType());
             // nothing of the reply has been shown yet, so asking again repeats nothing
-            if (busy && !reply.started() && attempt < 5) { log.info("the Claude API is busy ({}); waiting and asking again ({}/5)", a.status() / 100 == 2 ? reply.errorType() : "HTTP " + a.status(), attempt + 1); pause.accept(1500L * attempt * attempt); continue; }
+            if (busy && !reply.started() && !aborted && !Thread.currentThread().isInterrupted() && attempt < 5) { log.info("the Claude API is busy ({}); waiting and asking again ({}/5)", a.status() / 100 == 2 ? reply.errorType() : "HTTP " + a.status(), attempt + 1); pause.accept(1500L * attempt * attempt); continue; }
             if (a.status() / 100 != 2) throw new Refused(a.status(), explain(a.status(), a.body(), model));
             if (reply.error() != null) throw new Refused(a.status(), "The Claude API stopped the reply. It said: " + reply.error());
             if (!reply.complete()) throw new Refused(a.status(), "The Claude API's reply ended before it was complete.");
