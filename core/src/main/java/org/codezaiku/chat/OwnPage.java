@@ -16,19 +16,19 @@ import java.util.regex.Pattern;
  * chat's own page: the browser says where it came from, in Sec-Fetch-Site when it sends that, else in Origin, else in Referer. And with
  * no token, every request must ask for the chat by this computer's own name. A program's call that names no page goes on as before.
  */
-final class OwnPage {
+public final class OwnPage {
     private OwnPage() { }
 
     /** What a form from another site is answered with. */
-    static final String FORM_REFUSED = "This form came from another site, so it was not carried out.";
+    public static final String FORM_REFUSED = "This form came from another site, so it was not carried out.";
     /** What a request under another name is answered with. */
-    static final String NAME_REFUSED = "This page was asked for under a name that is not this computer's, so it was not served. Open it at http://127.0.0.1 or http://localhost.";
+    public static final String NAME_REFUSED = "This page was asked for under a name that is not this computer's, so it was not served. Open it at http://127.0.0.1 or http://localhost.";
 
     private static final Pattern ORIGIN = Pattern.compile("([A-Za-z][A-Za-z0-9+.-]*)://([^/?#\\s]*)");
     private static final Set<String> THIS_COMPUTER = Set.of("localhost", "127.0.0.1", "[::1]");
 
     /** Whether a request may go on: anything but a POST, or a POST from the chat's own page, or a program's call that names no page. */
-    static boolean formAllowed(HttpExchange x) {
+    public static boolean formAllowed(HttpExchange x) {
         if (!"POST".equals(x.getRequestMethod())) return true;
         Headers h = x.getRequestHeaders();
         String site = h.getFirst("Sec-Fetch-Site");
@@ -55,7 +55,7 @@ final class OwnPage {
     }
 
     /** Whether the Host a request came with names this computer: localhost, 127.0.0.1 or [::1], with any port. */
-    static boolean thisComputer(String host) {
+    public static boolean thisComputer(String host) {
         if (host == null || host.isBlank()) return false;
         String h = host.strip().toLowerCase(Locale.ROOT);
         String name = h.startsWith("[") ? (h.indexOf(']') > 0 ? h.substring(0, h.indexOf(']') + 1) : h) : h.indexOf(':') >= 0 ? h.substring(0, h.indexOf(':')) : h;

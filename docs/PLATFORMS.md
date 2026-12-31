@@ -27,6 +27,19 @@ server, all runs the same day:
 The macOS run reached the model server through an ssh tunnel to `127.0.0.1`. The Debian package was
 installed and run on a second Linux machine before publishing.
 
+### Acceptance run for 0.5.0 (2026-12-31)
+
+34-check `scripts/verify-platform.sh` pass plus 0.5.0 feature checks (`skills`, `analyze --dry-run`, native headless Chromium `ui-audit`, `model serve models`, and piped `/skill`/`/agents` chat commands):
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 34 | 0 | 0 | a 27B on another machine on the LAN; plus `skills`, `analyze --dry-run`, `ui-audit` (desktop-light, desktop-dark, mobile-light), and live `model test --vision` probes |
+| macOS arm64 | 26 | 0 | 3 | bundled `macos-arm64` runtime tarball verified against `SHA256SUMS`; no drive (`http://127.0.0.1:9`, 3 model-dependent skips); plus `skills`, `analyze --dry-run`, and `model serve models` on local Metal `llama-swap` |
+| Windows 11 native | 12 | 0 | 0 | bundled `windows-x64` runtime tarball verified against `SHA256SUMS` (`jre/bin/java.exe`, `--version`, `doctor`, `skills`, `analyze --dry-run`, `model serve models`, `--remote` validation, `web --host 0.0.0.0` gates, piped `/status`/`/skill`/`/agents`/`/quit`, `ui-audit --help`) |
+| WSL2 | not re-run | | | |
+
+The Debian package (`codezaiku_0.5.0_all.deb`) installed, ran (`--version`, `skills`), and purged cleanly in a fresh `ubuntu:24.04` container; the `linux-x64` runtime tarball ran in a fresh `debian:bookworm-slim` container with no Java installed; `codezaiku model serve check` verified every pinned model row and build; `ops-knowledge/lint.py` passed (`77/77`); and `npm test` (`10/10`) passed against the built `dist/` release artifacts.
+
 ### Acceptance run for 0.4.1 (2026-12-28)
 
 34-check `scripts/verify-platform.sh` pass plus live conversational model control (`inspect_models`, `/effort`, live `web_search` built-in fallback, mid-turn `switch_model` handoff), `codezaiku model serve models`, `/web` toggle, and Web UI `/chat/secret` checks:

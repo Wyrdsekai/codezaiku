@@ -93,4 +93,32 @@ class DeliverablesTest {
         assertTrue(d.missing().isEmpty());
         assertFalse(Deliverables.none().pinned().contains("FILES"));
     }
+
+    @Test
+    void referenceSpecsSkipProseDeliverablesAndExitZeroChecksNeverLatchEarlyHandOver(@TempDir Path root) {
+        String milestoneGoal = """
+                # Milestone M2 (2/9): Auth and security foundation
+
+                Legacy notes mention `boot.js`, `public/index.html`, and `config-captain.json`.
+                """;
+        assertTrue(Deliverables.isReferenceSpecification(milestoneGoal));
+        String wrappedGoal = "MODE: MODIFY\n\nTASK:\n" + milestoneGoal;
+        assertTrue(Deliverables.isReferenceSpecification(wrappedGoal));
+        assertTrue(Deliverables.of(wrappedGoal, root).isEmpty());
+        assertTrue(Deliverables.of(milestoneGoal, root).isEmpty());
+
+        String longRfc = "# Architecture RFC\n" + "Background context referencing `legacy.js` and `nginx.conf`. ".repeat(200);
+        assertTrue(Deliverables.isReferenceSpecification(longRfc), "Long RFC without ## Deliverables skips prose filename extraction");
+        assertTrue(Deliverables.of(longRfc, root).isEmpty());
+
+        String longWithDeliverables = longRfc + "\n\n## Deliverables\n- `app.py`\n";
+        assertFalse(Deliverables.isReferenceSpecification(longWithDeliverables), "Explicit ## Deliverables heading preserves tracking");
+
+        DoneCheck exitZero = DoneCheck.given("npm run typecheck && npm test");
+        DoneCheck metric = DoneCheck.parse("DONE CHECK:\nrun: sh score.sh\npass: score >= 3\n");
+        assertFalse(FamiliarLoop.shouldAutoHandOver(exitZero),
+                "Any plain exit-0 test suite must not latch hand-over mid-run (pre-existing passing tests do not prove feature completion)");
+        assertTrue(FamiliarLoop.shouldAutoHandOver(metric),
+                "Numeric threshold check still latches hand-over once its bound holds");
+    }
 }

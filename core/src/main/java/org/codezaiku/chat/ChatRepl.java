@@ -11,7 +11,11 @@ import org.codezaiku.exec.RulePaths;
 import org.codezaiku.exec.ProgramOutput;
 import org.codezaiku.exec.Sandbox;
 import org.codezaiku.redact.Redactor;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
+import java.io.StringReader;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -66,6 +70,12 @@ import org.codezaiku.Config;
 import org.codezaiku.AtEnd;
 import org.codezaiku.FamiliarMain;
 import org.codezaiku.ModelServer;
+import org.codezaiku.analyze.AnalysisAwareness;
+import org.codezaiku.analyze.AnalysisSearch;
+import org.codezaiku.analyze.AnalyzeCli;
+import org.codezaiku.tools.AnalyzeRepoTool;
+import org.codezaiku.tools.ImpactOfTool;
+import org.codezaiku.tools.QueryRepoMapTool;
 import org.codezaiku.ResearchZoshoInstall;
 import org.codezaiku.AutoUpdate;
 import org.codezaiku.InstallCount;
@@ -73,10 +83,17 @@ import org.codezaiku.Notice;
 import org.codezaiku.SelfUpdate;
 import org.codezaiku.mcp.McpClient;
 import org.codezaiku.research.LibraryBridge;
+import org.codezaiku.skills.Skill;
+import org.codezaiku.skills.SkillRegistry;
+import org.codezaiku.subagent.SubagentRunner;
+import org.codezaiku.subagent.SubagentTool;
+import org.codezaiku.subagent.WorktreePool;
 import org.codezaiku.tools.DelegateTool;
 import org.codezaiku.tools.McpBridgeTool;
+import org.codezaiku.tools.ReadImageTool;
 import org.codezaiku.tools.RememberTool;
 import org.codezaiku.tools.RunBackgroundTool;
+import org.codezaiku.tools.UiInspectTool;
 import org.codezaiku.tools.WebFetchTool;
 import org.codezaiku.tools.WebSearchTool;
 import org.codezaiku.verify.ProjectTests;
@@ -131,6 +148,10 @@ public final class ChatRepl {
     private final AtomicInteger modelsRevision = new AtomicInteger();
     /** Unified model controller shared by chat tools and /model / /effort slash commands. */
     private final ChatModelControl modelControl;
+    /** Subagent runner (explore, research, isolated git worktree workers, and specialist skills). */
+    private final SubagentRunner subagents = new SubagentRunner();
+    /** Optional specialist skill pinned into this chat session via {@code /skill <name>}. */
+    private volatile String activeSkill;
     /** Persistent wire-level conversation state carried across turns and saved to {@code .messages.jsonl}. */
     private volatile FamiliarLoop.Carried conversationState;
     /** Extra local directories explicitly added via {@code --add-dir} or {@code /add-dir}. */
@@ -173,6 +194,19 @@ public final class ChatRepl {
 
     /** Start with session full-access mode enabled (honoured only when {@link #allowFullAccess} permits it). */
     public ChatRepl fullAccess(boolean on) { this.fullAccess = on; return this; }
+
+    /** Pin a specialist skill (e.g. {@code ui-designer}) for this chat session. */
+    public ChatRepl skill(String name) {
+        if (name == null || name.isBlank()) this.activeSkill = null;
+        else this.activeSkill = Skill.normalizeName(name);
+        return this;
+    }
+
+    /** The session's subagent runner (for WebChat inspection and merge/discard actions). */
+    public SubagentRunner subagents() { return subagents; }
+
+    /** The currently active specialist skill name, or null. */
+    public String activeSkill() { return activeSkill; }
 
     /** Whether {@code /full-access} is permitted in this session (false by default on network-bound web chats). */
     public ChatRepl allowFullAccess(boolean allow) { this.allowFullAccess = allow; return this; }
@@ -1422,6 +1456,10 @@ public final class ChatRepl {
                 io.println("    /model [name|url|provider id]    show or switch models/servers; also: effort, local, save, default");
                 io.println("    /effort [default|off|on|low|medium|high]  show or set session reasoning effort");
                 io.println("    /web [on|off|status|auto]        show or toggle chat web search & page fetch");
+                io.println("    /analyze [static|quick|standard|deep|focus <topic>|catch-up|status|diff|ask <q>|lens|products|stitch]");
+                io.println("                                     build, update, or query this repo's persistent architectural map");
+                io.println("    /skill [list|<name>|show <name>|off]  list, inspect, or activate a specialist skill (e.g. ui-designer)");
+                io.println("    /agents [list|show <id>|merge <id>|discard <id>]  inspect, merge, or discard subagent worktree runs");
                 io.println("    (you can also ask in chat to inspect, switch, load local, configure, or consult another model)");
                 io.println("  SESSIONS");
                 io.println("    /note [fact] · /unnote <fact>    pin a fact into the context — no model turn needed");
@@ -2040,6 +2078,9 @@ public final class ChatRepl {
                     io.println("  usage: /web [on|off|status|auto]");
                 }
             }
+            case "/analyze" -> handleAnalyzeSlash(arg);
+            case "/skill", "/skills" -> handleSkillSlash(io, arg);
+            case "/agents", "/agent" -> handleAgentsSlash(io, arg);
             case "/model" -> {
                 if (arg.isEmpty()) {
                     io.println("  drive " + driveUrl + "  model " + model
@@ -2380,12 +2421,26 @@ public final class ChatRepl {
         tools.add(new InspectModelsTool(modelControl))
              .add(new SwitchModelTool(modelControl))
              .add(new ConsultModelTool(modelControl));
+        // Progressive-disclosure architectural awareness tools ($0 read-only queries + preflight-gated analyze_repo).
+        tools.add(new QueryRepoMapTool(root))
+             .add(new ImpactOfTool(root))
+             .add(new AnalyzeRepoTool(root, () -> budget));
         // Web joins CHAT's registries only — coding/run verbs keep their measured tool set.
         // Enabled when any search backend key, SearXNG, built-in fallback, or /web on is active;
         // cleanly disabled by CODEZAIKU_CHAT_WEB=off or /web off.
         if (webEnabled()) {
             tools.add(new WebSearchTool().focus(text))
                  .add(new WebFetchTool().focus(text));
+        }
+        if (SubagentRunner.enabledForModel(driveUrl, model)) {
+            tools.add(new SubagentTool(subagents, tasks, root, driveUrl, model, budget,
+                    consent.mode() == ChatConsent.Mode.PLAN));
+        }
+        tools.add(new ReadImageTool(scope));
+        if (SubagentRunner.enabledForModel(driveUrl, model)
+                || "ui-designer".equalsIgnoreCase(activeSkill)
+                || "ui-critic".equalsIgnoreCase(activeSkill)) {
+            tools.add(new UiInspectTool(root));
         }
         if (consent.mode() != ChatConsent.Mode.PLAN) {
             tools.add(new RememberTool(memory));
@@ -2449,6 +2504,18 @@ public final class ChatRepl {
         if (sessionEffort != null && !sessionEffort.isBlank()) standing.append(" · effort=").append(sessionEffort);
         standing.append(" · web=").append(webEnabled() ? "on" : "off")
                 .append(" — when the user asks to list, switch, load locally, configure, save, or consult models, use inspect_models, switch_model, or consult_model.]\n\n");
+        String analysisCard = AnalysisAwareness.promptCard(root);
+        if (!analysisCard.isEmpty()) standing.append(analysisCard).append('\n');
+        String pinnedSkill = activeSkill;
+        if (pinnedSkill != null && !pinnedSkill.isBlank()) {
+            SkillRegistry.find(root, pinnedSkill).ifPresent(s -> standing.append(s.toPromptBlock()).append('\n'));
+        }
+        List<Skill> availableSkills = SkillRegistry.list(root);
+        if (!availableSkills.isEmpty() && SubagentRunner.enabledForModel(driveUrl, model)) {
+            standing.append("[subagent & specialist skills available: ")
+                    .append(String.join(", ", availableSkills.stream().map(Skill::name).toList()))
+                    .append(" — use the `subagent` tool with mode='explore'|'research'|'worker' and optional skill='<name>' to offload parallel exploration, UI design, or isolated worktree edits.]\n\n");
+        }
         if (!mapBlock.isEmpty()) standing.append(mapBlock).append('\n');
         if (approvedPlan != null && !approvedPlan.isEmpty()) {
             standing.append("[THE PLAN THE PERSON APPROVED — do exactly this; anything not in it, such as installing a package or starting a server, asks first]\n")
@@ -3048,9 +3115,9 @@ public final class ChatRepl {
                 } else if ("shell".equals(tool) && !ChatConsent.inspectsForJournal(args)) {
                     journal.beginStep(ChatConsent.describe(tool, args));
                     journal.preShell();
-                } else if ("delegate".equals(tool)) {
+                } else if ("delegate".equals(tool) || ("subagent".equals(tool) && ChatConsent.subagentMutates(args))) {
                     journal.beginStep(ChatConsent.describe(tool, args));
-                    journal.notCovered();   // the sub-loop mutates after this turn ends
+                    journal.notCovered();   // the sub-loop mutates outside turn-level file pre-images
                 } else if ("run_background".equals(tool)) {
                     // A background process mutates AFTER the turn ends; no pre-image can cover
                     // that. The step exists so the range says PARTIAL instead of lying.
@@ -3179,6 +3246,230 @@ public final class ChatRepl {
             String line = (i < 0 ? s : s.substring(0, i)).strip();
             return line.length() > 160 ? line.substring(0, 157) + "..." : line;
         }
+    }
+
+    /** Handles {@code /analyze [status|static|quick|standard|deep|focus <topic>|catch-up|diff|ask <q>|lens [slug]]}. */
+    private void handleAnalyzeSlash(String arg) {
+        String trimmed = arg == null ? "" : arg.strip();
+        String[] parts = trimmed.isEmpty() ? new String[]{"status"} : trimmed.split("\\s+", 2);
+        String sub = parts[0].toLowerCase(Locale.ROOT);
+        String rest = parts.length > 1 ? parts[1].strip() : "";
+
+        ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        PrintStream psOut = new PrintStream(outBuf, true, StandardCharsets.UTF_8);
+        PrintStream psErr = new PrintStream(errBuf, true, StandardCharsets.UTF_8);
+        BufferedReader emptyIn = new BufferedReader(new StringReader(""));
+
+        List<String> argv = new ArrayList<>();
+        boolean needsConfirm = false;
+        switch (sub) {
+            case "status", "diff", "lens", "lenses" -> {
+                argv.add(sub);
+                argv.add(root.toString());
+                if (!rest.isEmpty()) argv.add(rest);
+            }
+            case "ask", "query" -> {
+                if (rest.isEmpty()) { io.println("  usage: /analyze ask <question>"); return; }
+                argv.add("ask");
+                argv.add(root.toString());
+                argv.add(rest);
+            }
+            case "static" -> {
+                argv.add(root.toString());
+                argv.add("--depth");
+                argv.add("static");
+                argv.add("--yes");
+            }
+            case "quick", "standard", "deep" -> {
+                argv.add(root.toString());
+                argv.add("--depth");
+                argv.add(sub);
+                if (!rest.isEmpty()) argv.addAll(splitQuotedArgs(rest));
+                needsConfirm = true;
+            }
+            case "focus" -> {
+                if (rest.isEmpty()) { io.println("  usage: /analyze focus <preset or question>"); return; }
+                argv.add(root.toString());
+                argv.add("--focus");
+                argv.add(rest);
+                needsConfirm = true;
+            }
+            case "catch-up", "catchup" -> {
+                argv.add(root.toString());
+                argv.add("--catch-up");
+                if (rest.isEmpty()) {
+                    argv.add("--depth");
+                    argv.add("static");
+                    argv.add("--yes");
+                } else {
+                    argv.addAll(splitQuotedArgs(rest));
+                    needsConfirm = true;
+                }
+            }
+            case "products", "product", "topology" -> {
+                argv.add("products");
+                if (!rest.isEmpty()) argv.addAll(splitQuotedArgs(rest));
+            }
+            case "stitch" -> {
+                argv.add("stitch");
+                if (!rest.isEmpty()) argv.addAll(splitQuotedArgs(rest));
+            }
+            default -> {
+                io.println("  usage: /analyze [status | static | quick | standard | deep | focus <topic> | catch-up | diff | ask <q> | lens [slug] | products | stitch <repos...>]");
+                return;
+            }
+        }
+
+        if (needsConfirm) {
+            List<String> previewArgs = new ArrayList<>(argv);
+            previewArgs.add("--dry-run");
+            int previewCode = AnalyzeCli.run(previewArgs.toArray(new String[0]), emptyIn, psOut, psErr, false, null, budget);
+            String preview = outBuf.toString(StandardCharsets.UTF_8).strip();
+            String prevErr = errBuf.toString(StandardCharsets.UTF_8).strip();
+            if (previewCode != 0) {
+                io.println("  ! preflight failed: " + (prevErr.isEmpty() ? preview : prevErr));
+                return;
+            }
+            if (!preview.isEmpty()) {
+                for (String line : preview.split("\\R")) io.println("  " + line);
+            }
+            String ans = io.readLine("  Proceed with analysis? [y/N] > ");
+            if (ans == null || (!ans.strip().equalsIgnoreCase("y") && !ans.strip().equalsIgnoreCase("yes"))) {
+                io.println("  cancelled ($0 spent).");
+                return;
+            }
+            outBuf.reset();
+            errBuf.reset();
+            argv.add("--yes");
+        }
+
+        int code = AnalyzeCli.run(argv.toArray(new String[0]), emptyIn, psOut, psErr, false, null, budget);
+        String outStr = outBuf.toString(StandardCharsets.UTF_8).strip();
+        String errStr = errBuf.toString(StandardCharsets.UTF_8).strip();
+        if (!outStr.isEmpty()) {
+            for (String line : outStr.split("\\R")) io.println("  " + line);
+        }
+        if (code != 0 && !errStr.isEmpty()) {
+            for (String line : errStr.split("\\R")) io.println("  ! " + line);
+        }
+    }
+
+    private void handleSkillSlash(ChatIo io, String arg) {
+        String trimmed = arg == null ? "" : arg.strip();
+        if (trimmed.isEmpty() || trimmed.equalsIgnoreCase("list")) {
+            List<Skill> all = SkillRegistry.list(root);
+            if (all.isEmpty()) {
+                io.println("  no skills available");
+                return;
+            }
+            io.println("  available skills (active: " + (activeSkill == null ? "none" : activeSkill) + "):");
+            for (Skill s : all) {
+                String mark = s.name().equals(activeSkill) ? "* " : "  ";
+                io.println("  " + mark + s.summaryLine());
+            }
+            io.println("  use: /skill <name> · /skill show <name> · /skill off");
+            return;
+        }
+        String[] parts = trimmed.split("\\s+", 2);
+        String sub = parts[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("off") || sub.equals("clear") || sub.equals("none")) {
+            activeSkill = null;
+            io.println("  active skill cleared");
+            return;
+        }
+        if (sub.equals("show") && parts.length > 1) {
+            var found = SkillRegistry.find(root, parts[1]);
+            if (found.isEmpty()) {
+                io.println("  unknown skill: " + parts[1]);
+                return;
+            }
+            Skill s = found.get();
+            io.println("  " + s.summaryLine());
+            io.println("  source: " + s.location());
+            for (String line : s.body().split("\\R")) io.println("    " + line);
+            return;
+        }
+        var found = SkillRegistry.find(root, trimmed);
+        if (found.isEmpty()) {
+            io.println("  unknown skill '" + trimmed + "'. Available: "
+                    + String.join(", ", SkillRegistry.list(root).stream().map(Skill::name).toList()));
+            return;
+        }
+        activeSkill = found.get().name();
+        io.println("  active skill: " + activeSkill + " (" + found.get().description() + ")");
+    }
+
+    private void handleAgentsSlash(ChatIo io, String arg) {
+        String trimmed = arg == null ? "" : arg.strip();
+        if (trimmed.isEmpty() || trimmed.equalsIgnoreCase("list")) {
+            List<SubagentRunner.AgentRecord> all = subagents.listRecords();
+            if (all.isEmpty()) {
+                io.println("  no subagents have run in this session");
+                io.println("  tip: ask in chat to delegate parallel exploration, isolated worktree edits, or a ui-designer / verifier subagent");
+                return;
+            }
+            for (SubagentRunner.AgentRecord rec : all) {
+                String branchInfo = (rec.result() != null && rec.result().branch() != null)
+                        ? "  branch=" + rec.result().branch() + " (" + rec.result().changedFiles().size() + " files)"
+                        : "";
+                String skillInfo = rec.skill() != null && !rec.skill().isBlank() ? "  skill=" + rec.skill() : "";
+                String turnsInfo = rec.result() != null ? "  " + rec.result().turns() + "t" : "";
+                io.println("  " + rec.id() + " [" + rec.status() + "] " + rec.mode().id()
+                        + skillInfo + "  model=" + rec.model() + turnsInfo + branchInfo + "  — " + rec.label());
+            }
+            io.println("  commands: /agents show <id> · /agents merge <id> · /agents discard <id>");
+            return;
+        }
+        String[] parts = trimmed.split("\\s+", 2);
+        String sub = parts[0].toLowerCase(Locale.ROOT);
+        String id = parts.length > 1 ? parts[1].strip() : "";
+        if (id.isEmpty()) {
+            io.println("  usage: /agents [list | show <id> | merge <id> | discard <id>]");
+            return;
+        }
+        switch (sub) {
+            case "show" -> {
+                var found = subagents.findRecord(id);
+                if (found.isEmpty()) { io.println("  no subagent found: " + id); return; }
+                SubagentRunner.AgentRecord rec = found.get();
+                if (rec.result() != null) {
+                    for (String line : rec.result().digest().split("\\R")) io.println("  " + line);
+                } else {
+                    io.println("  " + rec.id() + " is currently " + rec.status());
+                }
+            }
+            case "merge" -> {
+                WorktreePool.MergeResult mr = subagents.mergeAgent(root, id);
+                io.println((mr.ok() ? "  merged " + id + (mr.fastForward() ? " (fast-forward)" : "") + ": " : "  ! ") + mr.message());
+            }
+            case "discard" -> {
+                boolean removed = subagents.discardAgent(root, id);
+                io.println(removed ? "  discarded worktree and branch for " + id : "  no active worktree found for " + id);
+            }
+            default -> io.println("  usage: /agents [list | show <id> | merge <id> | discard <id>]");
+        }
+    }
+
+    private static List<String> splitQuotedArgs(String raw) {
+        List<String> out = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        char quote = 0;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+                else cur.append(c);
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (Character.isWhitespace(c)) {
+                if (!cur.isEmpty()) { out.add(cur.toString()); cur.setLength(0); }
+            } else {
+                cur.append(c);
+            }
+        }
+        if (!cur.isEmpty()) out.add(cur.toString());
+        return out;
     }
 
 }

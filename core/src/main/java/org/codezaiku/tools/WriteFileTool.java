@@ -1,6 +1,7 @@
 package org.codezaiku.tools;
 
 import org.codezaiku.exec.Descent;
+import org.codezaiku.exec.Sandbox;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -23,10 +24,11 @@ public final class WriteFileTool implements Tool {
     // llama.cpp's tool-call parser CRASHES on a large/complex content arg — and the threshold is much
     // lower than the old 13KB assumption: battery42 saw a ~5KB sample.mbox write (heavily escaped, lots of
     // \n + quotes) fail to parse at column ~4760 (drive HTTP 500), repeatedly, burning the run. The crash
-    // is at the SERVER, before this tool even runs, so this cap is a PROACTIVE guard (the drive-500 nudge
-    // in FamiliarLoop handles the calls that crash outright): keep writes small enough that the model never
-    // approaches the parser's limit, forcing skeleton-then-patch / chunked-append for big files.
-    private static final int CAP = 4_000;
+    // is at the SERVER, before this tool even runs, so this cap is a PROACTIVE guard for local models.
+    // Hosted APIs (OpenRouter, Anthropic, OpenAI, Bedrock) do not run llama.cpp's tool parser and can write
+    // complete modules in a single turn without burning 10x extra turns on chunked edits.
+    static final int LOCAL_CAP = 4_000;
+    static final int HOSTED_CAP = 64_000;
     private final PathScope scope;
 
     public WriteFileTool(PathScope scope) {
@@ -61,12 +63,13 @@ public final class WriteFileTool implements Tool {
         if (!from.isEmpty()) return copy(rel, from);
         if (!args.has("content")) return "ERROR: nothing to write. Give the file's text as `content`, or the path of an existing file of the project as `copy_from`.";
         String content = args.path("content").asText();
-        if (content.length() > CAP) {
-            return "ERROR: content too large (" + content.length() + " chars > " + CAP + ") — one big write "
+        int cap = Sandbox.isHosted(scope.root()) ? HOSTED_CAP : LOCAL_CAP;
+        if (content.length() > cap) {
+            return "ERROR: content too large (" + content.length() + " chars > " + cap + ") — one big write "
                     + "overflows the tool-call parser and fails. Write this file in SMALL PIECES: a short "
                     + "write_file to create it, then ADD the rest with several small edit_file calls; for a "
                     + "data file (e.g. a .mbox fixture) append in chunks via shell (`cat >> " + rel
-                    + " <<'EOF' … EOF`). Keep each piece under " + CAP + " chars.";
+                    + " <<'EOF' … EOF`). Keep each piece under " + cap + " chars.";
         }
         if (ContainerExec.active()) {                       // container-exec mode (env-gated); off by default
             ContainerExec.write(rel, content);

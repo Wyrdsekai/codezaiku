@@ -57,6 +57,10 @@ class ProcessStartsTest {
                 "tar for an update of this program, found where no job writes, and the new version's own launcher in the install folder, started once before the install names it");
         outside("org.codezaiku.Setup", 1,
                 "registering CodeZaiku with another program the person has (claude, codex and the like) at setup, found where no job writes");
+        outside("org.codezaiku.analyze.AnalyzeGit", 1,
+                "read-only git metadata/log/blame/diff/status and safe remote clone into ~/.codezaiku/analysis/clones with core.hooksPath=/dev/null, core.symlinks=false, protocol.file.allow=never, and GIT_TERMINAL_PROMPT=0; git found where no job writes");
+        outside("org.codezaiku.analyze.SpecBuildRunner", 1,
+                "this program's own Java (its full path) launching isolated `codezaiku run --output-format json` subprocesses per milestone in `codezaiku analyze build`");
         outside("org.codezaiku.chat.ChatRepl", 2,
                 "git config on the committer's file in ~/.codezaiku/sandbox and the person's global name and email: git found where no job writes, nothing of a project's read");
         outside("org.codezaiku.drive.aws.AwsCredentials", 1,
@@ -85,10 +89,14 @@ class ProcessStartsTest {
                 "this program's own Java (its full path) for a job of the MCP server, under setsid or perl found where no job writes");
         outside("org.codezaiku.ops.Procs", 1,
                 "ops: a host's program (ssh, docker, systemctl and the like), found where no job writes; ops' own commands run outside the sandbox by design, behind its guards");
+        outside("org.codezaiku.subagent.WorktreePool", 1,
+                "git worktree/status/diff/merge/branch on isolated ~/.codezaiku/worktrees checkouts with GitFolders.SAFE (core.hooksPath=/dev/null, no fsmonitor, no prompts); git found where no job writes");
         outside("org.codezaiku.tools.ContainerExec", 1,
                 "docker exec into the container the person configured (container mode), docker found where no job writes");
         outside("org.codezaiku.tools.ShellTool", 1,
                 "docker exec into the container the person configured (container mode), docker found where no job writes");
+        outside("org.codezaiku.ui.BrowserAudit", 1,
+                "headless Chromium/Chrome/Edge over loopback DevTools Protocol with isolated temp profile and localhost-only host-resolver rules for agent calls; browser found where no job writes");
         outside("org.codezaiku.verify.BootCheck", 1,
                 "ss to see who listens on the boot's port and fuser to free it, found where no job writes, no shell between");
     }

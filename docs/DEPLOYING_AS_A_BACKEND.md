@@ -1043,7 +1043,7 @@ nothing is gated at all.
 codezaiku mcp
 ```
 
-A stdio MCP server (JSON-RPC 2.0) exposing every surface — coding, ops, security, research, review — as
+A stdio MCP server (JSON-RPC 2.0) exposing every surface — coding, analyze, ops, security, research, review — as
 tools. Use this when you want more than coding. Configure it in your host as a stdio MCP service with
 command `codezaiku` and args `["mcp"]`.
 
@@ -1139,6 +1139,21 @@ turns that off.
 The research library, ResearchZosho, is a separate program with its own MCP server, and that one
 does belong at user scope — every session should be able to ask the shelves. Its setup registers it
 (`codezaiku install researchzosho`, or `researchzosho setup`); see researchzosho.org.
+
+### Codebase analysis over MCP (`analyze`, `analyze_products`, `query_repo_map`, `impact_of`)
+
+Four MCP tools cover codebase mapping end to end:
+
+- **`analyze`** runs `codezaiku analyze` on one or more local repositories or remote git URLs. It defaults to
+  `depth: "static"` (`$0` deterministic scan + graph/git hotspot analytics + saved map). Pass `preflightOnly: true`
+  to preview file counts, shard routing, and cost/time ranges at `$0`. LLM-backed runs (`depth` in
+  `quick|standard|deep` or `focus` lenses) require `approveSpend: true` (and accept `maxUsd`); without it, the
+  tool returns the `$0` preflight estimate without spending tokens. Pass `async: true` for long LLM reads and
+  poll `job_status`.
+- **`analyze_products`** inspects and manages `$0` cross-repo product topology across all analyzed repos:
+  `action: "list"` (default), `"stitch"` (combine member repos into a unified product snapshot at `$0`),
+  `"link"`, `"unlink"`, or `"ignore-missing"`.
+- **`query_repo_map`** and **`impact_of`** query any saved snapshot instantaneously at `$0` (read-only).
 
 ---
 

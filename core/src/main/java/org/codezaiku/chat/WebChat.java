@@ -6,9 +6,14 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.codezaiku.Notice;
+import org.codezaiku.analyze.WebAnalyze;
 import org.codezaiku.drive.Ceiling;
 import org.codezaiku.drive.DriveClient;
 import org.codezaiku.drive.SavedModels;
+import org.codezaiku.skills.Skill;
+import org.codezaiku.skills.SkillRegistry;
+import org.codezaiku.subagent.SubagentRunner;
+import org.codezaiku.subagent.WorktreePool;
 import org.codezaiku.tools.Fetch;
 
 import java.io.IOException;
@@ -71,6 +76,10 @@ public final class WebChat {
     private volatile boolean allowFullAccess = true;
     private volatile boolean allowRemote = true;
     private final List<String> initialRemotes = new ArrayList<>();
+    private final WebAnalyze webAnalyze = new WebAnalyze(
+            this::handoffFromAnalyze,
+            () -> projects().stream().map(l -> l.root).toList(),
+            () -> maxUsd > 0 ? maxUsd : null);
 
     /** {@code registry}: the file the project list is kept in (null keeps it in memory only). */
     public WebChat(List<Path> projects, String driveUrl, String model, SavedModels.Entry entry, ChatConsent.Mode mode, int maxTurns, Path registry) throws IOException {
@@ -156,6 +165,15 @@ public final class WebChat {
         Loop l = new Loop(id, r); loops.put(id, l);
         if (persist) save();
         return l;
+    }
+
+    /** Adds/finds the chat loop for {@code projectRoot}, carries an analysis context note into it, and returns its chat URL. */
+    private String handoffFromAnalyze(Path projectRoot, String message) throws IOException {
+        Loop l = add(projectRoot, true);
+        loop(l.id);
+        String clean = message.replaceAll("[\\r\\n]+", " ").strip();
+        l.io.say("/carry " + clean);
+        return "/chat?project=" + enc(l.id);
     }
 
     /** A project taken off the list; its chat, if running, ends with the server. */
@@ -247,7 +265,8 @@ public final class WebChat {
             if (token == null && !OwnPage.thisComputer(x.getRequestHeaders().getFirst("Host"))) { send(x, 403, "text/plain; charset=utf-8", OwnPage.NAME_REFUSED); return; }
             if (!OwnPage.formAllowed(x)) { send(x, 403, "text/plain; charset=utf-8", OwnPage.FORM_REFUSED); return; }
             Map<String, String> q = query(x.getRequestURI().getRawQuery());
-            Map<String, String> form = "POST".equals(method) ? query(new String(x.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)) : Map.of();
+            boolean isAnalyzePath = path.equals("/analyze") || path.startsWith("/analyze/");
+            Map<String, String> form = ("POST".equals(method) && !isAnalyzePath) ? query(new String(x.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)) : Map.of();
             if (path.equals("/login")) {   // the owner's token, or a named person's password; the browser keeps a session for a month
                 if ("POST".equals(method)) {
                     String given = form.getOrDefault("token", "").strip(), name = form.getOrDefault("name", "").strip();
@@ -266,16 +285,18 @@ public final class WebChat {
             if (path.startsWith("/static/")) { sendScript(x, path.substring("/static/".length())); return; }
             WebAccounts.Person me = path.equals("/health") ? new WebAccounts.Person("", "") : who(x);
             if (me == null) {
-                if (path.startsWith("/chat/") && !path.equals("/chat") || path.equals("/projects") || path.equals("/models")) send(x, 401, "application/json", "{\"error\":\"sign in first\"}");
+                if (path.startsWith("/chat/") && !path.equals("/chat") || path.equals("/projects") || path.equals("/models")
+                        || path.startsWith("/analyze/")) send(x, 401, "application/json", "{\"error\":\"sign in first\"}");
                 else redirect(x, "/login");
                 return;
             }
             boolean acts = me.owner();
             if (!acts && "POST".equals(method)) {   // a viewer watches
-                if (path.startsWith("/chat/")) send(x, 403, "application/json", "{\"error\":\"you are watching; an owner can type\"}");
+                if (path.startsWith("/chat/") || path.startsWith("/analyze/")) send(x, 403, "application/json", "{\"error\":\"you are watching; an owner can type\"}");
                 else send(x, 403, "text/html; charset=utf-8", head("CodeZaiku") + "<main><header><b>Not yours to do</b></header><div class=\"home\"><p>You are signed in as a viewer: you can read every page and watch the chats, and an owner can type, answer and change the projects. <a href=\"/\">Back</a></p></div></main></body></html>");
                 return;
             }
+            if (isAnalyzePath && webAnalyze.handle(x, path, method)) return;
             if (path.equals("/people") || path.startsWith("/people/")) {   // the owner names people
                 if (accounts == null || token == null) { send(x, 200, "text/html; charset=utf-8", head("People · CodeZaiku") + band(me, "/people") + side(null, me) + "<main><header><b>People</b></header><div class=\"home\"><p>This chat is on this machine only, with no token, so whoever reaches it is you. Start it with <code>--host 0.0.0.0</code> or <code>--token</code> to name other people.</p></div></main>" + script("shell") + "</body></html>"); return; }
                 if (path.equals("/people/add") && "POST".equals(method)) {
@@ -319,6 +340,56 @@ public final class WebChat {
                     redirect(x, l == null ? "/" : "/chat?project=" + enc(l.id));
                 }
                 case "/chat/stop" -> { Loop l = loops.get(form.getOrDefault("project", "")); send(x, 200, "application/json", "{\"stopped\":" + (l != null && l.io.stop()) + "}"); }
+                case "/chat/skills" -> {
+                    Loop l = loops.get(q.getOrDefault("project", ""));
+                    Path pRoot = l != null ? l.root : null;
+                    ObjectNode res = M.createObjectNode();
+                    res.put("active", l != null && l.repl != null && l.repl.activeSkill() != null ? l.repl.activeSkill() : "");
+                    ArrayNode arr = res.putArray("skills");
+                    for (Skill s : SkillRegistry.list(pRoot)) {
+                        ObjectNode sn = arr.addObject();
+                        sn.put("name", s.name()).put("description", s.description())
+                                .put("mode", s.defaultMode()).put("source", s.source().name().toLowerCase(Locale.ROOT));
+                    }
+                    send(x, 200, "application/json", res.toString());
+                }
+                case "/chat/agents" -> {
+                    Loop l = loops.get(q.getOrDefault("project", ""));
+                    ObjectNode res = M.createObjectNode();
+                    ArrayNode arr = res.putArray("agents");
+                    if (l != null && l.repl != null) {
+                        for (SubagentRunner.AgentRecord rec : l.repl.subagents().listRecords()) {
+                            ObjectNode an = arr.addObject();
+                            an.put("id", rec.id()).put("label", rec.label()).put("mode", rec.mode().id())
+                                    .put("status", rec.status()).put("model", rec.model() == null ? "" : rec.model());
+                            if (rec.skill() != null) an.put("skill", rec.skill());
+                            if (rec.result() != null) {
+                                an.put("ok", rec.result().ok()).put("turns", rec.result().turns())
+                                        .put("costUsd", rec.result().costUsd())
+                                        .put("summary", rec.result().summary());
+                                if (rec.result().branch() != null) an.put("branch", rec.result().branch());
+                                ArrayNode cf = an.putArray("changedFiles");
+                                for (String f : rec.result().changedFiles()) cf.add(f);
+                            }
+                        }
+                    }
+                    send(x, 200, "application/json", res.toString());
+                }
+                case "/chat/agents/merge" -> {
+                    if (!"POST".equals(method)) { send(x, 405, "application/json", "{\"error\":\"POST required\"}"); break; }
+                    Loop l = loops.get(form.getOrDefault("project", ""));
+                    if (l == null || l.repl == null) { send(x, 404, "application/json", "{\"error\":\"no such project\"}"); break; }
+                    WorktreePool.MergeResult mr = l.repl.subagents().mergeAgent(l.root, form.getOrDefault("id", ""));
+                    ObjectNode res = M.createObjectNode().put("ok", mr.ok()).put("fastForward", mr.fastForward()).put("message", mr.message());
+                    send(x, mr.ok() ? 200 : 409, "application/json", res.toString());
+                }
+                case "/chat/agents/discard" -> {
+                    if (!"POST".equals(method)) { send(x, 405, "application/json", "{\"error\":\"POST required\"}"); break; }
+                    Loop l = loops.get(form.getOrDefault("project", ""));
+                    if (l == null || l.repl == null) { send(x, 404, "application/json", "{\"error\":\"no such project\"}"); break; }
+                    boolean ok = l.repl.subagents().discardAgent(l.root, form.getOrDefault("id", ""));
+                    send(x, ok ? 200 : 404, "application/json", "{\"ok\":" + ok + "}");
+                }
                 case "/chat/switch" -> {   // to another project, carrying where the person was
                     Loop from = loops.get(form.getOrDefault("from", "")), to = loop(form.getOrDefault("to", ""));
                     if (to == null) { redirect(x, "/"); break; }
@@ -379,6 +450,8 @@ public final class WebChat {
             o.putNull("budget");
         }
         o.put("streaming", r != null ? r.streamingEnabled() : true);
+        if (r != null && r.activeSkill() != null) o.put("activeSkill", r.activeSkill()); else o.putNull("activeSkill");
+        o.put("agentsCount", r != null ? r.subagents().listRecords().size() : 0);
         return o.toString();
     }
 
@@ -460,6 +533,9 @@ public final class WebChat {
                 b.append("</div>");
             }
         }
+        b.append("<div class=\"nav-group\"><b>Explore</b><a href=\"/analyze")
+         .append(here != null ? "?project=" + enc(here.root.toString()) : "")
+         .append("\" title=\"visual Product Map, hotspots, and Focus Lenses\"><span class=\"dot\"></span>Map / Analysis</a></div>");
         b.append("<div class=\"nav-group\"><b>Look</b><button class=\"lnk\" id=\"theme\"><span class=\"dot\"></span><span id=\"theme-label\">light</span></button></div>");
         if (token != null) {
             b.append("<div class=\"nav-group\"><b>You</b><div class=\"row small\">").append(esc(me.name())).append(" · ").append(esc(me.role())).append("</div>");

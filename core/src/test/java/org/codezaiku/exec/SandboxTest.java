@@ -385,6 +385,45 @@ class SandboxTest {
     }
 
     @Test
+    void underLandlockOwnProcAllowsSelfStatInChildWhileHidingHostProcessesAndInitEnv() throws Exception {
+        String python = landlock();
+        assumeTrue(Sandbox.probe().netns(), "skipped: no user namespaces on this machine for a job group");
+        long hostPid = ProcessHandle.current().pid();
+        Files.writeString(project.resolve("check_proc.py"), """
+                import os, subprocess, sys
+                print("parent-stat=" + str(len(open("/proc/self/stat").read()) > 0))
+                child = subprocess.check_output([sys.executable, "-c", "print(len(open('/proc/self/stat').read()) > 0)"]).decode().strip()
+                print("child-stat=" + child)
+                try:
+                    print("init-env=len:" + str(len(open("/proc/1/environ", "rb").read())))
+                except OSError as e:
+                    print("init-env=blocked:" + str(e.errno))
+                try:
+                    open("/proc/%d/environ", "rb").read()
+                    print("host-env=EXPOSED")
+                except OSError as e:
+                    print("host-env=blocked:" + str(e.errno))
+                try:
+                    os.listdir("/proc")
+                    print("list-proc=EXPOSED")
+                except PermissionError:
+                    print("list-proc=refused")
+                """.formatted(hostPid));
+        RulePaths.jobBegins(project);
+        try {
+            Ran r = sh(python + " check_proc.py");
+            assertEquals(0, r.exit(), r.out());
+            assertTrue(r.out().contains("parent-stat=True"), "parent reads /proc/self/stat: " + r.out());
+            assertTrue(r.out().contains("child-stat=True"), "forked child reads /proc/self/stat (Node.js uv_resident_set_memory / Vitest): " + r.out());
+            assertTrue(r.out().contains("init-env=len:0") || r.out().contains("init-env=blocked:"), "group PID 1 exposes no host environment: " + r.out());
+            assertTrue(r.out().contains("host-env=blocked:"), "host process /proc/<pid>/environ is absent/refused: " + r.out());
+            assertTrue(r.out().contains("list-proc=refused"), "listing /proc stays refused: " + r.out());
+        } finally {
+            RulePaths.jobEnds(project);
+        }
+    }
+
+    @Test
     void underLandlockAUnixSocketCannotBeMadeSoSocketServicesAreOutOfReach() throws Exception {
         String python = landlock();
         assumeTrue(Sandbox.probe().socketFilter(), "skipped: no socket filter for this processor type");

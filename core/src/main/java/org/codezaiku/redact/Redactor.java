@@ -55,6 +55,7 @@ public final class Redactor {
     private static final Pattern NOT_A_SECRET = Pattern.compile(
             "(?i)^(?:"
             + "\\$\\{?[a-z_][\\w.]*\\}?"                    // $VAR / ${VAR}
+            + "|\\$\\{[a-z_$][\\w.$]*"                      // JS/TS template interpolation `${expr ...}` split at whitespace
             + "|(?:os\\.environ|process\\.env|env)\\b.*"    // env lookups
             + "|<[^>]*>|\\{\\{[^}]*\\}\\}"                  // <PLACEHOLDER> / {{template}}
             + "|(?:your|my|the)[-_ ]?\\w*"                  // your-token, my_password

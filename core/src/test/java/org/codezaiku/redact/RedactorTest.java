@@ -406,4 +406,8 @@ class RedactorTest {
         masked("login user=bob pass: hunter2horse", "hunter2horse");
         masked("export PASS=hunter2horse", "hunter2horse");
     }
+
+    @Test void jsTemplateInterpolationInSecretLabelIsNotCorrupted() {
+        untouched("const info = `secret-key:${index === 0 ? 'current' : 'old'}`");
+    }
 }

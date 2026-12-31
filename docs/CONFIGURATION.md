@@ -165,6 +165,15 @@ export CODEZAIKU_OPS_AUDIT=$HOME/.codezaiku/audit.jsonl
 
 See **[DEPLOYING_AS_A_BACKEND.md](DEPLOYING_AS_A_BACKEND.md)** for the full contract.
 
+## Codebase analysis (`codezaiku analyze`)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `CODEZAIKU_ANALYZE_AUTO_CATCHUP` | `prompt` | How CodeZaiku handles a saved analysis snapshot that has fallen behind `HEAD`: `prompt` (default — tags affected notes `[stale]` and suggests `/analyze catch-up` without spending), `local` (automatically refreshes deterministic `$0` static/git analytics without calling hosted models), or `off`. |
+| `CODEZAIKU_ANALYZE_CONCURRENCY` | `2` (local) / `6` (hosted) | Maximum parallel Wave-2 / shard requests during `codezaiku analyze`, capped automatically by local llama.cpp `total_slots` when reported (`1..6` local, `1..12` hosted). |
+| `CODEZAIKU_OPENROUTER_SORT` | `price` in `analyze` (unset elsewhere) | OpenRouter `provider.sort` preference (`price`, `throughput`, or `latency`). `codezaiku analyze` defaults to `price` (`throughput` under `--optimize speed`) to avoid spilling onto higher-priced hosts. |
+| `CODEZAIKU_OPENROUTER_ZDR` | `off` | When `on`, adds `provider.zdr: true` and `provider.data_collection: "deny"` on OpenRouter requests so only Zero Data Retention providers serve them. |
+
 ## Coding
 
 | Variable | Default | Notes |

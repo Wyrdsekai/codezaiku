@@ -197,13 +197,18 @@ public final class Sandbox {
     }
 
     /** For Tier-1 unit tests: sets only the hosted flag without running git or guard probes. */
-    static void hostedForTests(Path project, boolean hosted) {
+    public static void hostedForTests(Path project, boolean hosted) {
         if (project != null) HOSTED.put(key(project), hosted);
     }
 
     /** For Tier-1 unit tests: clears the hosted flag recorded for {@code project}. */
-    static void clearHostedForTests(Path project) {
+    public static void clearHostedForTests(Path project) {
         if (project != null) HOSTED.remove(key(project));
+    }
+
+    /** Whether the job running in {@code project} is currently using a hosted model API. */
+    public static boolean isHosted(Path project) {
+        return hosted(project);
     }
 
     private static boolean hosted(Path project) {

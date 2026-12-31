@@ -167,7 +167,8 @@ case, with the same meaning: `project` is the workspace, `goal` the task (`quest
 same names.
 Each returns the job's document, the one the command prints. Where the app runs MCP tasks, a long job comes back as a task the app
 follows to its end; elsewhere give `async` as true to have the job's id at once, then call `job_status` with that `jobId` until it
-returns the document.
+returns the document. For codebase architecture mapping, clean-room rebuild specs, and cross-repo topology, the server
+also exposes `analyze`, `analyze_spec`, `analyze_products`, `query_repo_map`, and `impact_of`.
 
 ## Exit codes
 

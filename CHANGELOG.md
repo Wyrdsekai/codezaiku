@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0
+
+What's new: deep codebase analysis with Focus Lenses and clean-room rebuild specs, parallel worktree-isolated subagents and specialist skills, multimodal vision routing, and native headless Chromium UI auditing.
+
+### New
+
+- **Deep codebase analysis (`codezaiku analyze`).** Run a $0 static preflight (file size, symbol map, cost estimate) before spending tokens, analyze single or multi-repo projects across calibrated depth/speed tiers (`static`, `quick`, `standard`, `deep`), target specific questions with Focus Lenses (`--focus`), refresh incrementally (`--catch-up`), and browse the standalone interactive HTML Explorer report. Completed analyses automatically feed persistent architectural awareness (`query_repo_map`, `impact_of`) into `chat` and subagents.
+- **Cross-repo product topology (`codezaiku analyze products`).** Detects which separately analyzed repositories form a single product, stitches cross-repo API/queue/schema links at $0, and flags missing companion services across repos analyzed over time.
+- **Clean-room rebuild specs and multi-milestone builds (`codezaiku analyze spec`, `codezaiku analyze build`).** Generate stack-agnostic, contract-grounded milestone specifications (`--format spec`) and execute them across isolated milestone runs with DAG dependency waves (`--parallel`), optional verification subagents (`--verify-agent`), and automatic UI specialist skill matching. Also exposed via MCP (`analyze`, `analyze_products`, `analyze_spec`) with $0 preflight spend gating.
+- **Subagents, git worktree isolation, and specialist skills (`codezaiku skills`, `/skill`, `/agents`).** Delegate parallel read-only exploration (`explore`), research (`research`), or isolated git-worktree coding tasks (`worker`) via the `subagent` tool (depth-capped at 1, sharing the session budget ceiling and `.codezaiku/private` rules) with `/agents [list|show|merge|discard]` in chat and Web UI controls. Ships bundled `ui-designer` (Operate/Read/Persuade modes, `DESIGN.md` contract, mandatory light/dark mode, anti-slop craft floor), `ui-critic` (read-only multimodal visual reviewer), and `verifier` skills, overridable per user (`~/.codezaiku/skills/`) or project (`.codezaiku/skills/`).
+- **Multimodal vision support.** Configure local (`--mmproj` such as `qwen3.8-27b` or `gemma-4`) or hosted vision models via `codezaiku model add|set --vision on|off`, probe image support with `codezaiku model test <name> --vision`, or set `CODEZAIKU_VISION_DRIVE` / `CODEZAIKU_VISION_MODEL` (enforcing local-only vision on `.codezaiku/private` projects). Adds `read_image` and per-turn screenshot attachment across OpenAI, OpenRouter, Anthropic, Bedrock, and llama.cpp with image-aware context and timeout accounting.
+- **Native headless Chromium UI audit (`codezaiku ui-audit`, `ui_inspect`).** Drives an installed Chromium/Chrome/Edge browser directly over Chrome DevTools Protocol with no Python, Node.js, or Playwright runtime required. Captures desktop-light, desktop-dark, mobile, and wireframe screenshots and scores layout, WCAG AA contrast, light/dark toggle and dark-mode light leaks, responsiveness, and anti-slop craft deterministically.
+- **Sandbox, spend, and large-context improvements.** Linux Landlock job groups now mount a private read-only `/proc`; runs warn the model at 75% and 88% of `--max-usd`; and hosted model file read/write caps are raised to 48 KB / 64 KB.
+
+### Bug fixes
+
+- `ShellTool`'s background-server start guard matched substrings inside unrelated words; it now matches on word boundaries.
+- Structured feature specifications and UI design or read-only audit prompts that mentioned error states or quoted failures were classified as `REPAIR` mode; they now stay in `MAINTAIN` mode.
+- `codezaiku run --keep` / `--continue` dropped `--skill` on follow-up rounds; it now preserves the attached skill.
+- Fixed empty-search crashes, macOS system-symlink path exports, comment-derived false topology signals, stale metadata freshness, and cross-milestone bleed in codebase analysis, as well as premature observation elision on large context windows.
+
 ## 0.4.1
 
 What's new: conversational model switching and local model loading in chat, multi-model serving behind llama-swap, and fixed web search controls in chat.

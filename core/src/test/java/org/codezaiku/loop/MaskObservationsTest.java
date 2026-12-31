@@ -98,4 +98,12 @@ class MaskObservationsTest {
         assertTrue(got.matches("(?s).*\\d+ chars omitted.*"), "should state the size dropped: " + got);
         assertFalse(got.contains("[elided to save context"), "the old total-elision text is gone");
     }
+
+    @Test void continuousElisionRunsOnSmallWindowsAndWaitsForPressureOnLargeWindows() {
+        assertTrue(FamiliarLoop.shouldElide(8_192, 1_000), "8K local window must keep continuous elision");
+        assertTrue(FamiliarLoop.shouldElide(65_536, 1_000), "64K local window must keep continuous elision");
+        assertFalse(FamiliarLoop.shouldElide(200_000, 30_000), "200K hosted window at 15% must preserve full tool outputs and prompt cache");
+        assertFalse(FamiliarLoop.shouldElide(1_000_000, 120_000), "1M hosted window at 12% must not erase freshly read files");
+        assertTrue(FamiliarLoop.shouldElide(200_000, 75_000), "200K window above 35% pressure enables elision");
+    }
 }

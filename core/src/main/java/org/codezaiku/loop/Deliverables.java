@@ -70,8 +70,22 @@ final class Deliverables {
     /** Nothing to track. */
     static Deliverables none() { return new Deliverables(null, List.of()); }
 
+    /**
+     * Whether {@code goal} is a long multi-section specification or milestone prompt whose prose cites
+     * legacy, runtime, or configuration filenames as reference context rather than literal files to create.
+     * Any brief with an explicit {@code ## Deliverables} heading keeps filename tracking enabled.
+     */
+    static boolean isReferenceSpecification(String goal) {
+        if (goal == null) return false;
+        int taskAt = goal.indexOf("TASK:\n");
+        String body = (taskAt >= 0 ? goal.substring(taskAt + "TASK:\n".length()) : goal).stripLeading();
+        if (body.startsWith("# Milestone ")) return true;
+        return body.length() >= 8_000 && !body.toLowerCase(Locale.ROOT).contains("## deliverables");
+    }
+
     /** The files the goal names that are not on disk now, at the start of the run. */
     static Deliverables of(String goal, Path root) {
+        if (isReferenceSpecification(goal)) return none();
         List<String> named = named(goal);
         if (named.isEmpty() || root == null) return none();
         Set<String> there = present(root, named);

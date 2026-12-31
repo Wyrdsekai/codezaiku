@@ -301,7 +301,8 @@ anything that would need it.
 `http://127.0.0.1:7072/`, pick a project or add one by its folder, and talk. It is the same chat as
 the terminal's, with streaming replies, live status badges in the header (active model, permission
 mode, context window usage, active spend budget, `FULL ACCESS` with a quick `off` button, and
-attached remote hosts with a quick `off` button), and a saved-model picker in the sidebar. It asks
+attached remote hosts with a quick `off` button), a saved-model picker in the sidebar, and a
+**Map / Analysis** explorer at `/analyze` with one-click handoff into chat. It asks
 before it writes or runs anything, and you answer with buttons on the page. Each project keeps its
 own conversation. Moving to another project is a click, and "switch" also carries where you were,
 so the next thing you say there starts from it. It listens on this machine only unless you say
@@ -312,6 +313,32 @@ and the browser asks for the token once. On a network-bound web server (`--host 
 page and answers only to 127.0.0.1 or localhost, so another web page you have open cannot work it.
 From the menu's People page you can name others: a viewer sees every page and every chat as it runs
 and can type nothing, an owner can do all you can. Each signs in with a name and a password.
+
+**Understand a codebase deeply (`analyze`)**
+
+```bash
+codezaiku analyze .                                              # interactive $0 preflight -> map, hotspots, grounded notes, offline HTML
+codezaiku analyze . --depth static                               # $0 deterministic Product Map, DSM, cycles, hidden coupling, hotspots
+codezaiku analyze ~/api ~/frontend --optimize hybrid             # multi-repo analysis combining local ($0) and hosted models
+codezaiku analyze . --focus "how could the data model scale?"    # layer a persistent Focus Lens reusing the Base map at $0
+codezaiku analyze . --catch-up                                   # incrementally re-read only modules changed since last snapshot
+codezaiku analyze serve .                                        # interactive browser Map, Blast Radius, What-If & Lens Explorer
+codezaiku analyze products                                       # discover cross-repo products over time and flag missing sibling repos
+codezaiku analyze stitch repo-a repo-c                           # $0 incremental stitch of separately analyzed repos into one Product map
+codezaiku analyze ask . "where is auth checked?"                 # instant $0 BM25 search over saved notes and lenses
+codezaiku analyze spec . --target-stack "Go + React"             # executable REBUILD_SPEC.md + phased milestones/M01-*.md ($0 Base reuse)
+codezaiku analyze build ./spec -C ./new-app --check "go test ./..." --parallel 2 --verify-agent --max-usd 15 --commit   # run milestones in DAG order (auto-attaching ui-designer to UI milestones) with parallel worktrees and post-build verification
+codezaiku analyze export . --format html --out briefing.html     # standalone zero-JS strict-CSP HTML, Markdown, JSON, ARCHITECTURE.md, AGENTS.md, spec
+```
+
+Every `codezaiku analyze` run starts with a deterministic `$0` preflight pass (file counts, LOC, token/shard
+estimate, static graph, git churn/hidden coupling, and estimated cost/time ranges across `static`, `quick`,
+`standard`, and `deep` plus routing profiles `local-only`, `hybrid`, `cost`, `balanced`, `speed`, `quality`)
+before calling any model. Saved snapshots live under `~/.codezaiku/analysis/` (never cluttering the repo)
+and automatically give `chat`, `web`, `code`, `loop`, `review`, and `mcp` progressive-disclosure awareness
+via `query_repo_map` and `impact_of` (and `codezaiku mcp` also exposes `analyze`, `analyze_spec`, and
+`analyze_products` directly for `$0` static/preflight runs, Focus Lenses, clean-room rebuild specs, and
+cross-repo product stitching).
 
 **Research a question**
 
@@ -417,7 +444,9 @@ codezaiku research "what changed in the Foo API in v3" depth
 **Drive it from another agent**
 
 ```bash
-codezaiku run --text "add pagination" --output-format json   # one task, one JSON result
+codezaiku run --text "add pagination" --output-format json   # one task, one JSON result (add --skill ui-designer for specialist guidance)
+codezaiku skills                                # list built-in (ui-designer, ui-critic, verifier), user, and project specialist skills
+codezaiku ui-audit http://127.0.0.1:3000        # capture light, dark, and mobile screenshots via CDP and run UI/contrast/dark-mode checks
 codezaiku acp                                   # Agent Client Protocol v1 agent on stdio
 codezaiku mcp                                   # MCP server on stdio, all surfaces exposed
 npx -y @wyrdsekai/codezaiku-mcp                 # the same, from any client that runs npm packages; installs the release if needed

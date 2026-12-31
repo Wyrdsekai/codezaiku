@@ -654,15 +654,31 @@ public final class ChatConsent implements ToolRegistry.Listener {
     @Override
     public String permit(String tool, JsonNode args) {
         tool = canonical(tool);
-        if ("read_file".equals(tool) || "search_code".equals(tool) || "list_files".equals(tool)) {
+        if ("read_file".equals(tool) || "read_image".equals(tool) || "search_code".equals(tool) || "list_files".equals(tool)) {
             if (fullAccess || (projectRoot != null && isOutsideProjectRoot(extractReadTarget(tool, args)))) {
                 return checkFullAccessRead(tool, args);
             }
         }
+        if ("analyze_repo".equals(tool)) {
+            boolean dryRun = args != null && args.path("dry_run").asBoolean(false);
+            String depth = args == null ? "static" : args.path("depth").asText("static").strip().toLowerCase(Locale.ROOT);
+            String focus = args == null ? "" : args.path("focus").asText("").strip();
+            // $0 preflight dry-run and $0 static analysis run freely; any model-calling depth or Focus Lens asks strictly (even in yolo!)
+            if (dryRun || ("static".equals(depth) && focus.isEmpty())) return null;
+            if (mode == Mode.PLAN) {
+                return "plan mode — model-calling repository analysis is disabled here. Run with dry_run=true to preview cost or depth='static' for $0 deterministic analysis.";
+            }
+            String opt = args.path("optimize").asText("balanced");
+            String what = "analyze_repo (depth=" + depth + ", optimize=" + opt
+                    + (focus.isEmpty() ? "" : ", focus=\"" + (focus.length() > 50 ? focus.substring(0, 47) + "..." : focus) + "\"") + ")";
+            return modelAct(what + "   (runs LLM codebase analysis; asks even in yolo)",
+                    List.of("depth: " + depth + " · optimize: " + opt,
+                            focus.isEmpty() ? "Runs grounded multi-wave analysis on this repository." : "Focus lens: " + focus));
+        }
         if (mode == Mode.YOLO) {
             // Delegating to a different model (which can incur paid API spend or leave the machine)
             // still asks strictly even in yolo, never silently escalating to another model.
-            if ("delegate".equals(tool) && args != null && !args.path("model").asText("").isBlank()) {
+            if (("delegate".equals(tool) || "subagent".equals(tool)) && hasExplicitSubagentModel(args)) {
                 return modelAct(describe(tool, args) + "   (delegating to another model; yolo still asks)",
                         ChatPreview.of(tool, args));
             }
@@ -702,7 +718,9 @@ public final class ChatConsent implements ToolRegistry.Listener {
         // Delegation acts: a sub-loop with standard tools and NO per-action prompts. The one
         // consent here covers everything the sub-agent will do, so it is never waved through —
         // not even in auto-edit, which the person granted for edits, not for autonomous agents.
-        boolean isDelegate = "delegate".equals(tool);
+        // Read-only explore/research subagents on the active model never mutate and run freely.
+        boolean isDelegate = "delegate".equals(tool)
+                || ("subagent".equals(tool) && (subagentMutates(args) || hasExplicitSubagentModel(args)));
         // An MCP tool acts in ANOTHER process; nothing here can know whether it mutates. Fail
         // closed: ask, in every mode short of yolo. "always" keys on the tool name, so a granted
         // tool stays granted and an unknown one still asks.
@@ -944,8 +962,58 @@ public final class ChatConsent implements ToolRegistry.Listener {
             // delegated task must not cover a different task or a different model.
             return "delegate" + (model.isEmpty() ? "" : " [model=" + model + "]") + " \"" + task + "\"";
         }
+        if ("subagent".equals(tool)) {
+            if (args != null && args.path("tasks").isArray() && !args.path("tasks").isEmpty()) {
+                return "subagent batch (" + args.path("tasks").size() + " tasks)";
+            }
+            String task = args == null ? "" : args.path("task").asText("");
+            if (task.length() > 60) task = task.substring(0, 57) + "...";
+            String modeStr = args == null ? "" : args.path("mode").asText("").strip();
+            String skillStr = args == null ? "" : args.path("skill").asText("").strip();
+            String model = args == null ? "" : args.path("model").asText("").strip();
+            return "subagent"
+                    + (modeStr.isEmpty() ? "" : " [" + modeStr + "]")
+                    + (skillStr.isEmpty() ? "" : " [skill=" + skillStr + "]")
+                    + (model.isEmpty() ? "" : " [model=" + model + "]")
+                    + " \"" + task + "\"";
+        }
         String path = args == null ? "" : args.path("path").asText("");
         return ("write_file".equals(tool) ? "write " : "edit ") + path;
+    }
+
+    static boolean subagentMutates(JsonNode args) {
+        if (args == null) return false;
+        if (args.path("tasks").isArray() && !args.path("tasks").isEmpty()) {
+            for (JsonNode item : args.path("tasks")) {
+                if (singleSubagentMutates(item, args)) return true;
+            }
+            return false;
+        }
+        return singleSubagentMutates(args, args);
+    }
+
+    private static boolean singleSubagentMutates(JsonNode node, JsonNode defaults) {
+        String mode = node.path("mode").asText("").strip();
+        if (mode.isEmpty()) mode = defaults.path("mode").asText("").strip();
+        String skill = node.path("skill").asText("").strip();
+        if (skill.isEmpty()) skill = defaults.path("skill").asText("").strip();
+        if (mode.isEmpty()) {
+            // Skills like ui-designer default to worker mode unless explicitly run as explore/research.
+            return !skill.isEmpty() && !"verifier".equalsIgnoreCase(skill);
+        }
+        String m = mode.toLowerCase(Locale.ROOT);
+        return !(m.equals("explore") || m.equals("research") || m.equals("readonly") || m.equals("read-only") || m.equals("audit") || m.equals("inspect"));
+    }
+
+    private static boolean hasExplicitSubagentModel(JsonNode args) {
+        if (args == null) return false;
+        if (!args.path("model").asText("").isBlank()) return true;
+        if (args.path("tasks").isArray()) {
+            for (JsonNode item : args.path("tasks")) {
+                if (!item.path("model").asText("").isBlank()) return true;
+            }
+        }
+        return false;
     }
 
     /** The full command, for showing before the question. Truncated so a heredoc cannot fill a screen. */

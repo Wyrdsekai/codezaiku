@@ -189,8 +189,11 @@ public final class JobGroup {
 
     private static Group make(Path project, Sandbox.Found f) throws IOException {
         Path helper = Sandbox.helper();
-        // the sandbox's own python, at a system path or found where no job writes, with the helper of this program's own (Programs)
-        Process h = Programs.builder(project, List.of(f.launcher(), "-I", "-S", helper.toString(), "--group")).redirectErrorStream(true).start();
+        // the sandbox's own python, at a system path or found where no job writes, with the helper of this program's own (Programs);
+        // clear the environment so PID 1 of the group carries no host variables in /proc/1/environ
+        ProcessBuilder pb = Programs.builder(project, List.of(f.launcher(), "-I", "-S", helper.toString(), "--group")).redirectErrorStream(true);
+        pb.environment().clear();
+        Process h = pb.start();
         String line = firstLine(h.getInputStream(), 10_000);
         String[] w = line == null ? new String[0] : line.strip().split("\\s+");
         if (w.length != 4 || !w[0].equals("group")) {

@@ -25,15 +25,45 @@ public enum CodeMode {
 
     /** Resolve the mode: honor {@code override} (create|maintain|repair; "auto"/null ⇒ detect), else §6.3. */
     public static CodeMode resolve(Path root, String goal, String override) {
+        return resolve(root, goal, override, null);
+    }
+
+    /**
+     * Resolve the mode with optional specialist skill context.
+     *
+     * <p>UI craft / design tasks (especially with {@code --skill ui-designer}) routinely mention
+     * "error states", "error banners", or "validation errors" as UI states to style — never as a
+     * runtime crash to reproduce and minimally patch. Keeping design passes in {@link #MAINTAIN}
+     * avoids burning turns in TDD bug-reproduction mode before touching stylesheets.
+     */
+    public static CodeMode resolve(Path root, String goal, String override, String skill) {
         if (override != null && !override.isBlank() && !"auto".equalsIgnoreCase(override.trim())) {
             try { return CodeMode.valueOf(override.trim().toUpperCase(Locale.ROOT)); }
             catch (IllegalArgumentException ignored) { /* fall through to detection */ }
         }
         // §6.3 strong signal: no project / empty tree → Create (nothing to inspect; sketching).
         if (!hasSource(root)) return CREATE;
+        // Structured feature/milestone specifications routinely describe API error cases, validation failures,
+        // and security hardening requirements; on an existing tree they extend working code (MAINTAIN) rather
+        // than reproduce-and-patch a broken test (REPAIR).
+        if (Deliverables.isReferenceSpecification(goal)) return MAINTAIN;
         String g = goal == null ? "" : goal.toLowerCase(Locale.ROOT);
+        String sk = skill == null ? "" : skill.trim().toLowerCase(Locale.ROOT);
+        // Read-only audit/critic/verifier skills inspect and report rather than reproduce-and-patch,
+        // even when their brief quotes an error, SyntaxError, or 500 failure from an audit report.
+        if ("ui-critic".equals(sk) || "verifier".equals(sk)) {
+            return MAINTAIN;
+        }
+        // Strip UI/UX state nouns ("error states", "error banners", "validation errors", "error handling")
+        // so design and feature prompts aren't misclassified as runtime crash repairs.
+        String stripped = g.replaceAll("\\b(error|validation|empty|loading)\\s+(states?|banners?|messages?|handling|feedback|surfaces?|toasts?|alerts?|cards?)\\b", " ");
+        if ("ui-designer".equals(sk)
+                && stripped.matches("(?s).*\\b(redesign|design|polish|theme|dark mode|light mode|stylesheet|styles?\\.css|layout|visual|ui)\\b.*")
+                && !stripped.trim().startsWith("fix ")) {
+            return MAINTAIN;
+        }
         // Repair posture: the goal names a failure/breakage, or carries an error/traceback.
-        if (g.matches("(?s).*\\b(fix|crash(es|ed)?|broken|bug|traceback|stack ?trace|regression|"
+        if (stripped.matches("(?s).*\\b(fix|crash(es|ed)?|broken|bug|traceback|stack ?trace|regression|"
                 + "fails?|failing|exception|error|500|does ?n.t work|incident)\\b.*")) return REPAIR;
         // Existing project + everything else (add/extend/refactor/update on a working tree) → Maintain.
         return MAINTAIN;

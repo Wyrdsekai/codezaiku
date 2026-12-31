@@ -41,8 +41,12 @@
 #
 # Signals and abstract sockets stay inside the sandbox where the kernel can scope them (Landlock ABI 6). A rule for a
 # path that is not on this machine is skipped. Exit 125: the sandbox could not be applied, and the command was not run.
-# Nothing here mounts anything or changes a path: the namespaces made are a user namespace, a network namespace and a PID
-# namespace (the group's). /proc stays the machine's: a process of the group is seen there by its number outside.
+# In a job group (--in-group), each command also unshares a private mount namespace and mounts a read-only procfs at
+# /proc for that PID namespace (where the kernel allows it): host processes do not exist there, and Landlock grants
+# READ_FILE only (no directory listing) on that private /proc so runtimes like Node.js (libuv's /proc/self/stat in
+# process.memoryUsage) work in both parent and child processes without exposing host /proc entries. Where that mount is
+# refused (for example in a container with masked /proc submounts), /proc stays closed except for the system files listed
+# in --ro.
 import ctypes, os, resource, stat, struct, sys
 
 FAIL = 125
@@ -136,7 +140,8 @@ def lower_fds(spec):
 
 # ── the job's network ────────────────────────────────────────────────────────────────────────────────────────────────
 
-CLONE_NEWUSER, CLONE_NEWNET, CLONE_NEWPID = 0x10000000, 0x40000000, 0x20000000
+CLONE_NEWUSER, CLONE_NEWNET, CLONE_NEWPID, CLONE_NEWNS = 0x10000000, 0x40000000, 0x20000000, 0x00020000
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 1, 2, 4, 8, 16384, 1 << 18
 PR_SET_PDEATHSIG = 1
 
 
@@ -230,6 +235,14 @@ def join_group(libc, spec):
     if libc.setns(pidns, CLONE_NEWPID) != 0: die("the job's group could not be joined (errno %d)" % ctypes.get_errno())
     os.close(user)
     os.close(pidns)
+
+
+def own_proc(libc):
+    """In the job's PID namespace: mount a private read-only procfs at /proc so this command and its children can read
+    /proc/self/{stat,maps,cgroup} without any host process appearing under /proc. Returns True only when mounted."""
+    if libc.unshare(CLONE_NEWNS) != 0: return False
+    if libc.mount(b"none", b"/", None, ctypes.c_ulong(MS_REC | MS_PRIVATE), None) != 0: return False
+    return libc.mount(b"proc", b"/proc", b"proc", ctypes.c_ulong(MS_NOSUID | MS_NOEXEC | MS_NODEV | MS_RDONLY), None) == 0
 
 
 def run_in_group(libc):
@@ -405,6 +418,7 @@ def main():
     if in_group: join_group(libc, in_group)
     if join: join_network(libc, join)
     if in_group: run_in_group(libc)     # from here on, the command's own process, in the group
+    private_proc = own_proc(libc) if in_group else False
     fs = (1 << 13) - 1
     if abi >= 2: fs |= 1 << 13          # moving and linking between folders
     if abi >= 3: fs |= 1 << 14          # truncate
@@ -436,6 +450,20 @@ def main():
                 rule = ctypes.create_string_buffer(struct.pack("=Qi", allowed, fd))      # landlock_path_beneath_attr, packed
                 if allowed and sc(ADD_RULE, ctypes.c_int(ruleset), ctypes.c_int(1), rule, ctypes.c_uint32(0)) != 0:
                     die("the rule for %s was refused (errno %d)" % (p, ctypes.get_errno()))
+            finally:
+                os.close(fd)
+    if private_proc:
+        # /proc is the job's own PID-namespaced procfs (no host PIDs exist there); grant READ_FILE (4) only, never
+        # READ_DIR (8) or WRITE, so /proc/self/stat works for parent and children while listing /proc stays refused.
+        try:
+            fd = os.open("/proc", os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            fd = -1
+        if fd >= 0:
+            try:
+                rule = ctypes.create_string_buffer(struct.pack("=Qi", 4, fd))
+                if sc(ADD_RULE, ctypes.c_int(ruleset), ctypes.c_int(1), rule, ctypes.c_uint32(0)) != 0:
+                    die("the rule for /proc was refused (errno %d)" % ctypes.get_errno())
             finally:
                 os.close(fd)
     if fds: lower_fds(fds)

@@ -43,6 +43,7 @@ public final class ChatPreview {
             case "remote_write" -> remoteWrite(args);
             case "remote_transfer" -> remoteTransfer(args);
             case "delegate" -> delegatePreview(args);
+            case "subagent" -> subagentPreview(args);
             default -> tool.startsWith("mcp_")
                     ? List.of("a tool in ANOTHER process will act; arguments:",
                               "  " + (args == null ? "{}" : args.toString()))
@@ -53,9 +54,44 @@ public final class ChatPreview {
     private static List<String> delegatePreview(JsonNode args) {
         var out = new ArrayList<String>();
         String model = text(args, "model").strip();
+        String skill = text(args, "skill").strip();
+        String mode = text(args, "mode").strip();
+        if (!mode.isEmpty()) out.add("mode: " + mode);
+        if (!skill.isEmpty()) out.add("skill: " + skill);
         if (!model.isEmpty()) out.add("model: " + model);
         out.add("a background sub-agent will work in this project with FULL tools and no");
         out.add("per-action questions. Its complete instructions:");
+        out.add("  " + text(args, "task").replace("\n", "\n  "));
+        return out;
+    }
+
+    private static List<String> subagentPreview(JsonNode args) {
+        var out = new ArrayList<String>();
+        if (args != null && args.path("tasks").isArray() && !args.path("tasks").isEmpty()) {
+            out.add("parallel subagent batch (" + args.path("tasks").size() + " tasks):");
+            for (JsonNode item : args.path("tasks")) {
+                String m = text(item, "mode").isEmpty() ? text(args, "mode") : text(item, "mode");
+                String sk = text(item, "skill").isEmpty() ? text(args, "skill") : text(item, "skill");
+                String md = text(item, "model").isEmpty() ? text(args, "model") : text(item, "model");
+                String task = text(item, "task").replace("\n", " ");
+                if (task.length() > 90) task = task.substring(0, 87) + "...";
+                out.add("  - [" + (m.isEmpty() ? "explore" : m)
+                        + (sk.isEmpty() ? "" : " · skill=" + sk)
+                        + (md.isEmpty() ? "" : " · model=" + md) + "] " + task);
+            }
+            return out;
+        }
+        String mode = text(args, "mode").strip();
+        String skill = text(args, "skill").strip();
+        String model = text(args, "model").strip();
+        out.add("mode: " + (mode.isEmpty() ? "explore" : mode)
+                + (skill.isEmpty() ? "" : " · skill: " + skill)
+                + (model.isEmpty() ? "" : " · model: " + model));
+        if ("worker".equalsIgnoreCase(mode)) {
+            out.add("runs in an isolated git worktree branch (returns branch + diff for review/merge):");
+        } else {
+            out.add("runs with autonomous tools and no per-action questions:");
+        }
         out.add("  " + text(args, "task").replace("\n", "\n  "));
         return out;
     }

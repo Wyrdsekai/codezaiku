@@ -192,9 +192,40 @@ public final class ShellTool implements Tool {
             "bootrun", "spring-boot:run", "gradle run", "gradlew run", "quarkusdev", "quarkus:dev",
             "npm start", "npm run dev", "npm run start", "yarn dev", "yarn start", "pnpm dev",
             "next dev", "vite", "uvicorn", "gunicorn", "flask run", "http.server",
-            "manage.py runserver", "rails server", "rails s ", "php -s", "serve ",
+            "manage.py runserver", "rails server", "rails s", "php -s", "serve",
             "node src/server", "node server.js", "node src/app", "node app.js", "node src/index", "node index.js"
     };
+
+    /** Returns the matched foreground server-start token if {@code cmd} starts an unbounded server, else null. */
+    static String matchedServerStart(String cmd) {
+        if (cmd == null || cmd.isBlank()) return null;
+        String lc = cmd.toLowerCase();
+        // Only refuse an UNBOUNDED server start. If the model already wrapped it in `timeout`, allow it.
+        if (lc.contains("timeout ")) return null;
+        // A package INSTALL names server packages as arguments (e.g. `pip install uvicorn`, `npm install vite`)
+        // without running them.
+        boolean isInstall = lc.contains("pip install") || lc.contains("pip3 install") || lc.contains("uv pip install")
+                || lc.contains("uv add") || lc.contains("poetry add") || lc.contains("pipenv install")
+                || lc.contains("conda install") || lc.contains("mamba install")
+                || lc.contains("npm install") || lc.contains("npm i ") || lc.contains("npm ci")
+                || lc.contains("yarn add") || lc.contains("pnpm add") || lc.contains("pnpm install")
+                || lc.contains("bun add") || lc.contains("bun install");
+        if (isInstall) return null;
+        for (String s : SERVER_STARTS) {
+            Pattern p = Pattern.compile("(?<![a-z0-9_./-])" + Pattern.quote(s) + "(?![a-z0-9_.-])");
+            Matcher m = p.matcher(lc);
+            while (m.find()) {
+                if ("vite".equals(s)) {
+                    String after = lc.substring(m.end()).stripLeading();
+                    if (after.startsWith("build") || after.startsWith("optimize") || after.startsWith("--version") || after.startsWith("-v")) {
+                        continue;
+                    }
+                }
+                return s;
+            }
+        }
+        return null;
+    }
 
     @Override
     public String execute(JsonNode args) throws Exception {
@@ -218,26 +249,13 @@ public final class ShellTool implements Tool {
                     + "`gradle --stop`; to stop a process you started, kill its specific PID. Builds and "
                     + "tests here are already time-bounded — stuck processes clean themselves up.";
         }
-        // Only refuse an UNBOUNDED server start. If the model already wrapped it in `timeout` (the exact
-        // safe pattern this very refusal recommends), allow it — refusing the timeout-wrapped form is a
-        // self-contradiction that wedged the loop (a 9B re-emitting `timeout 10 gradle bootRun` 69× because
-        // we kept refusing the thing we told it to do). The async-drain + kill-tree below makes it safe.
         boolean timeBounded = lc.contains("timeout ");
-        // A package INSTALL names server packages as arguments (e.g. `pip install fastapi uvicorn`) but does NOT
-        // run them — don't let the run-a-server guard false-match the package name and refuse the dep install
-        // (observed: docs-rag's `pip install ... uvicorn` refused → the 9B couldn't set up deps → thrashed app.py).
-        boolean isInstall = lc.contains("pip install") || lc.contains("pip3 install") || lc.contains("uv pip install")
-                || lc.contains("uv add") || lc.contains("poetry add") || lc.contains("pipenv install")
-                || lc.contains("conda install") || lc.contains("mamba install");
-        if (!timeBounded && !isInstall) {
-            for (String s : SERVER_STARTS) {
-                if (lc.contains(s)) {
-                    return "REFUSED: '" + s.strip() + "' starts a long-running server, which would block. "
-                            + "Run it under a timeout instead to confirm it starts, e.g. `timeout 5 " + cmd.strip()
-                            + "` (it will exit 124 on timeout, which means it started and stayed up). But to "
-                            + "verify a WEB API's endpoints, prefer an in-process integration test, not curl.";
-                }
-            }
+        String matchedServer = matchedServerStart(cmd);
+        if (matchedServer != null) {
+            return "REFUSED: '" + matchedServer + "' starts a long-running server, which would block. "
+                    + "Run it under a timeout instead to confirm it starts, e.g. `timeout 5 " + cmd.strip()
+                    + "` (it will exit 124 on timeout, which means it started and stayed up). But to "
+                    + "verify a WEB API's endpoints, prefer an in-process integration test, not curl.";
         }
         // CRASH-PREVENTION (2026-06-29): a DETACHED heavy step (nohup / trailing &) escapes this tool's timeout
         // AND its kill-on-cleanup → it runs uncapped. That exact pattern (`nohup python train.py &`) accumulated

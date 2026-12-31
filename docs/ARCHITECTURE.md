@@ -60,7 +60,29 @@ All of them are the loop above with a different tool surface, goal shape, and ve
 | **Operations (whole machine)** | `triage`, `watch-machine` | scoped shell, per stack | each stack's own health endpoint |
 | **Security** | `secure` | read-only shell | deterministic sensors + syscall detector |
 | **Research** | `research` | web search/fetch, memory recall | the answer must cite fetched sources |
-| **Review** | `review` | read-only shell + read | (report only) |
+| **Review** | `review` | read-only shell + read | (report only; enriched with saved map hotspots/hidden couplings/invariants when present) |
+| **Analyze** | `analyze` (`status`, `diff`, `serve`, `export`, `lens`, `ask`, `products`, `stitch`) | deterministic static + git graph engine (`$0`), cross-repo product topology & missing-repo detection (`$0`), adaptive 4-wave / sharded grounded reading, layered Focus Lenses, offline HTML/SVG & browser Explorer (`/analyze`) | verbatim `QuoteSnapper` line verification + adversarial second look on high/critical findings |
+
+### Codebase analysis & living awareness (`org.codezaiku.analyze`)
+
+`codezaiku analyze` builds persistent, evidence-grounded architectural maps stored under `~/.codezaiku/analysis/`
+(owner-only `0700`/`0600`, never modifying target repositories):
+
+- **Deterministic `$0` foundation (`RepoScanner`, `StaticExtractor`, `GraphAnatomy`, `GitBehavior`, `PreflightEstimator`).**
+  Reads repository files strictly through `Descent`, computes DSM Propagation Cost, transitive Blast Radius,
+  Tarjan SCC cycles, link overload, Brandes betweenness, PageRank, Moonen 2–8-file empirical Hidden Change
+  Coupling, 90d churn, 30d Nagappan bursts, Fritz/Avelino DOA Truck Factor, 14d rework Mann-Kendall trends,
+  SATD age buckets, ops signals, and an upfront `$0` cost/credit/time preflight gate before any model call.
+- **Grounded 4-wave + sharded reading (`AnalysisReader`, `ModelRouter`, `QuoteSnapper`, `FocusLensRunner`, `CatchUpRunner`).**
+  Redacts secrets via `Redactor` before sending excerpts, supports hybrid local+hosted routing and shared
+  `Ceiling` (`--max-usd`) spend caps, verifies and snaps every verbatim quote to exact 1-based lines, layers
+  reusable `--focus` lenses onto an immutable Base Reading at `$0` base cost, and catches up incrementally on
+  changed modules via `git diff`.
+- **Progressive-disclosure awareness (`AnalysisAwareness`, `AnalysisSearch`, `WebAnalyze`).**
+  Injects a compact ~200-token orientation card into `chat`, `code`, and `loop`, exposes `$0` read-only
+  `query_repo_map` and `impact_of` tools plus `analyze` and `analyze_products` on MCP, enriches `review`
+  with hotspot/missed-coupling/A8 checks, and mounts an interactive zero-JS-framework Visual Explorer at
+  `/analyze` inside `codezaiku web`.
 
 ### Interactive chat
 

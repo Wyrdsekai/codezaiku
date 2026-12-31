@@ -311,4 +311,43 @@ class DoneCheckLoopTest {
             assertTrue(r.summary().contains("Done check, run by the harness: `sh scorer.sh` → exit 0; score 1 (needs >= 3: NO) — does not pass yet"), r.summary());
         }
     }
+
+    /**
+     * On a bug-fix task where both the target source file and the check script already exist at start,
+     * Turn 1's background check can finish red before Turn 1 edits the existing source file; editing the
+     * existing program must invalidate the pre-edit stamp so {@code settleDoneCheck} re-runs it on the fix.
+     */
+    @Test
+    void anEditToAnExistingProgramInvalidatesAPreEditCheck(@TempDir Path tmp) throws Exception {
+        Files.createDirectories(tmp.resolve("app"));
+        Files.writeString(tmp.resolve("app/calc.py"), "def add(a, b):\n    return a - b\n");
+        Files.writeString(tmp.resolve("check.sh"), "echo ran >> ran.flag\ngrep -q 'return a + b' app/calc.py\n");
+        int[] step = {0}, finishes = {0};
+        try (StubDrive stub = new StubDrive(req -> {
+            if (planningCall(req)) return StubDrive.says("PLAN:\n1. Fix add.\n2. Test it.\n\nDONE CHECK:\nrun: sh check.sh\npass: exit 0\n");
+            if (step[0] == 0) {
+                // Ensure Turn 1's background check reads the unfixed app/calc.py before Turn 1 writes the fix
+                long deadline = System.currentTimeMillis() + 5_000L;
+                while (!Files.exists(tmp.resolve("ran.flag")) && System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(20); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+                }
+                step[0] = 1;
+                return write("app/calc.py", "def add(a, b):\n    return a + b\n");
+            }
+            if (step[0] == 1) {
+                step[0] = 2;
+                return write("tests/test_calc.py", "from app.calc import add\n\ndef test_add():\n    assert add(2, 2) == 4\n");
+            }
+            finishes[0]++;
+            return StubDrive.calls("task_done", "{\"summary\":\"fixed add\"}");
+        })) {
+            String brief = "Fix the bug in app/calc.py: add() returns the wrong sum. "
+                    + "The sum must be right for every pair of numbers, and the task is done when the check passes. ".repeat(10)
+                    + "\n\n## Deliverables\n- `app/calc.py` adds correctly.";
+            FamiliarLoop.Result r = new FamiliarLoop(new DriveClient(stub.url(), "t"), ToolRegistry.standard(tmp), tmp, brief, 14, null, null).run();
+            assertTrue(r.done(), r.summary());
+            assertEquals(1, finishes[0], "re-running the check on the edited program passes on the first task_done");
+            assertTrue(r.summary().contains("PASSES"), r.summary());
+        }
+    }
 }

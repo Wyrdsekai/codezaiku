@@ -8,6 +8,8 @@ import org.codezaiku.drive.HttpSettings;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.acp.AcpServer;
+import org.codezaiku.analyze.AnalysisAwareness;
+import org.codezaiku.analyze.AnalyzeCli;
 import org.codezaiku.drive.Ceiling;
 import org.codezaiku.drive.DriveClient;
 import org.codezaiku.drive.Auto;
@@ -26,8 +28,17 @@ import org.codezaiku.run.ResultDocument;
 import org.codezaiku.run.ReviewVerb;
 import org.codezaiku.run.WorktreeBranch;
 import org.codezaiku.run.RunVerb;
+import org.codezaiku.skills.Skill;
+import org.codezaiku.skills.SkillRegistry;
+import org.codezaiku.subagent.SubagentRunner;
+import org.codezaiku.subagent.SubagentTool;
+import org.codezaiku.tools.PathScope;
+import org.codezaiku.tools.ReadImageTool;
 import org.codezaiku.tools.ToolRegistry;
+import org.codezaiku.tools.UiInspectTool;
 import org.codezaiku.tools.VerifyTool;
+import org.codezaiku.ui.BrowserAudit;
+import org.codezaiku.ui.UiAuditRules;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
@@ -168,7 +179,7 @@ public final class FamiliarMain {
     private static final String MODEL = Config.get("CODEZAIKU_MODEL", "local-model");
 
     /** Reported by `codezaiku --version` and by the MCP server handshake. */
-    public static final String VERSION = "0.4.1";
+    public static final String VERSION = "0.5.0";
 
     /**
      * Lucene announces on every start that the vector incubator module is not enabled. It is
@@ -248,9 +259,9 @@ public final class FamiliarMain {
         // a review that is a job (ReviewVerb) has the kill path of a job, as a run has: not this one beside it
         if (args.length >= 1 && ENDS_ITS_CHILDREN.contains(args[0]) && !(args[0].equals("review") && ReviewVerb.isJob(args))) endChildrenAtExit(args[0]);
         // --model <saved name|model id>: the model for this job, for the verbs that take one (code, loop, review, research, chat).
-        // `run` reads its own flags, and `model set` has a --model of its own.
+        // `run` reads its own flags, `model set` has a --model of its own, and `analyze` parses its own model/routing flags.
         String modelFlag = null;
-        if (args.length >= 1 && !args[0].equals("run") && !args[0].equals("model")) {
+        if (args.length >= 1 && !args[0].equals("run") && !args[0].equals("model") && !args[0].equals("analyze")) {
             try {
                 modelFlag = flag(args, "--model", null);
                 String wait = flag(args, "--wait", null);   // --wait <minutes>: how long the person will wait for this job (0 = any); best judgement reads it
@@ -297,6 +308,9 @@ public final class FamiliarMain {
             // what the jobs cost, from the ledger every job adds a line to
             System.out.println(Spend.report());
             return;
+        }
+        if (args.length >= 1 && args[0].equals("analyze")) {
+            System.exit(AnalyzeCli.run(Arrays.copyOfRange(args, 1, args.length)));
         }
         if (args.length >= 1 && args[0].equals("config")) {
             System.exit(configCommand(Arrays.copyOfRange(args, 1, args.length)));
@@ -449,6 +463,32 @@ public final class FamiliarMain {
             }
             return;
         }
+        if (args.length >= 1 && args[0].equals("skills")) {
+            Path cwd = Path.of(".").toAbsolutePath().normalize();
+            String sub = args.length >= 2 ? args[1].strip().toLowerCase(Locale.ROOT) : "list";
+            if ("show".equals(sub) && args.length >= 3) {
+                var found = SkillRegistry.find(cwd, args[2]);
+                if (found.isEmpty()) {
+                    System.err.println("skills: unknown skill '" + args[2] + "'. Available: "
+                            + String.join(", ", SkillRegistry.list(cwd).stream().map(Skill::name).toList()));
+                    System.exit(2);
+                }
+                Skill s = found.get();
+                System.out.println(s.summaryLine());
+                System.out.println("source: " + s.location());
+                System.out.println();
+                System.out.println(s.body());
+            } else {
+                List<Skill> all = SkillRegistry.list(cwd);
+                if (all.isEmpty()) System.out.println("No skills found.");
+                else for (Skill s : all) System.out.println(s.summaryLine());
+            }
+            return;
+        }
+        if (args.length >= 1 && args[0].equals("ui-audit")) {
+            System.exit(runUiAuditCli(Arrays.copyOfRange(args, 1, args.length)));
+            return;
+        }
         // The subprocess-host contract: one task, one JSON document, CWD is the workspace.
         if (args.length >= 1 && args[0].equals("run")) {
             RunVerb.main(Arrays.copyOfRange(args, 1, args.length));
@@ -480,13 +520,15 @@ public final class FamiliarMain {
             double maxUsd = parseMaxUsd(flag(args, "--max-usd", null));
             List<String> addDirs = flags(args, "--add-dir");
             boolean fullAccess = hasFlag(args, "--full-access");
+            String chatSkill = flag(args, "--skill", null);
             List<String> remotes = flags(args, "--remote");
             for (String r : remotes) RemoteTarget.validateSpec(r);
             try {
                 SavedModels.Choice onModel = chosenOrExit(flag(args, "--drive", DEFAULT_DRIVE), modelFlag, Auto.Job.of("chat", "B", true, root));
                 ChatRepl chat = new ChatRepl(root, onModel.drive(), onModel.model(), mode, turns, flag(args, "--from", null))
                         .entry(onModel.entry())
-                        .fullAccess(fullAccess);
+                        .fullAccess(fullAccess)
+                        .skill(chatSkill);
                 if (maxUsd > 0) chat.budget(maxUsd);
                 for (String d : addDirs) chat.addDir(Path.of(d));
                 for (String r : remotes) chat.addRemote(r);
@@ -1234,18 +1276,19 @@ public final class FamiliarMain {
 
             CHAT — sit down and talk to it (no host, no editor, no browser)
               chat [project] [--mode ask] [--model NAME] [--drive URL] [--from ID] [--max-turns N]
-                   [--max-usd N] [--add-dir DIR]... [--full-access] [--remote HOST]...
+                   [--max-usd N] [--skill NAME] [--add-dir DIR]... [--full-access] [--remote HOST]...
                                                 a conversation in one project. Just talk — replies
                                                 stream live, history persists across turns, and it
                                                 asks before writing or running anything. Type /help
                                                 inside chat for all slash commands (/status, /model,
-                                                /effort, /web, /compact, /budget, /add-dir,
-                                                /full-access, /remote). You can also ask in chat to
-                                                inspect, switch, load locally, configure, or consult
-                                                another model.
+                                                /effort, /web, /skill, /agents, /compact, /budget,
+                                                /add-dir, /full-access, /remote). You can also ask in
+                                                chat to inspect, switch, load locally, configure, or
+                                                consult another model.
                                                 Modes: plan (never acts) · ask (default) · auto-edit ·
                                                 yolo (never asks).
                 --model NAME                    saved model name or model id for this session
+                --skill NAME                    pin a specialist skill (e.g. ui-designer, ui-critic, verifier)
                 --max-usd N                     optional per-session spend limit in USD (off by default)
                 --add-dir DIR                   allow reading/writing an extra local directory
                 --full-access                   turn off OS sandbox & project confinement for this session
@@ -1293,6 +1336,16 @@ public final class FamiliarMain {
                                                 --wait, --no-web (an ask uses no web in any case)
               reverse [project] [--drive URL]   the repo, backwards: the one prompt that would
                                                 have vibe-coded it from scratch
+
+            ANALYZE — understand a codebase deeply (map, hotspots, focus lenses, rebuild spec, awareness)
+              analyze [path|url ...] [--depth static|quick|standard|deep] [--optimize PROFILE]
+                  [--focus "<prompt|preset>"] [--from-lens SLUG] [--catch-up] [--max-usd N]
+                  [--out FILE] [--format html|md|json|architecture|agents|spec] [--export-context]
+                  [--dry-run] [--yes]           build a persistent architectural map, hotspot & hidden-
+                                                coupling analytics, grounded notes, Focus Lenses, clean-room
+                                                rebuild specs, and offline HTML/SVG briefing. Always shows a
+                                                $0 preflight cost/credit estimate before calling any model.
+                                                Subcommands: status, diff, serve, export, spec, lens, ask, products, stitch.
 
             OPERATIONS — keep a stack healthy
               fix <scope> [ceiling] [incident]  diagnose and repair. scope: <compose-project>,
@@ -1344,6 +1397,8 @@ public final class FamiliarMain {
                                                 assumed, what is not done, its questions (the "report" field)
                 --rules <text|@FILE>            your standing rules for the job, in the system prompt on
                                                 every turn, after the project's conventions
+                --skill <name>                  attach a specialist skill (e.g. ui-designer, ui-critic, verifier) into
+                                                standing instructions (see `codezaiku skills`)
                 --without <name>[,<name>…]      programs the job's commands do not have: each is a stand-in
                                                 that says so and exits 127 (setting run.without)
                 --no-commit                     at the end git is as it was when the job began (HEAD, the branch,
@@ -1388,6 +1443,11 @@ public final class FamiliarMain {
               bedrock models|test <model>|use <model> [--region r] [--profile p]
                                                 the models of your own AWS account (Amazon Bedrock) as CodeZaiku's model. Sign in to AWS first
               doctor                            what is missing or wrong, and how to fix it
+              skills [list|show <name>]         list or inspect built-in, user (~/.codezaiku/skills), and
+                                                project (.codezaiku/skills) specialist skills
+              ui-audit <url|html> [--out <dir>] [--no-dark] [--no-mobile] [--wireframe] [--json]
+                                                capture desktop-light, desktop-dark, and mobile screenshots via native
+                                                headless Chromium CDP and run deterministic UI/contrast/dark-mode checks
               update now|status [--json]        take the latest release (settings kept), and have ResearchZosho's
                                                 own updater do the same; or say what you have
               update auto on|off                CodeZaiku updates itself once a day, beside the version that runs
@@ -2982,12 +3042,18 @@ public final class FamiliarMain {
      */
     public record JobTerms(String check, int checkTimeoutSec, String rules, List<String> without, boolean report, Ceiling ceiling,
                            FamiliarLoop.Carried carried, String followUp, boolean noCommit, boolean plan, boolean noWeb,
-                           FamiliarLoop.Progress progress, boolean line, String worktree, Runnable beforeEnd) {
-        public static final JobTerms NONE = new JobTerms(null, 180, null, List.of(), false, null, null, null, false, false, false, null, false, null, null);
+                           FamiliarLoop.Progress progress, boolean line, String worktree, Runnable beforeEnd, String skill) {
+        public JobTerms(String check, int checkTimeoutSec, String rules, List<String> without, boolean report, Ceiling ceiling,
+                        FamiliarLoop.Carried carried, String followUp, boolean noCommit, boolean plan, boolean noWeb,
+                        FamiliarLoop.Progress progress, boolean line, String worktree, Runnable beforeEnd) {
+            this(check, checkTimeoutSec, rules, without, report, ceiling, carried, followUp, noCommit, plan, noWeb, progress, line, worktree, beforeEnd, null);
+        }
+
+        public static final JobTerms NONE = new JobTerms(null, 180, null, List.of(), false, null, null, null, false, false, false, null, false, null, null, null);
 
         /** Only what the model is told of a detached HEAD in a worktree (run.WorktreeBranch#kickoff); null: none. */
         public static JobTerms worktreeOnly(String note) {
-            return note == null ? NONE : new JobTerms(null, 180, null, List.of(), false, null, null, null, false, false, false, null, false, note, null);
+            return note == null ? NONE : new JobTerms(null, 180, null, List.of(), false, null, null, null, false, false, false, null, false, note, null, null);
         }
 
         /**
@@ -2996,7 +3062,7 @@ public final class FamiliarMain {
          * place on its server is given back and before the group ends (JobGroup); not when the program is ending.
          */
         public JobTerms withBeforeEnd(Runnable r) {
-            return new JobTerms(check, checkTimeoutSec, rules, without, report, ceiling, carried, followUp, noCommit, plan, noWeb, progress, line, worktree, r);
+            return new JobTerms(check, checkTimeoutSec, rules, without, report, ceiling, carried, followUp, noCommit, plan, noWeb, progress, line, worktree, r, skill);
         }
 
         FamiliarLoop applyTo(FamiliarLoop loop) {
@@ -3091,7 +3157,7 @@ public final class FamiliarMain {
         if (terms.followUp() != null) GivenAddresses.personSaid(terms.followUp());   // a later round's words are the person's too
         // C/M/R task-shape (SPEC_CODEZAIKU_AS_FAMILIAR §6): resolve the mode, surface it with evidence, and
         // prepend its shaping guidance to the goal so the small model gets the right posture.
-        CodeMode mode = CodeMode.resolve(root, goal, modeOverride);
+        CodeMode mode = CodeMode.resolve(root, goal, modeOverride, terms.skill());
         System.out.println("code-mode: " + mode + " — " + CodeMode.evidence(root, goal, mode));
         // Project DNA (§17.6): load this project's accumulated CONVENTIONS into context so the familiar follows
         // the codebase's norms (fed via the MCP record_convention tool from bondholder accept/correct events).
@@ -3148,6 +3214,18 @@ public final class FamiliarMain {
         var tools = terms.plan() ? ToolRegistry.readOnly(root, lsp)   // a plan only: the tools a review has
                 : ToolRegistry.standard(root, lsp); // no gate; lsp powers edit_file fallback + replace_symbol
         if (!terms.plan()) tools.withGit(root, false);   // with git.push on only: push, fetch and pull requests by CodeZaiku (an ACP client is asked as well)
+        if (SubagentRunner.enabledForModel(chosenModel.drive(), chosenModel.model()) && !SubagentRunner.inSubagent()) {
+            tools.add(new SubagentTool(new SubagentRunner(), null, root, chosenModel.drive(), chosenModel.model(),
+                    terms.ceiling(), terms.plan()));
+        }
+        if (terms.skill() != null && !terms.skill().isBlank()) {
+            String sk = terms.skill().strip().toLowerCase(Locale.ROOT);
+            if ("ui-designer".equals(sk) || "ui-critic".equals(sk)) {
+                PathScope uiScope = tools.scope() != null ? tools.scope() : new PathScope(root);
+                tools.add(new ReadImageTool(uiScope))
+                        .add(new UiInspectTool(root));
+            }
+        }
         if (hooks != null && hooks.listener() != null) tools.listener(hooks.listener());
         if (terms.progress() != null) terms.progress().ledger(() -> tools.scope() == null ? List.of() : tools.scope().written());   // a status file's files so far
         // Tools the host brought: the MCP servers an ACP client named in session/new, already started and listed.
@@ -3563,6 +3641,12 @@ public final class FamiliarMain {
             }
             String origin = rt.uncommitted() ? "the working tree against HEAD, new files included" : scopeSpec.startsWith("@") ? "supplied patch" : "git diff " + scopeSpec;
             evidence = "\n\nTHE CHANGE UNDER REVIEW (" + origin + "):\n" + "```diff\n" + shown + "\n```\n";
+            Set<String> diffFiles = new LinkedHashSet<>();
+            for (String dl : diff.split("\\R")) {
+                if (dl.startsWith("+++ b/")) diffFiles.add(dl.substring(6).strip());
+            }
+            String mapNote = AnalysisAwareness.reviewEnrichment(root, diffFiles);
+            if (!mapNote.isEmpty()) evidence = evidence + "\n" + mapNote + "\n";
         }
         // The model quotes the offending CODE; the harness computes the line (org.codezaiku.review).
         // Asking a model for file:line makes it do arithmetic over hunk headers, which is the usual
@@ -4324,6 +4408,71 @@ public final class FamiliarMain {
         } catch (RuntimeException e) {
             System.err.println("gate load failed for '" + name + "': " + e.getMessage());
             return null;
+        }
+    }
+
+    /** CLI handler for {@code codezaiku ui-audit <url|html> [--out <dir>] [--no-dark] [--no-mobile] [--wireframe] [--json]}. */
+    private static int runUiAuditCli(String[] args) {
+        if (args.length == 0 || "--help".equals(args[0]) || "-h".equals(args[0])) {
+            System.err.println("usage: codezaiku ui-audit <url|html-file> [--out <dir>] [--no-dark] [--no-mobile] [--wireframe] [--settle-ms <ms>] [--json]");
+            return 2;
+        }
+        String target = null;
+        Path outDir = null;
+        boolean checkDark = true;
+        boolean includeMobile = true;
+        boolean wireframe = false;
+        boolean jsonOut = false;
+        int settleMs = 900;
+        for (int i = 0; i < args.length; i++) {
+            String a = args[i];
+            if ("--out".equals(a) && i + 1 < args.length) outDir = Path.of(args[++i]).toAbsolutePath().normalize();
+            else if ("--no-dark".equals(a)) checkDark = false;
+            else if ("--no-mobile".equals(a)) includeMobile = false;
+            else if ("--wireframe".equals(a)) wireframe = true;
+            else if ("--json".equals(a)) jsonOut = true;
+            else if ("--settle-ms".equals(a) && i + 1 < args.length) settleMs = Integer.parseInt(args[++i]);
+            else if (!a.startsWith("-") && target == null) target = a;
+            else {
+                System.err.println("ui-audit: unknown option '" + a + "'");
+                return 2;
+            }
+        }
+        if (target == null || target.isBlank()) {
+            System.err.println("ui-audit: target URL or HTML file is required.");
+            return 2;
+        }
+        Path cwd = Path.of(".").toAbsolutePath().normalize();
+        if (outDir == null) outDir = cwd.resolve(".codezaiku").resolve("ui-audit");
+        try {
+            BrowserAudit.Report report = BrowserAudit.audit(new BrowserAudit.Options(
+                    target, cwd, outDir, true, checkDark, includeMobile, wireframe, settleMs, List.of()));
+            if (jsonOut) {
+                System.out.println(new ObjectMapper().writerWithDefaultPrettyPrinter().writeValueAsString(report.toJson()));
+            } else {
+                UiAuditRules.Scorecard sc = report.scorecard();
+                System.out.println("UI Audit: " + report.url());
+                System.out.printf(Locale.ROOT, "Score: %d/20 (%s) — layout %d/4, theme %d/4, contrast %d/4, responsive %d/4, craft %d/4%n",
+                        sc.total(), sc.band(), sc.layout(), sc.theme(), sc.contrast(), sc.responsive(), sc.craft());
+                System.out.printf(Locale.ROOT, "Findings: %d P0, %d P1, %d P2, %d P3%n",
+                        sc.p0Count(), sc.p1Count(), sc.p2Count(), sc.p3Count());
+                for (UiAuditRules.ViewportReport v : report.viewports()) {
+                    System.out.printf(Locale.ROOT, "  [%s/%s %dx%d] overflow=%dpx avgLum=%.3f toggle=%s consoleErr=%d pageErr=%d -> %s%n",
+                            v.label(), v.theme(), v.width(), v.height(), v.horizontalOverflowPx(),
+                            v.paint() == null ? 0.0 : v.paint().avgLuminance(),
+                            v.themeToggleFound() ? "yes" : "no",
+                            v.consoleErrors().size(), v.pageErrors().size(),
+                            v.screenshotPath() == null ? "(unsaved)" : v.screenshotPath());
+                }
+                for (UiAuditRules.Finding f : report.findings()) {
+                    System.out.printf(Locale.ROOT, "  [%s] (%s/%s/%s) %s — %s%n",
+                            f.severity(), f.ruleId(), f.viewport(), f.theme(), f.message(), f.evidence());
+                }
+            }
+            return report.scorecard().p0Count() > 0 ? 1 : 0;
+        } catch (Exception e) {
+            System.err.println("ui-audit: " + e.getMessage());
+            return 1;
         }
     }
 

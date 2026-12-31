@@ -24,6 +24,8 @@ import org.codezaiku.loop.FamiliarLoop;
 import org.codezaiku.mcp.McpJobs;
 import org.codezaiku.redact.Redactor;
 import org.codezaiku.review.ReviewReport;
+import org.codezaiku.skills.Skill;
+import org.codezaiku.skills.SkillRegistry;
 import org.codezaiku.tools.WebLedger;
 import org.codezaiku.verify.ProjectTests;
 
@@ -179,6 +181,10 @@ public final class RunVerb {
         catch (IllegalArgumentException e) { return e.getMessage(); }
         Path workspace = a.workspace.toAbsolutePath().normalize();
         if (a.continueId != null) { String why = continueRefusal(a.continueId, workspace); if (why != null) return why; }
+        if (a.skill != null && !a.skill.isBlank() && SkillRegistry.find(workspace, a.skill).isEmpty()) {
+            return "Unknown skill '" + a.skill + "'. Available skills: "
+                    + String.join(", ", SkillRegistry.list(workspace).stream().map(Skill::name).toList());
+        }
         if (a.maxUsd != null) return FamiliarMain.ceilingRefusal(verb.equals("run") ? "code" : "review", a.drive, a.model, workspace);   // an ask is priced as a review is
         return null;
     }
@@ -423,8 +429,17 @@ public final class RunVerb {
                           + ". Read each one before you change it: it holds what is on disk now, which may differ from what you wrote.");
             }
             WorktreeBranch wb = branch;
-            return new FamiliarMain.JobTerms(a.check, a.checkTimeout, a.rules, a.without, a.report && !a.plan, ceiling, carried, follow, a.noCommit, a.plan, a.noWeb,
-                    this, true, wb == null ? null : wb.kickoff(), null);
+            String effectiveRules = a.rules;
+            if (a.skill != null && !a.skill.isBlank()) {
+                Skill s = SkillRegistry.find(workspace, a.skill).orElse(null);
+                if (s != null) {
+                    effectiveRules = (effectiveRules == null || effectiveRules.isBlank())
+                            ? s.toPromptBlock()
+                            : s.toPromptBlock() + "\n" + effectiveRules;
+                }
+            }
+            return new FamiliarMain.JobTerms(a.check, a.checkTimeout, effectiveRules, a.without, a.report && !a.plan, ceiling, carried, follow, a.noCommit, a.plan, a.noWeb,
+                    this, true, wb == null ? null : wb.kickoff(), null, a.skill);
         }
 
         /**
@@ -452,6 +467,10 @@ public final class RunVerb {
          * refused in a sentence, returned. Null when the job goes on.
          */
         String takeFresh() {
+            if (a.skill != null && !a.skill.isBlank() && SkillRegistry.find(workspace, a.skill).isEmpty()) {
+                return "Unknown skill '" + a.skill + "'. Available skills: "
+                        + String.join(", ", SkillRegistry.list(workspace).stream().map(Skill::name).toList());
+            }
             if (!a.keep || earlier != null) return null;
             KeptJobs.prune();
             String id = a.taskId != null && !a.taskId.isBlank() ? a.taskId : KeptJobs.madeId();
@@ -1013,6 +1032,8 @@ public final class RunVerb {
         boolean report;
         /** --rules <text|@FILE>: the caller's standing rules for the job. */
         String rules;
+        /** --skill <name>: specialist skill (e.g. ui-designer, verifier) pinned into standing instructions. */
+        String skill;
         /** --without <name>[,<name>…]: programs the job's commands do not have; the setting run.without gives the default. */
         List<String> without = Without.parse(Config.get("CODEZAIKU_RUN_WITHOUT", ""));
         /** --max-usd <amount>: the most the run may spend. */
@@ -1102,6 +1123,10 @@ public final class RunVerb {
             RUN_OWN.put("--keep", new Opt(null, (a, v) -> a.keep = true));
             RUN_OWN.put("--no-commit", new Opt(null, (a, v) -> a.noCommit = true));
             RUN_OWN.put("--open-refs", new Opt(null, (a, v) -> a.openRefs = true));
+            RUN_OWN.put("--skill", new Opt("<name>", (a, v) -> {
+                a.skill = v.strip();
+                if (a.skill.isEmpty()) throw new IllegalArgumentException("--skill needs a skill name");
+            }));
             RUN_OWN.put("--continue", new Opt("<id>", (a, v) -> {
                 a.continueId = v.strip();
                 if (a.continueId.isEmpty()) throw new IllegalArgumentException("--continue needs a job id");
@@ -1253,6 +1278,7 @@ public final class RunVerb {
             if (check != null) o.put("check", check);
             o.put("checkTimeout", checkTimeout);
             if (rules != null) o.put("rules", rules);
+            if (skill != null && !skill.isBlank()) o.put("skill", skill);
             ArrayNode w = o.putArray("without");
             without.forEach(w::add);
             o.put("report", report);
@@ -1275,6 +1301,7 @@ public final class RunVerb {
             if (!given.contains("--check") && kept.has("check")) check = kept.path("check").asText();
             if (!given.contains("--check-timeout") && kept.has("checkTimeout")) checkTimeout = kept.path("checkTimeout").asInt(checkTimeout);
             if (!given.contains("--rules") && kept.has("rules")) rules = kept.path("rules").asText();
+            if (!given.contains("--skill") && kept.has("skill")) skill = kept.path("skill").asText();
             if (!given.contains("--without") && kept.has("without")) { List<String> w = new ArrayList<>(); kept.path("without").forEach(n -> w.add(n.asText())); without = w; }
             if (!given.contains("--report") && kept.has("report")) report = kept.path("report").asBoolean(false);
             if (!given.contains("--no-commit") && kept.has("noCommit")) noCommit = kept.path("noCommit").asBoolean(false);

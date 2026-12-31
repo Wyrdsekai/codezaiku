@@ -424,7 +424,11 @@ In the group a command is what it was before, with these differences:
 - `id` shows your supplementary groups as `nogroup`, as it already did for a command whose network was closed; what you can read
   through them stays readable;
 - `kill -9 -1` reaches the processes of its own command, not the job's other commands, the group's first process or CodeZaiku;
-- `/proc` is still the machine's: `/proc/self` gives the command's number outside the group, and `$$` its number inside;
+- each command in the group mounts a read-only `/proc` of the group's own PID namespace (where the kernel permits it),
+  so no host process appears in `/proc`, PID 1 carries an empty environment, and commands and their children can read
+  their own `/proc/self/stat` and `/proc/self/maps` (needed by runtimes such as Node.js `process.memoryUsage()`) while
+  listing `/proc` stays refused; where the kernel refuses that mount, `/proc` stays the machine's with only the system
+  files readable;
 - the command's first process sees its parent's number as 0, since its parent, the sandbox's helper, lies outside the group: a
   program that watches its parent's number to learn that it was orphaned meets 0 from the start.
 

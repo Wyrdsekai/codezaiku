@@ -29,6 +29,8 @@ org.codezaiku.NoticeProcessTest
 org.codezaiku.InstallCountProcessTest
 org.codezaiku.acp.AcpServerTest
 org.codezaiku.acp.McpServerFolderTest
+org.codezaiku.analyze.AnalyzeCliAndWebTest
+org.codezaiku.analyze.WebAnalyzeHttpTest
 org.codezaiku.chat.ChatInterruptProcessTest
 org.codezaiku.chat.ChatTasksTest
 # a chat's turn begins its project's guard, whose helper is Python (found by a trace of the first tier: no word of the look shows it)
@@ -112,6 +114,7 @@ org.codezaiku.run.SkillFilesTest
 org.codezaiku.run.StatusFileTest
 org.codezaiku.run.WorkspaceFilesTest
 org.codezaiku.run.WorktreeBranchTest
+org.codezaiku.subagent.WorktreePoolTest
 org.codezaiku.tools.FileToolsPinTest
 org.codezaiku.tools.GitWriteBoundaryTest
 org.codezaiku.tools.GitWriteDetectionTest

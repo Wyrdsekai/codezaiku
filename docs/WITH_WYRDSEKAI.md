@@ -127,6 +127,6 @@ signal. [PLATFORMS.md](PLATFORMS.md) has the detail.
 ## The other two surfaces
 
 The CLI subprocess is the simplest integration, not the only one. `codezaiku mcp` exposes every
-surface — coding, ops, review, research, security — as MCP tools, and `codezaiku acp` speaks Agent
+surface — coding, analyze, ops, review, research, security — as MCP tools, and `codezaiku acp` speaks Agent
 Client Protocol v1 with streaming and mid-run cancellation. Both are described in
 [DEPLOYING_AS_A_BACKEND.md](DEPLOYING_AS_A_BACKEND.md).

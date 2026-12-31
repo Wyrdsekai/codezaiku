@@ -77,6 +77,12 @@ class FileActsByPathTest {
                 "the program's own launcher, at setup");
         may("org.codezaiku.acp.AcpServer", 2,
                 "the folder an ACP client names, looked at when its session begins, before any job; the console's own stream, which is no path");
+        may("org.codezaiku.analyze.AnalysisStore", 25,
+                "~/.codezaiku/analysis (owner-only 0700/0600 atomic snapshots, lenses, exports, checkpoints, latest-run resume lookup, cross-repo topology registry.json, mtime-checked LRU cache, and workspace/commit lookup); user-requested --out / --export-context files with symlinks refused; and checking whether a user-named target folder exists");
+        may("org.codezaiku.analyze.AnalyzeGit", 2,
+                "~/.codezaiku/analysis/clones/<slug> for safely cloning remote git URLs with hooks, symlinks, and file:// protocol disabled");
+        may("org.codezaiku.analyze.SpecBuildRunner", 27,
+                "reads user-named rebuild-spec.json / milestone markdown files (including skill-matching prompt reads), manages owner-only 0700/0600 build ledgers and materialized prompts under ~/.codezaiku/analysis/builds, and ensures the user-named target workspace folder exists before launching sandboxed milestone jobs");
         may("org.codezaiku.chat.ChatConsent", 8,
                 "the consent lists in ~/.codezaiku/chat; canonicalizing paths (exists, toRealPath, readSymbolicLink) so escaping symlinks cannot bypass outside-root or sensitive-path prompts; and whether a file a command names exists, which only chooses whether the person is asked");
         may("org.codezaiku.chat.ChatJournal", 19,
@@ -195,6 +201,10 @@ class FileActsByPathTest {
                 "the workspace's own real path, and /dev/null for git's input");
         may("org.codezaiku.run.WorktreeBranch", 11,
                 "~/.codezaiku/worktree-branch; the worktree's own real path as a key");
+        may("org.codezaiku.skills.SkillRegistry", 6,
+                "user-owned skills under ~/.codezaiku/skills/<name>/SKILL.md (no link followed, size-capped); project skills go by Descent");
+        may("org.codezaiku.subagent.WorktreePool", 3,
+                "~/.codezaiku/worktrees/<project-hash> (owner-only 0700 dir for isolated git worktrees) and git's working directory");
         may("org.codezaiku.tools.EditTelemetry", 2,
                 "the telemetry file the person names");
         may("org.codezaiku.tools.OutputStore", 5,
@@ -211,6 +221,8 @@ class FileActsByPathTest {
                 "the person's mise installs and /proc/meminfo");
         may("org.codezaiku.tools.SyntaxCheck", 1,
                 "whether the project's .venv has a python (a link to the system's, followed as the shell would): it only picks the interpreter of a check run in the sandbox");
+        may("org.codezaiku.ui.BrowserAudit", 10,
+                "headless browser discovery (Playwright cache and system Chrome/Chromium paths), isolated temporary CDP profile directory creation/cleanup, and explicit CLI --out directory writes; project files go strictly via Descent");
         may("org.codezaiku.verify.ProjectTests", 1,
                 "the working folder of the sandboxed test command, a folder of the project chosen by descent");
         may("org.codezaiku.verify.Timeout", 10,

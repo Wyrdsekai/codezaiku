@@ -20,6 +20,8 @@ import org.codezaiku.exec.Descent;
 import org.codezaiku.library.Library;
 import org.codezaiku.loop.FamiliarLoop;
 
+import org.codezaiku.skills.Skill;
+import org.codezaiku.skills.SkillRegistry;
 import org.codezaiku.Config;
 import org.codezaiku.FamiliarMain;
 /**
@@ -88,6 +90,8 @@ public final class DelegateTool implements Tool {
         props.putObject("kind").put("type", "string")
                 .put("description", "code (default): build/change software here. research: "
                         + "investigate a question on the web and report cited findings.");
+        props.putObject("skill").put("type", "string")
+                .put("description", "Optional specialist skill name (e.g. 'ui-designer', 'verifier', or a user/project skill).");
         props.putObject("max_turns").put("type", "integer")
                 .put("description", "Sub-agent turn budget (default 25, max 100).");
         props.putObject("model").put("type", "string")
@@ -105,6 +109,17 @@ public final class DelegateTool implements Tool {
         int maxTurns = Math.max(1, Math.min(MAX_DELEGATE_TURNS, args.path("max_turns").asInt(25)));
 
         String kind = args.path("kind").asText("code");
+        String skillName = args.path("skill").asText("").strip();
+        Skill resolvedSkill = null;
+        if (!skillName.isEmpty()) {
+            var found = SkillRegistry.find(projectRoot, skillName);
+            if (found.isEmpty()) {
+                return "ERROR: unknown skill '" + skillName + "'. Available: "
+                        + String.join(", ", SkillRegistry.list(projectRoot).stream().map(Skill::name).toList());
+            }
+            resolvedSkill = found.get();
+        }
+        final Skill activeSkill = resolvedSkill;
         String driveUrl = Config.get("CODEZAIKU_DELEGATE_DRIVE", chatDriveUrl);
         String model = Config.get("CODEZAIKU_DELEGATE_MODEL", chatModel);
         String effort = null;
@@ -180,7 +195,8 @@ public final class DelegateTool implements Tool {
                 FamiliarLoop.Result r;
                 // The initiative channel: a colleague volunteers what the task did not ask for.
                 // Sub-agents are told to flag it; the digest carries it into the conversation.
-                String fullTask = task + "\n\nIf you discover something that CONTRADICTS this "
+                String fullTask = (activeSkill != null ? activeSkill.toPromptBlock() + "\n" : "")
+                        + task + "\n\nIf you discover something that CONTRADICTS this "
                         + "task's premise or clearly matters beyond it, begin your final summary "
                         + "with 'WORTH NOTING: <it>' before the result.";
                 DriveClient drive = new DriveClient(runDriveUrl, runModel).effort(runEffort);

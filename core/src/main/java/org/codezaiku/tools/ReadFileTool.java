@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.List;
 
 import org.codezaiku.Config;
+import org.codezaiku.exec.Sandbox;
 /**
  * Read a file, with a read-guard for the small window (little-coder / smallcode pattern): a too-large
  * file is NOT dumped — it returns its head plus a directive to grep then read a specific range via
@@ -27,9 +28,21 @@ public final class ReadFileTool implements Tool {
     // few extra round trips of a smaller history. Re-transmission dominates, not window pressure —
     // measured context high-water on these runs never exceeded ~26% of the window.
     // Still env-settable so the experiment is repeatable; the default is the measured choice.
-    private static final int CAP = Config.getInt("CODEZAIKU_READ_CAP", 12_000);
+    static final int LOCAL_CAP = 12_000;
+    static final int HOSTED_CAP = 48_000;
     private static final int HEAD_LINES = 60;  // lines of a too-large file shown for structure
     private final PathScope scope;
+
+    private int capFor() {
+        String configured = Config.get("CODEZAIKU_READ_CAP");
+        if (configured != null && !configured.isBlank()) {
+            try {
+                int v = Integer.parseInt(configured.strip());
+                if (v > 0) return v;
+            } catch (NumberFormatException ignored) { }
+        }
+        return Sandbox.isHosted(scope.root()) ? HOSTED_CAP : LOCAL_CAP;
+    }
 
     public ReadFileTool(PathScope scope) {
         this.scope = scope;
@@ -95,12 +108,12 @@ public final class ReadFileTool implements Tool {
             int start = Math.max(0, offset > 0 ? offset - 1 : 0);
             if (start >= total) return "ERROR: offset " + offset + " is past end of file (" + total + " lines)";
             int end = limit > 0 ? Math.min(total, start + limit) : total;
-            return "(lines " + (start + 1) + "-" + end + " of " + total + ")\n" + cap(String.join("\n", lines.subList(start, end)), rel, start + 1);
+            return "(lines " + (start + 1) + "-" + end + " of " + total + ")\n" + cap(String.join("\n", lines.subList(start, end)), rel, start + 1, capFor());
         }
 
         String whole = String.join("\n", lines);
         if (whole.isEmpty()) return "(empty file)";
-        if (whole.length() <= CAP) return whole;
+        if (whole.length() <= capFor()) return whole;
 
         int head = Math.min(HEAD_LINES, total);
         // The next call written out whole: a small model copies a literal and garbles a template (Kimi Code's read result carries the
@@ -113,9 +126,9 @@ public final class ReadFileTool implements Tool {
     }
 
     /** A range cut at the cap says where it stopped and the call that continues it, written out whole. */
-    private static String cap(String s, String rel, int firstLine) {
-        if (s.length() <= CAP) return s;
-        String kept = s.substring(0, CAP);
+    private static String cap(String s, String rel, int firstLine, int limit) {
+        if (s.length() <= limit) return s;
+        String kept = s.substring(0, limit);
         int linesKept = (int) kept.chars().filter(c -> c == '\n').count();
         int next = firstLine + linesKept;
         return kept + "\n...[cut after line " + (next - 1) + "; the range continues: read_file(path=\"" + rel + "\", offset=" + next + ", limit=200)]";

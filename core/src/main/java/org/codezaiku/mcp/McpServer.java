@@ -6,12 +6,17 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.FamiliarMain;
 import org.codezaiku.Notice;
+import org.codezaiku.analyze.AnalyzeCli;
+import org.codezaiku.analyze.AnalyzeGit;
+import org.codezaiku.analyze.AnalyzeModel;
 import org.codezaiku.exec.RulePaths;
 import org.codezaiku.loop.FamiliarLoop;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import org.codezaiku.library.ProjectConventions;
@@ -20,11 +25,15 @@ import org.codezaiku.ops.OpsAuthority;
 import org.codezaiku.ops.OpsDiscovery;
 import org.codezaiku.research.ResearchMemory;
 import org.codezaiku.tools.GivenAddresses;
+import org.codezaiku.tools.ImpactOfTool;
+import org.codezaiku.tools.QueryRepoMapTool;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
@@ -427,6 +436,89 @@ public final class McpServer {
                 "Show a project's accumulated conventions (its coding DNA).",
                 schema(new String[]{"project"},
                         prop("project", "string", "Absolute path to the project directory."))));
+        tools.add(tool("analyze",
+                "Run `codezaiku analyze` on one or more repositories to build or refresh a grounded architectural map, "
+                + "graph/git hotspot analytics, Focus Lenses, and offline briefings. Defaults to depth='static' ($0 "
+                + "deterministic scan + saved map, immediately enabling query_repo_map and impact_of). Pass "
+                + "preflightOnly:true to preview file counts, shard routing, and cost/time estimates at $0. For "
+                + "LLM-backed runs (depth quick|standard|deep or focus), pass approveSpend:true (and optional maxUsd) "
+                + "after reviewing preflight estimates; use async:true for long LLM runs and poll job_status.",
+                schema(new String[]{"project"},
+                        prop("project", "string", "Absolute path to the repository directory (or remote HTTPS/SSH git URL)."),
+                        stringArrayProp("extraProjects", "Optional additional local repo paths or git URLs to analyze together as one multi-repo workspace."),
+                        prop("depth", "string", "Optional analysis depth: static ($0 deterministic, default) | quick | standard | deep."),
+                        prop("optimize", "string", "Optional routing profile: local-only | hybrid | cost | balanced (default) | speed | quality."),
+                        prop("model", "string", "Optional saved model name or model ID for the Deep reasoning seat."),
+                        prop("fastModel", "string", "Optional saved model name or model ID for the Fast extraction seat."),
+                        prop("focus", "string", "Optional Focus Lens prompt or preset slug (scaling, security, reliability, onboarding, migration, performance, ai-readiness, rebuild). Reuses an existing saved Base snapshot at $0 base cost."),
+                        prop("lensName", "string", "Optional explicit slug for the Focus Lens."),
+                        prop("fromLens", "string", "Optional prior Focus Lens slug to chain from."),
+                        prop("catchUp", "boolean", "If true, incrementally refresh only modules changed since the last snapshot."),
+                        prop("fresh", "boolean", "If true, force a fresh run even if the same commit was already analyzed."),
+                        prop("resume", "boolean", "If true, resume an interrupted multi-wave/multi-shard run from saved checkpoints."),
+                        prop("preflightOnly", "boolean", "If true, run the $0 preflight scan and cost/time estimate only without calling any model."),
+                        prop("approveSpend", "boolean", "Must be true to execute an LLM-backed run (depth != static or focus set); when false/omitted, returns the $0 preflight estimate without spending tokens."),
+                        prop("maxUsd", "number", "Optional maximum USD spend ceiling for LLM-backed runs."),
+                        stringArrayProp("excludes", "Optional path or glob patterns to exclude (e.g. generated/, vendor/)."),
+                        prop("out", "string", "Optional file path to write the rendered briefing."),
+                        prop("format", "string", "Optional output format when 'out' is set: html (default) | md | json | architecture | agents | spec | spec-json."),
+                        prop("exportContext", "boolean", "If true, write living ARCHITECTURE.md and AGENTS.md into the project root."),
+                        prop("json", "boolean", "If true, return machine-readable JSON output."),
+                        prop("async", "boolean", "If true, run in the background and return a job id to poll with job_status."))));
+        tools.add(tool("analyze_spec",
+                "Generate an executable Clean-Room Rebuild Specification (`REBUILD_SPEC.md`, `rebuild-spec.json`, and "
+                + "phased `milestones/M01-*.md` files for `codezaiku decompose`) from a repository or existing saved "
+                + "`codezaiku analyze` snapshot ($0 base + Focus Lens reuse). Defaults to depth='static' ($0 deterministic "
+                + "resolved route chains, DTO/persistence schemas, CLI/template inventory, and milestone skeleton). Pass "
+                + "preflightOnly:true to preview estimates at $0; for LLM-synthesized specs (depth='standard'), pass "
+                + "approveSpend:true (and optional maxUsd).",
+                schema(new String[]{"project"},
+                        prop("project", "string", "Absolute path to the repository directory (or remote HTTPS/SSH git URL)."),
+                        stringArrayProp("extraProjects", "Optional additional local repo paths or git URLs matching a multi-repo workspace."),
+                        prop("targetStack", "string", "Optional target language/framework stack for porting or modernizing (e.g. 'Go + React + SQLite')."),
+                        prop("scope", "string", "Optional subsystem scope to extract instead of the whole product."),
+                        prop("fixFindings", "boolean", "If true (default), fold confirmed security/reliability findings into clean-room requirements."),
+                        prop("depth", "string", "Optional depth: static ($0 deterministic, default) | standard (3-pass grounded LLM spec)."),
+                        prop("optimize", "string", "Optional routing profile: local-only | hybrid | cost | balanced (default) | speed | quality."),
+                        prop("model", "string", "Optional saved model name or model ID."),
+                        prop("preflightOnly", "boolean", "If true, return the $0 preflight surface summary and cost estimate only."),
+                        prop("approveSpend", "boolean", "Must be true to execute an LLM-backed spec (depth='standard'); otherwise returns $0 preflight."),
+                        prop("maxUsd", "number", "Optional maximum USD spend ceiling."),
+                        prop("out", "string", "Optional output file or directory to write REBUILD_SPEC.md and milestones/."),
+                        prop("format", "string", "Optional output format when 'out' is a file: md (default) | json."),
+                        prop("json", "boolean", "If true, return structured rebuild-spec JSON."),
+                        prop("async", "boolean", "If true, run in the background and return a job id to poll with job_status."))));
+        tools.add(tool("analyze_products",
+                "Inspect and manage $0 cross-repo product topology across all analyzed repositories: list detected "
+                + "multi-repo products, cross-repo contract links, and missing companion repos (action='list', default); "
+                + "stitch member repos into one unified product snapshot at $0 (action='stitch'); or record explicit "
+                + "topology overrides (action='link', 'unlink', 'ignore-missing').",
+                schema(new String[]{},
+                        prop("action", "string", "Action: list (default) | stitch | link | unlink | ignore-missing."),
+                        stringArrayProp("repos", "Repository names, paths, or a product ID (for stitch: 2+ repos or 1 productId; for link/unlink: 2 repos)."),
+                        prop("target", "string", "Missing-repo candidate name for action='ignore-missing' (or single productId for action='stitch')."),
+                        prop("productName", "string", "Optional custom product name for action='stitch' or action='link'."),
+                        prop("out", "string", "Optional output file path for action='stitch'."),
+                        prop("format", "string", "Optional export format when 'out' is set on stitch: html (default) | md | json | architecture | agents."),
+                        prop("json", "boolean", "If true, return machine-readable JSON output."),
+                        prop("async", "boolean", "If true, run in the background and return a job id to poll with job_status."))));
+        tools.add(tool("query_repo_map",
+                "Query a saved `codezaiku analyze` architectural map for a project ($0, instant, read-only): "
+                + "module overview (parts), component detail (part), dependency path (path), Focus Lenses (lens), "
+                + "or BM25 search across grounded findings and notes (search).",
+                schema(new String[]{"project", "mode"},
+                        prop("project", "string", "Absolute path to the project directory."),
+                        prop("mode", "string", "Query mode: parts, part, path, lens, or search."),
+                        prop("query", "string", "Optional module name, lens slug, or search terms."),
+                        prop("from", "string", "Optional source module name when mode='path'."),
+                        prop("to", "string", "Optional target module name when mode='path'."),
+                        prop("limit", "integer", "Optional max hits (default 8)."))));
+        tools.add(tool("impact_of",
+                "Check architectural blast radius, hidden co-change couplings, hotspot/cycle warnings, related tests, "
+                + "and A8 invariants for a file or component in a saved `codezaiku analyze` map ($0, instant, read-only).",
+                schema(new String[]{"project", "target"},
+                        prop("project", "string", "Absolute path to the project directory."),
+                        prop("target", "string", "Relative file path or component name."))));
         tools.add(tool("job_status",
                 "Poll an async tool job submitted with async:true. Returns 'running', or the final result when "
                 + "the job is done/failed.",
@@ -713,6 +805,20 @@ public final class McpServer {
                     String drive = args.path("drive").asText(DEFAULT_DRIVE);
                     return new JobRegistry.ToolResult(FamiliarMain.secure(target, subject, drive), false);
                 }
+                case "analyze":
+                    return runAnalyzeTool(args);
+                case "analyze_spec":
+                    return runAnalyzeSpecTool(args);
+                case "analyze_products":
+                    return runAnalyzeProductsTool(args);
+                case "query_repo_map": {
+                    Path project = Path.of(reqStr(args, "project"));
+                    return new JobRegistry.ToolResult(new QueryRepoMapTool(project).execute(args), false);
+                }
+                case "impact_of": {
+                    Path project = Path.of(reqStr(args, "project"));
+                    return new JobRegistry.ToolResult(new ImpactOfTool(project).execute(args), false);
+                }
                 default:
                     throw new RpcError(-32602, "unknown tool: " + name);
             }
@@ -725,6 +831,296 @@ public final class McpServer {
         } catch (Exception e) {
             return new JobRegistry.ToolResult("tool error: " + e, true);
         }
+    }
+
+    private static JobRegistry.ToolResult runAnalyzeTool(JsonNode args) {
+        String rawProject = reqStr(args, "project").strip();
+        String project = normalizeAnalyzeTarget(rawProject, "project");
+        List<String> targets = new ArrayList<>();
+        targets.add(project);
+        JsonNode extras = args.get("extraProjects");
+        if (extras != null && !extras.isNull()) {
+            if (!extras.isArray()) throw new ToolInputError("extraProjects must be an array of strings");
+            for (JsonNode item : extras) {
+                if (item.isNull() || item.asText("").isBlank()) continue;
+                targets.add(normalizeAnalyzeTarget(item.asText().strip(), "extraProjects"));
+            }
+        }
+
+        String rawDepth = args.hasNonNull("depth") && !args.get("depth").asText("").isBlank()
+                ? args.get("depth").asText().strip() : "static";
+        AnalyzeModel.Depth depth;
+        try {
+            depth = AnalyzeModel.Depth.parse(rawDepth);
+        } catch (IllegalArgumentException e) {
+            throw new ToolInputError(e.getMessage());
+        }
+
+        String rawOpt = args.hasNonNull("optimize") && !args.get("optimize").asText("").isBlank()
+                ? args.get("optimize").asText().strip() : "balanced";
+        AnalyzeModel.Optimize optimize;
+        try {
+            optimize = AnalyzeModel.Optimize.parse(rawOpt);
+        } catch (IllegalArgumentException e) {
+            throw new ToolInputError(e.getMessage());
+        }
+
+        String focus = args.hasNonNull("focus") ? args.get("focus").asText("").strip() : "";
+        boolean preflightOnly = args.path("preflightOnly").asBoolean(false);
+        boolean approveSpend = args.path("approveSpend").asBoolean(false);
+        boolean needsLlm = depth != AnalyzeModel.Depth.STATIC || !focus.isBlank();
+        boolean approvalRequired = needsLlm && !preflightOnly && !approveSpend;
+
+        List<String> cliArgs = new ArrayList<>(targets);
+        cliArgs.add("--depth");
+        cliArgs.add(depth.wire());
+        cliArgs.add("--optimize");
+        cliArgs.add(optimize.wire());
+
+        addOptArg(cliArgs, "--model", args, "model");
+        addOptArg(cliArgs, "--fast-model", args, "fastModel");
+        if (!focus.isBlank()) {
+            cliArgs.add("--focus");
+            cliArgs.add(focus);
+        }
+        addOptArg(cliArgs, "--lens-name", args, "lensName");
+        addOptArg(cliArgs, "--from-lens", args, "fromLens");
+
+        if (args.hasNonNull("maxUsd")) {
+            if (!args.get("maxUsd").isNumber()) throw new ToolInputError("maxUsd must be a positive number");
+            double v = args.get("maxUsd").asDouble();
+            if (!Double.isFinite(v) || v <= 0.0) throw new ToolInputError("maxUsd must be a positive number");
+            cliArgs.add("--max-usd");
+            cliArgs.add(String.valueOf(v));
+        }
+
+        JsonNode excludes = args.get("excludes");
+        if (excludes != null && !excludes.isNull()) {
+            if (!excludes.isArray()) throw new ToolInputError("excludes must be an array of strings");
+            for (JsonNode ex : excludes) {
+                String pat = ex.asText("").strip();
+                if (!pat.isBlank()) {
+                    cliArgs.add("--exclude");
+                    cliArgs.add(pat);
+                }
+            }
+        }
+
+        addOptArg(cliArgs, "--out", args, "out");
+        if (args.hasNonNull("format") && !args.get("format").asText("").isBlank()) {
+            String fmt = args.get("format").asText().strip().toLowerCase(Locale.ROOT);
+            if (!Set.of("html", "md", "markdown", "json", "architecture", "agents", "spec", "spec-json").contains(fmt)) {
+                throw new ToolInputError("unknown format '" + fmt + "'; use html, md, json, architecture, agents, spec, or spec-json");
+            }
+            cliArgs.add("--format");
+            cliArgs.add(fmt);
+        }
+        if (args.path("exportContext").asBoolean(false)) cliArgs.add("--export-context");
+        if (args.path("catchUp").asBoolean(false)) cliArgs.add("--catch-up");
+        if (args.path("fresh").asBoolean(false)) cliArgs.add("--fresh");
+        if (args.path("resume").asBoolean(false)) cliArgs.add("--resume");
+        if (args.path("json").asBoolean(false)) cliArgs.add("--json");
+
+        if (preflightOnly || approvalRequired) {
+            cliArgs.add("--dry-run");
+        } else if (needsLlm) {
+            cliArgs.add("--yes");
+        }
+
+        CliCapture cap = invokeAnalyzeCli(cliArgs);
+        if (approvalRequired) {
+            String body = cap.combined();
+            String msg = body + (body.endsWith("\n") ? "" : "\n")
+                    + "\nApproval required before calling a model ($0 spent). Review the preflight estimate above "
+                    + "and re-call analyze with approveSpend: true (and optional maxUsd), or use depth: \"static\" "
+                    + "for a $0 deterministic architectural map.";
+            return new JobRegistry.ToolResult(msg, true);
+        }
+        return new JobRegistry.ToolResult(cap.combined(), cap.exitCode() != 0);
+    }
+
+    private static JobRegistry.ToolResult runAnalyzeSpecTool(JsonNode args) {
+        String primary = normalizeAnalyzeTarget(reqStr(args, "project"), "project");
+        List<String> cliArgs = new ArrayList<>();
+        cliArgs.add("spec");
+        cliArgs.add(primary);
+        for (String extra : readStringArray(args, "extraProjects")) {
+            cliArgs.add(normalizeAnalyzeTarget(extra, "extraProjects"));
+        }
+
+        String depth = args.hasNonNull("depth") && !args.get("depth").asText("").isBlank()
+                ? args.get("depth").asText().strip().toLowerCase(Locale.ROOT)
+                : "static";
+        if (!Set.of("static", "standard").contains(depth)) {
+            throw new ToolInputError("unknown depth '" + depth + "'; use static or standard");
+        }
+        boolean preflightOnly = args.path("preflightOnly").asBoolean(false);
+        boolean approveSpend = args.path("approveSpend").asBoolean(false);
+        boolean needsLlm = !"static".equals(depth);
+        boolean approvalRequired = !preflightOnly && needsLlm && !approveSpend;
+
+        cliArgs.add("--depth");
+        cliArgs.add(depth);
+        addOptArg(cliArgs, "--target-stack", args, "targetStack");
+        addOptArg(cliArgs, "--scope", args, "scope");
+        if (args.has("fixFindings") && !args.get("fixFindings").asBoolean(true)) {
+            cliArgs.add("--no-fix-findings");
+        }
+        if (args.hasNonNull("optimize") && !args.get("optimize").asText("").isBlank()) {
+            String opt = args.get("optimize").asText().strip().toLowerCase(Locale.ROOT);
+            if (!Set.of("local-only", "hybrid", "cost", "balanced", "speed", "quality").contains(opt)) {
+                throw new ToolInputError("unknown optimize profile '" + opt + "'");
+            }
+            cliArgs.add("--optimize");
+            cliArgs.add(opt);
+        }
+        addOptArg(cliArgs, "--model", args, "model");
+        if (args.hasNonNull("maxUsd")) {
+            if (!args.get("maxUsd").isNumber()) throw new ToolInputError("maxUsd must be a positive number");
+            double v = args.get("maxUsd").asDouble();
+            if (!Double.isFinite(v) || v <= 0.0) throw new ToolInputError("maxUsd must be a positive number");
+            cliArgs.add("--max-usd");
+            cliArgs.add(String.valueOf(v));
+        }
+        addOptArg(cliArgs, "--out", args, "out");
+        if (args.hasNonNull("format") && !args.get("format").asText("").isBlank()) {
+            String fmt = args.get("format").asText().strip().toLowerCase(Locale.ROOT);
+            if (!Set.of("md", "markdown", "json").contains(fmt)) {
+                throw new ToolInputError("unknown format '" + fmt + "'; use md or json");
+            }
+            cliArgs.add("--format");
+            cliArgs.add(fmt);
+        }
+        if (args.path("json").asBoolean(false)) cliArgs.add("--json");
+
+        if (preflightOnly || approvalRequired) {
+            cliArgs.add("--dry-run");
+        } else if (needsLlm) {
+            cliArgs.add("--yes");
+        }
+
+        CliCapture cap = invokeAnalyzeCli(cliArgs);
+        if (approvalRequired) {
+            String body = cap.combined();
+            String msg = body + (body.endsWith("\n") ? "" : "\n")
+                    + "\nApproval required before calling a model ($0 spent). Review the preflight estimate above "
+                    + "and re-call analyze_spec with approveSpend: true (and optional maxUsd), or use depth: \"static\" "
+                    + "for a $0 deterministic rebuild specification.";
+            return new JobRegistry.ToolResult(msg, true);
+        }
+        return new JobRegistry.ToolResult(cap.combined(), cap.exitCode() != 0);
+    }
+
+    private static JobRegistry.ToolResult runAnalyzeProductsTool(JsonNode args) {
+        String action = args.hasNonNull("action") && !args.get("action").asText("").isBlank()
+                ? args.get("action").asText().strip().toLowerCase(Locale.ROOT) : "list";
+        List<String> cliArgs = new ArrayList<>();
+        switch (action) {
+            case "list" -> {
+                cliArgs.add("products");
+                if (args.path("json").asBoolean(false)) cliArgs.add("--json");
+            }
+            case "stitch" -> {
+                cliArgs.add("stitch");
+                List<String> repos = readStringArray(args, "repos");
+                if (repos.isEmpty() && args.hasNonNull("target") && !args.get("target").asText("").isBlank()) {
+                    repos.add(args.get("target").asText().strip());
+                }
+                if (repos.isEmpty()) {
+                    throw new ToolInputError("action 'stitch' requires 'repos' (2+ repo names/paths) or 'target' (a multi-repo productId)");
+                }
+                for (String r : repos) {
+                    if (r.startsWith("-")) throw new ToolInputError("repo token cannot start with '-': " + r);
+                    cliArgs.add(r);
+                }
+                addOptArg(cliArgs, "--name", args, "productName");
+                addOptArg(cliArgs, "--out", args, "out");
+                if (args.hasNonNull("format") && !args.get("format").asText("").isBlank()) {
+                    String fmt = args.get("format").asText().strip().toLowerCase(Locale.ROOT);
+                    if (!Set.of("html", "md", "markdown", "json", "architecture", "agents").contains(fmt)) {
+                        throw new ToolInputError("unknown format '" + fmt + "'; use html, md, json, architecture, or agents");
+                    }
+                    cliArgs.add("--format");
+                    cliArgs.add(fmt);
+                }
+                if (args.path("json").asBoolean(false)) cliArgs.add("--json");
+            }
+            case "link", "unlink" -> {
+                List<String> repos = readStringArray(args, "repos");
+                if (repos.size() != 2) {
+                    throw new ToolInputError("action '" + action + "' requires 'repos' with exactly 2 repo names/paths");
+                }
+                for (String r : repos) {
+                    if (r.startsWith("-")) throw new ToolInputError("repo token cannot start with '-': " + r);
+                }
+                cliArgs.add("products");
+                cliArgs.add(action);
+                cliArgs.add(repos.get(0));
+                cliArgs.add(repos.get(1));
+                if ("link".equals(action)) addOptArg(cliArgs, "--name", args, "productName");
+            }
+            case "ignore-missing", "ignore" -> {
+                String target = reqStr(args, "target").strip();
+                if (target.startsWith("-")) throw new ToolInputError("target cannot start with '-': " + target);
+                cliArgs.add("products");
+                cliArgs.add("ignore-missing");
+                cliArgs.add(target);
+            }
+            default -> throw new ToolInputError(
+                    "unknown action '" + action + "'; use list, stitch, link, unlink, or ignore-missing");
+        }
+        CliCapture cap = invokeAnalyzeCli(cliArgs);
+        return new JobRegistry.ToolResult(cap.combined(), cap.exitCode() != 0);
+    }
+
+    private record CliCapture(int exitCode, String stdout, String stderr) {
+        String combined() {
+            String o = stdout == null ? "" : stdout.strip();
+            String e = stderr == null ? "" : stderr.strip();
+            if (!o.isEmpty() && !e.isEmpty()) return o + "\n\n" + e;
+            return !o.isEmpty() ? o : e;
+        }
+    }
+
+    private static CliCapture invokeAnalyzeCli(List<String> cliArgs) {
+        ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        int rc;
+        try (PrintStream outPs = new PrintStream(outBuf, true, StandardCharsets.UTF_8);
+             PrintStream errPs = new PrintStream(errBuf, true, StandardCharsets.UTF_8)) {
+            rc = AnalyzeCli.run(cliArgs.toArray(new String[0]), new BufferedReader(new StringReader("")),
+                    outPs, errPs, false, null);
+        }
+        return new CliCapture(rc, outBuf.toString(StandardCharsets.UTF_8), errBuf.toString(StandardCharsets.UTF_8));
+    }
+
+    private static String normalizeAnalyzeTarget(String raw, String field) {
+        if (raw == null || raw.isBlank()) throw new ToolInputError("missing required argument: " + field);
+        if (raw.startsWith("-")) throw new ToolInputError(field + " cannot start with '-': " + raw);
+        if (AnalyzeGit.isGitUrl(raw)) return raw;
+        return cwd().resolve(raw).toAbsolutePath().normalize().toString();
+    }
+
+    private static void addOptArg(List<String> cliArgs, String flag, JsonNode args, String key) {
+        if (args.hasNonNull(key)) {
+            String val = args.get(key).asText("").strip();
+            if (!val.isBlank()) {
+                cliArgs.add(flag);
+                cliArgs.add(val);
+            }
+        }
+    }
+
+    private static List<String> readStringArray(JsonNode args, String key) {
+        JsonNode arr = args.get(key);
+        if (arr == null || arr.isNull()) return new ArrayList<>();
+        if (!arr.isArray()) throw new ToolInputError(key + " must be an array of strings");
+        List<String> out = new ArrayList<>();
+        for (JsonNode item : arr) {
+            String s = item.asText("").strip();
+            if (!s.isBlank()) out.add(s);
+        }
+        return out;
     }
 
     private static JsonNode jobStatus(JsonNode args) {
@@ -742,6 +1138,16 @@ public final class McpServer {
         };
     }
 
+
+    private static ObjectNode stringArrayProp(String name, String description) {
+        ObjectNode spec = M.createObjectNode();
+        spec.put("type", "array");
+        spec.putObject("items").put("type", "string");
+        spec.put("description", description);
+        ObjectNode wrap = M.createObjectNode();
+        wrap.set(name, spec);
+        return wrap;
+    }
 
     private static ObjectNode arrayProp(String name, String description) {
         ObjectNode spec = M.createObjectNode();
@@ -797,6 +1203,11 @@ public final class McpServer {
             Map.entry("secure", new Kind("Review a machine's security", true, false, true, true)),
             Map.entry("record_convention", new Kind("Record a project's convention", false, false, false, false)),
             Map.entry("show_conventions", new Kind("Show a project's conventions", true, false, true, false)),
+            Map.entry("analyze", new Kind("Analyze a repository's architecture, risks, and flows", false, false, false, true)),
+            Map.entry("analyze_spec", new Kind("Generate a clean-room rebuild specification and build milestones", false, false, false, true)),
+            Map.entry("analyze_products", new Kind("Inspect or stitch cross-repo product topology", false, false, false, false)),
+            Map.entry("query_repo_map", new Kind("Query a project's saved architectural map", true, false, true, false)),
+            Map.entry("impact_of", new Kind("Check blast radius and hidden couplings before editing", true, false, true, false)),
             Map.entry("job_status", new Kind("Read a job's state or result", true, false, true, false)));
 
     /** The schema of a tool that takes the option table: its own arguments, then each of the table's it does not have yet. */

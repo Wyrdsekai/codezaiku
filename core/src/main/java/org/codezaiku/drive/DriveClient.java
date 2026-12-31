@@ -18,6 +18,7 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 
@@ -180,6 +181,14 @@ public final class DriveClient {
     private volatile String effort;
     /** A saved model's own effort, which wins over the setting. Blank or null: the setting. */
     public DriveClient effort(String e) { this.effort = e == null || e.isBlank() ? null : e.strip(); return this; }
+
+    /** OpenRouter provider sort preference ("price", "throughput", "latency"); null reads CODEZAIKU_OPENROUTER_SORT. */
+    private volatile String providerSort;
+    /** Whether to request OpenRouter Zero Data Retention ({@code provider.zdr=true, data_collection="deny"}). */
+    private volatile boolean openRouterZdr;
+
+    public DriveClient providerSort(String s) { this.providerSort = s == null || s.isBlank() ? null : s.strip().toLowerCase(Locale.ROOT); return this; }
+    public DriveClient openRouterZdr(boolean on) { this.openRouterZdr = on; return this; }
 
     /** The run's ceiling on spend ({@code run --max-usd}) and this model's prices for it ({@link Ceiling#FREE} when its calls cost nothing); null: none. */
     private volatile Ceiling ceiling;
@@ -664,6 +673,68 @@ public final class DriveClient {
         return Duration.ofSeconds((long) Math.min(Math.max(s, base.toSeconds()), max.toSeconds()));
     }
 
+    /** A picture as a call's time limit and context budget count it: ~1,500 tokens (~4,500 chars), never its raw base64 length. */
+    public static final int PICTURE_CHARS = 4_500;
+
+    /** Whether a request's messages carry at least one {@code image_url} content part. */
+    public static boolean carriesPicture(JsonNode messages) {
+        if (messages == null || !messages.isArray()) return false;
+        for (JsonNode m : messages) {
+            JsonNode content = m.path("content");
+            if (!content.isArray()) continue;
+            for (JsonNode part : content) {
+                if ("image_url".equals(part.path("type").asText(""))) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Effective character count of {@code messages} for context and timeout math: each embedded
+     * {@code image_url} counts as {@link #PICTURE_CHARS} instead of its base64 string length
+     * (measured in ResearchZosho 2026-11-04: counting raw base64 inflated call timeouts to 15-25 min
+     * and caused premature history compaction).
+     */
+    public static int messagesChars(JsonNode messages) {
+        if (messages == null) return 0;
+        long chars = 0;
+        for (JsonNode m : messages) {
+            chars += m.toString().length();
+            JsonNode content = m.path("content");
+            if (!content.isArray()) continue;
+            for (JsonNode part : content) {
+                if ("image_url".equals(part.path("type").asText(""))) {
+                    chars += PICTURE_CHARS - part.path("image_url").path("url").asText("").length();
+                }
+            }
+        }
+        return (int) Math.max(0, Math.min(Integer.MAX_VALUE, chars));
+    }
+
+    /** Effective request character count for HTTP timeout math (images counted as {@link #PICTURE_CHARS}). */
+    static int promptChars(ObjectNode body, int rawPayloadLength) {
+        long chars = rawPayloadLength;
+        for (JsonNode m : body.path("messages")) {
+            JsonNode content = m.path("content");
+            if (!content.isArray()) continue;
+            for (JsonNode part : content) {
+                if ("image_url".equals(part.path("type").asText(""))) {
+                    chars += PICTURE_CHARS - part.path("image_url").path("url").asText("").length();
+                }
+            }
+        }
+        return (int) Math.max(0, Math.min(Integer.MAX_VALUE, chars));
+    }
+
+    /** Builds a standard OpenAI-compatible {@code image_url} content block accepted by every CodeZaiku drive adapter. */
+    public static ObjectNode imageUrlPart(ObjectMapper j, String mediaType, byte[] bytes) {
+        ObjectNode part = j.createObjectNode();
+        part.put("type", "image_url");
+        String dataUrl = "data:" + mediaType + ";base64," + Base64.getEncoder().encodeToString(bytes);
+        part.putObject("image_url").put("url", dataUrl);
+        return part;
+    }
+
     private Duration callLimit(int maxTokens, int requestChars) {
         Duration d = callLimit(driveTimeout(), driveTimeoutMax(), generatedPerSecond, promptPerSecond, maxTokens,
                 requestChars / 3, timeoutsInARow);
@@ -1066,6 +1137,22 @@ public final class DriveClient {
     }
 
     /**
+     * Enables SSE streaming on the current thread with silent no-op sinks so long hosted reasoning
+     * calls keep TCP sockets alive across thinking deltas without printing raw JSON to stdout,
+     * restoring any outer callbacks on close.
+     */
+    public static AutoCloseable silentStreaming() {
+        Consumer<String> prevDelta = onDelta.get();
+        Consumer<String> prevThink = onThink.get();
+        Consumer<String> prevBroken = onBroken.get();
+        Consumer<String> noop = s -> { };
+        onDelta.set(noop);
+        onThink.set(noop);
+        onBroken.remove();
+        return () -> streamTo(prevDelta, prevThink, prevBroken);
+    }
+
+    /**
      * The server would not take {@code stream_options} (a 4xx that names it): from here this drive's streams go without it, and their
      * token counts are whatever the server sends of its own accord.
      */
@@ -1329,11 +1416,12 @@ public final class DriveClient {
                 body.remove("stream_options");
                 payload = json.writeValueAsString(body);
             }
+            int effectiveChars = promptChars(body, payload.length());
             // Log the REAL outgoing request shape so we never have to infer which knob applied (L11).
             log.info("drive → {} msgs, {} req-chars, max_tokens={}, tools={}, tool_choice={}",
-                    messages.size(), payload.length(), maxTokens,
+                    messages.size(), effectiveChars, maxTokens,
                     tools == null ? 0 : tools.size(), toolChoice);
-            Duration limit = callLimit(maxTokens, payload.length());
+            Duration limit = callLimit(maxTokens, effectiveChars);
             HttpRequest req = chatRequest(limit, payload);
             long sentAt = System.nanoTime();
             // Retry a 5xx: llama.cpp (--jinja) returns HTTP 500 when the MODEL emits a malformed tool call
@@ -1522,7 +1610,36 @@ public final class DriveClient {
      * model, the request is not sent at all ({@link NotServed}). Any other host's body is not read. Last, under a ceiling, the body
      * as it now goes is held to it ({@link #sending}): every caller sends what this gives at once.
      */
-    String routed(String payload) throws IOException { return sending(withMaxPrice(routed(baseUrl, payload, model))); }
+    String routed(String payload) throws IOException {
+        return sending(withOpenRouterOptions(withMaxPrice(routed(baseUrl, payload, model))));
+    }
+
+    private String withOpenRouterOptions(String payload) throws IOException {
+        if (!openRouter()) return payload;
+        String sort = this.providerSort != null ? this.providerSort : Config.get("CODEZAIKU_OPENROUTER_SORT", "").strip().toLowerCase(Locale.ROOT);
+        boolean zdr = this.openRouterZdr || Config.isOn("CODEZAIKU_OPENROUTER_ZDR", false);
+        if (sort.isEmpty() && !zdr) return payload;
+        JsonNode read;
+        try { read = JSON.readTree(payload); } catch (IOException notJson) { return payload; }
+        if (read == null || !read.isObject()) return payload;
+        ObjectNode body = (ObjectNode) read;
+        applyOpenRouterRouting(body, sort, zdr);
+        return JSON.writeValueAsString(body);
+    }
+
+    /** Applies optional OpenRouter {@code provider.sort} and ZDR flags without clobbering {@code ignore}/{@code max_price}. */
+    public static ObjectNode applyOpenRouterRouting(ObjectNode body, String sort, boolean zdr) {
+        if (body == null) return null;
+        boolean validSort = sort != null && Set.of("price", "throughput", "latency").contains(sort.strip().toLowerCase(Locale.ROOT));
+        if (!validSort && !zdr) return body;
+        ObjectNode provider = body.path("provider").isObject() ? (ObjectNode) body.get("provider") : body.putObject("provider");
+        if (validSort) provider.put("sort", sort.strip().toLowerCase(Locale.ROOT));
+        if (zdr) {
+            provider.put("zdr", true);
+            provider.put("data_collection", "deny");
+        }
+        return body;
+    }
 
     /**
      * A run with a ceiling, through OpenRouter: the request carries the saved prices as {@code provider.max_price} (dollars per million
@@ -1813,7 +1930,7 @@ public final class DriveClient {
             // the same limit as a working call: on a slow or busy server a long no-thinking answer (a plan) needs more than the
             // fixed five minutes, and a call that ran out of time makes the next one wait twice as long
             HttpRequest req = askWhoServes(auth(HttpRequest.newBuilder(URI.create(baseUrl + "/v1/chat/completions"))))
-                    .timeout(callLimit(maxTokens, payload.length())).header("Content-Type", "application/json")
+                    .timeout(callLimit(maxTokens, promptChars(body, payload.length()))).header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(routed(payload))).build();
             long sentAt = System.nanoTime();
             HttpResponse<String> resp = send(req);

@@ -39,16 +39,24 @@ public final class SavedModels {
         return DriveClient.hostedApi(drive) || Claude.is(drive) || OpenAI.is(drive) || Bedrock.is(drive);
     }
     static final String PREFIX = "CODEZAIKU_MODEL_";
-    private static final List<String> FIELDS = List.of("URL", "ID", "PRICES", "EFFORT", "CAP", "NOTE", "TIER", "JOBS");
+    private static final List<String> FIELDS = List.of("URL", "ID", "PRICES", "EFFORT", "CAP", "NOTE", "TIER", "JOBS", "SEES");
 
-    /** One saved model: where, which, what it costs. {@code prices} are dollars per million tokens — in, out, cache read — or null when unknown. */
-    public record Entry(String name, String drive, String model, double[] prices, String effort, double cap, String note, String tierSet) {
-        public Entry(String name, String drive, String model, double[] prices, String effort, double cap, String note) { this(name, drive, model, prices, effort, cap, note, null); }
+    /** One saved model: where, which, what it costs, and whether it sees images ({@code sees}: true/false/null unprobed). */
+    public record Entry(String name, String drive, String model, double[] prices, String effort, double cap, String note, String tierSet, Boolean sees) {
+        public Entry(String name, String drive, String model, double[] prices, String effort, double cap, String note) { this(name, drive, model, prices, effort, cap, note, null, null); }
+        public Entry(String name, String drive, String model, double[] prices, String effort, double cap, String note, String tierSet) { this(name, drive, model, prices, effort, cap, note, tierSet, null); }
         /** The model's tier for best judgement: set by hand, else the measured default for its family, else C. */
         public String tier() { return tierSet != null && !tierSet.isBlank() ? tierSet.toUpperCase(Locale.ROOT) : ModelTiers.of(model); }
         public String host() { String h = DriveClient.hostOf(drive); return h == null ? (drive == null ? "" : drive) : h; }
         /** A metered API, as against a server of one's own. */
         public boolean hosted() { return SavedModels.hosted(drive); }
+        /** Whether this model likely supports image inputs based on explicit flag or well-known multimodal families. */
+        public boolean seesLikely() {
+            if (sees != null) return sees;
+            return likelyMultimodalModel(model);
+        }
+        /** Human status of image/vision support for lists and guidance. */
+        public String seesText() { return Boolean.TRUE.equals(sees) ? "vision" : Boolean.FALSE.equals(sees) ? "text-only" : (seesLikely() ? "vision (unprobed)" : "unprobed"); }
         /**
          * What tokens cost on this entry, in dollars; 0 when no prices are known. {@code usage}: prompt tokens (which include the cached
          * ones), tokens read from the server's cache, tokens written to it, completion tokens. A token written to the cache is priced as
@@ -65,7 +73,9 @@ public final class SavedModels {
         /** A line a person reads: "deepseek: deepseek/deepseek-v4.1-flash via openrouter.ai — $0.024/0.72 per M". */
         public String line() {
             return name + ": " + model + " via " + host() + (prices == null ? "" : " — $" + pricesText() + " per M") + (effort == null || effort.isBlank() ? "" : ", effort " + effort)
-                    + (cap > 0 ? ", cap $" + trim(cap) + " a month" : "") + ", tier " + tier() + jobsText(name) + (note == null || note.isBlank() ? "" : " (" + note + ")");
+                    + (cap > 0 ? ", cap $" + trim(cap) + " a month" : "") + ", tier " + tier()
+                    + (Boolean.TRUE.equals(sees) ? ", vision" : Boolean.FALSE.equals(sees) ? ", text-only" : "")
+                    + jobsText(name) + (note == null || note.isBlank() ? "" : " (" + note + ")");
         }
         /** "deepseek (deepseek/deepseek-v4.1-flash via openrouter.ai)", or the model and host alone for an unnamed choice. */
         public String describe() { return (name == null || name.isBlank() ? "" : name + " (") + model + " via " + host() + (name == null || name.isBlank() ? "" : ")"); }
@@ -100,7 +110,7 @@ public final class SavedModels {
     /** The entry called {@code default}: the drive and model settings, with the prices, effort and cap kept under that name when any are. */
     public static Entry defaultEntry() {
         String drive = Config.get("CODEZAIKU_DRIVE", "http://localhost:8200"), model = Config.get("CODEZAIKU_MODEL", "local-model");
-        return new Entry(DEFAULT, drive, model, prices(Config.get(key(DEFAULT, "PRICES"))), effortOf(Config.get(key(DEFAULT, "EFFORT"))), capOf(Config.get(key(DEFAULT, "CAP"))), Config.get(key(DEFAULT, "NOTE"), ""), Config.get(key(DEFAULT, "TIER")));
+        return new Entry(DEFAULT, drive, model, prices(Config.get(key(DEFAULT, "PRICES"))), effortOf(Config.get(key(DEFAULT, "EFFORT"))), capOf(Config.get(key(DEFAULT, "CAP"))), Config.get(key(DEFAULT, "NOTE"), ""), Config.get(key(DEFAULT, "TIER")), seesOf(Config.get(key(DEFAULT, "SEES"))));
     }
 
     /** The saved model by name, {@code default} included; null when there is none. A saved address with no id sends the model setting, which a local server ignores. */
@@ -111,7 +121,7 @@ public final class SavedModels {
         String drive = Config.get(key(n, "URL")), id = Config.get(key(n, "ID"));
         if (drive == null || drive.isBlank()) return null;
         return new Entry(n, Config.driveBase(drive), id == null || id.isBlank() ? Config.get("CODEZAIKU_MODEL", "local-model") : id.strip(),
-                prices(Config.get(key(n, "PRICES"))), effortOf(Config.get(key(n, "EFFORT"))), capOf(Config.get(key(n, "CAP"))), Config.get(key(n, "NOTE"), ""), Config.get(key(n, "TIER")));
+                prices(Config.get(key(n, "PRICES"))), effortOf(Config.get(key(n, "EFFORT"))), capOf(Config.get(key(n, "CAP"))), Config.get(key(n, "NOTE"), ""), Config.get(key(n, "TIER")), seesOf(Config.get(key(n, "SEES"))));
     }
 
     /** Adds or changes a saved model; a null field is left as it is. The name must pass {@link #nameOk}; {@code default} is the settings themselves. */
@@ -173,6 +183,121 @@ public final class SavedModels {
         setOrUnset(key(n, "JOBS"), j);
     }
 
+    /** Sets or clears whether a saved model sees images ({@code on}, {@code off}, or blank to clear). */
+    public static void putSees(String name, String raw) throws IOException {
+        String n = name == null ? "" : name.strip().toLowerCase(Locale.ROOT);
+        String v = raw == null ? "" : raw.strip().toLowerCase(Locale.ROOT);
+        if (!v.isEmpty() && !v.equals("on") && !v.equals("off") && !v.equals("true") && !v.equals("false")) {
+            throw new IllegalArgumentException("--vision takes on, off, or blank to clear.");
+        }
+        String norm = (v.equals("on") || v.equals("true")) ? "on" : (v.equals("off") || v.equals("false")) ? "off" : "";
+        setOrUnset(key(n, "SEES"), norm);
+    }
+
+    /** Sets or clears the saved model's vision capability flag directly. */
+    public static void putSees(String name, Boolean sees) throws IOException {
+        putSees(name, sees == null ? "" : (sees ? "on" : "off"));
+    }
+
+    static Boolean seesOf(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String v = raw.strip().toLowerCase(Locale.ROOT);
+        if (v.equals("on") || v.equals("true") || v.equals("1") || v.equals("yes")) return Boolean.TRUE;
+        if (v.equals("off") || v.equals("false") || v.equals("0") || v.equals("no")) return Boolean.FALSE;
+        return null;
+    }
+
+    /** Heuristic for well-known multimodal model families when an entry has not been explicitly flagged or probed yet. */
+    public static boolean likelyMultimodalModel(String model) {
+        if (model == null || model.isBlank()) return false;
+        String m = model.strip().toLowerCase(Locale.ROOT);
+        return m.contains("vision") || m.contains("-vl") || m.contains("_vl") || m.contains("vl-")
+                || m.contains("gemma-4") || m.contains("gemma4")
+                || m.contains("qwen3.8") || m.contains("qwen2.5-vl") || m.contains("qwen3-vl")
+                || m.contains("claude-") || m.contains("gemini-")
+                || m.contains("gpt-4o") || m.contains("gpt-5") || m.contains("gpt-6")
+                || m.contains("kimi-k3") || m.contains("pixtral") || m.contains("llava");
+    }
+
+    /**
+     * Resolves the entry pictures/screenshots should go to (matching ResearchZosho's seeing-model lookup):
+     * <ol>
+     *   <li>Explicit vision settings ({@code CODEZAIKU_VISION_DRIVE} and optional {@code CODEZAIKU_VISION_MODEL},
+     *       or {@code CODEZAIKU_VISION_MODEL} naming a saved model entry).</li>
+     *   <li>A saved entry explicitly marked {@code --vision on} (preferring an entry named {@code vision},
+     *       then other named entries, then {@code default}).</li>
+     *   <li>An unprobed entry whose model family is known to support vision ({@link #likelyMultimodalModel}).</li>
+     * </ol>
+     * When {@code localOnly} is true (for projects marked {@code .codezaiku/private}), hosted/external
+     * endpoints are skipped so screenshots never leave the user's machines.
+     */
+    public static Entry seeing(boolean localOnly) {
+        String vm = Config.get("CODEZAIKU_VISION_MODEL");
+        String vd = Config.get("CODEZAIKU_VISION_DRIVE");
+        if (vd != null && !vd.isBlank()) {
+            String base = Config.driveBase(vd.strip());
+            boolean external = hosted(base) || !Ceiling.ownNetwork(base);
+            if (!localOnly || !external) {
+                String modelId = (vm != null && !vm.isBlank()) ? vm.strip() : defaultEntry().model();
+                Entry matched = null;
+                for (Entry e : all().values()) {
+                    if (sameDrive(e.drive(), base) && e.model().equals(modelId)) { matched = e; break; }
+                }
+                if (matched != null) return new Entry(matched.name(), matched.drive(), matched.model(), matched.prices(), matched.effort(), matched.cap(), matched.note(), matched.tierSet(), Boolean.TRUE);
+                return new Entry("vision", base, modelId, null, effortOf(null), 0, "vision setting", null, Boolean.TRUE);
+            }
+        } else if (vm != null && !vm.isBlank()) {
+            String named = vm.strip();
+            Entry saved = nameOk(named).isEmpty() ? get(named) : null;
+            if (saved != null && (!localOnly || !isExternal(saved)) && hasKey(saved)) {
+                return saved;
+            }
+        }
+        Map<String, Entry> entries = all();
+        Entry namedVision = entries.get("vision");
+        if (namedVision != null && !Boolean.FALSE.equals(namedVision.sees()) && (!localOnly || !isExternal(namedVision)) && hasKey(namedVision)) {
+            return namedVision;
+        }
+        Entry explicit = null;
+        Entry likely = null;
+        for (Entry e : entries.values()) {
+            if (localOnly && isExternal(e)) continue;
+            if (!hasKey(e)) continue;
+            if (Boolean.TRUE.equals(e.sees())) {
+                if (explicit == null || DEFAULT.equals(explicit.name())) explicit = e;
+            } else if (e.sees() == null && e.seesLikely()) {
+                if (likely == null || DEFAULT.equals(likely.name())) likely = e;
+            }
+        }
+        return explicit != null ? explicit : likely;
+    }
+
+    /** Convenience wrapper for non-private projects. */
+    public static Entry seeing() { return seeing(false); }
+
+    /** Ready {@link DriveClient} for the resolved vision model, or null if none is available. */
+    public static DriveClient seeingDrive(boolean localOnly) {
+        Entry e = seeing(localOnly);
+        return e == null ? null : new DriveClient(e.drive(), e.model()).effort(e.effort());
+    }
+
+    /** Ready {@link DriveClient} for the resolved vision model (non-private), or null if none is available. */
+    public static DriveClient seeingDrive() { return seeingDrive(false); }
+
+    private static boolean isExternal(Entry e) {
+        return e.hosted() || (!Bedrock.is(e.drive()) && !Ceiling.ownNetwork(e.drive()));
+    }
+
+    /** Actionable setup guidance when no vision-capable model is configured. */
+    public static String noEyesGuidance() {
+        return "No vision-capable model is configured. To enable multimodal visual review: "
+                + "mark an existing model with `codezaiku model set <name> --vision on`, "
+                + "probe one with `codezaiku model test <name> --vision`, "
+                + "add a local multimodal server (e.g. llama.cpp started with --mmproj for qwen3.8-27b or gemma-4) "
+                + "or a hosted vision model (`codezaiku model add vision openrouter <model-id>`), "
+                + "or set `CODEZAIKU_VISION_DRIVE` and `CODEZAIKU_VISION_MODEL`.";
+    }
+
     private static String jobsText(String name) {
         String j = jobsOf(name);
         if (j == null) return "";
@@ -232,6 +357,8 @@ public final class SavedModels {
             if (e.effort() != null && !e.effort().isBlank()) o.put("effort", e.effort());
             if (e.cap() > 0) o.put("cap", e.cap());
             o.put("tier", e.tier());
+            if (e.sees() != null) o.put("sees", e.sees());
+            o.put("seesLikely", e.seesLikely());
             if (e.note() != null && !e.note().isBlank()) o.put("note", e.note());
             o.put("key", hasKey(e));
             o.put("line", e.line());

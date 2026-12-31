@@ -3,7 +3,12 @@ package org.codezaiku;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import javax.imageio.ImageIO;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -89,13 +94,14 @@ public final class Models {
                                                                [--idle-minutes N] [--share]; add <row|gguf-path> [--name <alias>])
                           codezaiku model detect               find model servers running locally
                           codezaiku model list                 the saved models, their prices and caps, and which one is in use
-                          codezaiku model add <name> <address> [<model id>] [--prices in/out[/cache]] [--effort e] [--cap dollars] [--note text]
+                          codezaiku model add <name> <address> [<model id>] [--prices in/out[/cache]] [--effort e] [--cap dollars] [--vision on|off] [--note text]
                                                                save a model under a name: an address (or a host word: anthropic, openai,
                                                                openrouter, gemini, nebius, huggingface, deepseek), the id the server
                                                                selects by, dollars per million tokens, a monthly cap
-                          codezaiku model set <name> [--address a] [--model id] [--prices p] [--effort e] [--cap c] [--tier A|B|C] [--jobs n|auto] [--note n]
+                          codezaiku model set <name> [--address a] [--model id] [--prices p] [--effort e] [--cap c] [--tier A|B|C] [--jobs n|auto] [--vision on|off] [--note n]
                                                                --jobs: how many jobs at once of this model its server takes (auto: as
                                                                many as the server says; 0: any number); a job past it waits for a place
+                                                               --vision: whether this model accepts images/screenshots (on|off)
                           codezaiku model auto [--kind code|review|research|chat] [--tier A|B|C] [--project <dir>] [--wait <minutes>]
                                                                what best judgement would pick for such a job, and why
                           codezaiku model private <project dir> on|off
@@ -104,7 +110,8 @@ public final class Models {
                           codezaiku model remove <name>
                           codezaiku model key <host|name> (<key> | --file <path> | --remove)
                                                                keep a key for one host; it goes to that host and nowhere else
-                          codezaiku model test <name>          ask the model for one word, and say what it cost
+                          codezaiku model test <name> [--vision]
+                                                               ask the model for one word (or probe image support with --vision), and say what it cost
 
                         A job picks one with --model <name> (code, review, research, chat, run), /model <name> in the chat,
                         the model argument of the MCP tools, or the model option of an ACP session. `codezaiku spend` adds up
@@ -262,9 +269,13 @@ public final class Models {
 
     private static int add(String[] a) throws IOException {
         List<String> rest = new ArrayList<>(Arrays.asList(a).subList(1, a.length));
-        String prices = opt(rest, "--prices"), effort = opt(rest, "--effort"), cap = opt(rest, "--cap"), note = opt(rest, "--note");
-        if (rest.size() < 2) { System.err.println("usage: codezaiku model add <name> <address|host word> [<model id>] [--prices in/out[/cache]] [--effort e] [--cap dollars] [--note text]"); return 2; }
+        String prices = opt(rest, "--prices"), effort = opt(rest, "--effort"), cap = opt(rest, "--cap"), note = opt(rest, "--note"), vision = opt(rest, "--vision");
+        if (rest.size() < 2) { System.err.println("usage: codezaiku model add <name> <address|host word> [<model id>] [--prices in/out[/cache]] [--effort e] [--cap dollars] [--vision on|off] [--note text]"); return 2; }
         SavedModels.Entry e = SavedModels.put(rest.get(0), rest.get(1), rest.size() >= 3 ? rest.get(2) : null, prices, effort, cap, note);
+        if (vision != null) {
+            SavedModels.putSees(rest.get(0), vision);
+            e = SavedModels.get(rest.get(0));
+        }
         System.out.println("saved " + e.line());
         String where = ModelPlaces.said(e);   // who serves it and who is left out, that Hugging Face's router cannot be told, or where its host is run from
         if (!where.isEmpty()) System.out.println(where);
@@ -275,11 +286,12 @@ public final class Models {
 
     private static int set(String[] a) throws IOException {
         List<String> rest = new ArrayList<>(Arrays.asList(a).subList(1, a.length));
-        String address = opt(rest, "--address"), id = opt(rest, "--model"), prices = opt(rest, "--prices"), effort = opt(rest, "--effort"), cap = opt(rest, "--cap"), note = opt(rest, "--note"), tier = opt(rest, "--tier"), jobs = opt(rest, "--jobs");
-        if (rest.size() != 1) { System.err.println("usage: codezaiku model set <name> [--address a] [--model id] [--prices p] [--effort e] [--cap dollars] [--tier A|B|C] [--jobs n|auto] [--note text]"); return 2; }
-        if (address == null && id == null && prices == null && effort == null && cap == null && note == null && tier == null && jobs == null) { System.err.println("nothing to change: give --address, --model, --prices, --effort, --cap, --tier, --jobs or --note"); return 2; }
+        String address = opt(rest, "--address"), id = opt(rest, "--model"), prices = opt(rest, "--prices"), effort = opt(rest, "--effort"), cap = opt(rest, "--cap"), note = opt(rest, "--note"), tier = opt(rest, "--tier"), jobs = opt(rest, "--jobs"), vision = opt(rest, "--vision");
+        if (rest.size() != 1) { System.err.println("usage: codezaiku model set <name> [--address a] [--model id] [--prices p] [--effort e] [--cap dollars] [--tier A|B|C] [--jobs n|auto] [--vision on|off] [--note text]"); return 2; }
+        if (address == null && id == null && prices == null && effort == null && cap == null && note == null && tier == null && jobs == null && vision == null) { System.err.println("nothing to change: give --address, --model, --prices, --effort, --cap, --tier, --jobs, --vision or --note"); return 2; }
         if (!rest.get(0).equalsIgnoreCase(SavedModels.DEFAULT) && SavedModels.get(rest.get(0)) == null) { System.err.println("no saved model named '" + rest.get(0) + "' — `codezaiku model list`"); return 1; }
         if (jobs != null) SavedModels.putJobs(rest.get(0), jobs);
+        if (vision != null) SavedModels.putSees(rest.get(0), vision);
         System.out.println("now " + SavedModels.put(rest.get(0), address, id, prices, effort, cap, note, tier).line());
         return 0;
     }
@@ -321,27 +333,60 @@ public final class Models {
     }
 
     private static int test(String[] a) {
-        if (a.length < 2) { System.err.println("usage: codezaiku model test <name>"); return 2; }
-        SavedModels.Entry e = SavedModels.get(a[1]);
-        if (e == null) { System.err.println("no saved model named '" + a[1] + "' — `codezaiku model list`"); return 1; }
-        System.out.println("asking " + e.describe() + " for one word…");
+        List<String> rest = new ArrayList<>(Arrays.asList(a).subList(1, a.length));
+        boolean visionProbe = rest.remove("--vision");
+        if (rest.isEmpty()) { System.err.println("usage: codezaiku model test <name> [--vision]"); return 2; }
+        SavedModels.Entry e = SavedModels.get(rest.get(0));
+        if (e == null) { System.err.println("no saved model named '" + rest.get(0) + "' — `codezaiku model list`"); return 1; }
+        System.out.println(visionProbe ? "probing " + e.describe() + " with a tiny blue test image…" : "asking " + e.describe() + " for one word…");
         long[] usage = new long[4];
         DriveClient.countInto(usage);
         try {
             DriveClient d = new DriveClient(e.drive(), e.model()).effort(e.effort());
             var msgs = d.json().createArrayNode();
-            msgs.addObject().put("role", "user").put("content", "Answer with the one word OK.");
+            if (visionProbe) {
+                var content = msgs.addObject().put("role", "user").putArray("content");
+                content.addObject().put("type", "text").put("text", "What single color is this image? Answer with one word only.");
+                content.add(DriveClient.imageUrlPart(d.json(), "image/png", visionProbePng()));
+            } else {
+                msgs.addObject().put("role", "user").put("content", "Answer with the one word OK.");
+            }
             String said = d.chat(msgs, d.json().createArrayNode(), 64, "none").path("content").asText("").strip();
             System.out.println("it answered: " + (said.length() > 80 ? said.substring(0, 80) + "…" : said));
+            if (visionProbe) {
+                boolean sees = said.toLowerCase(Locale.ROOT).contains("blue");
+                try { SavedModels.putSees(e.name(), sees); } catch (IOException ignored) { }
+                System.out.println("vision probe: " + (sees ? "PASSED (saved --vision on for " + e.name() + ")"
+                        : "did not identify the blue test image (saved --vision off for " + e.name() + ")"));
+            }
             String servedBy = Spend.servedLine(DriveClient.servedBy(usage));   // through a router, the provider that answered
             System.out.println("that call: " + Spend.usageLine(usage, e.cost(usage), e.prices() != null) + (servedBy.isEmpty() ? "" : ", " + servedBy)
                     + (e.prices() == null ? "   (no prices saved: codezaiku model set " + e.name() + " --prices in/out)" : ""));
             return 0;
         } catch (RuntimeException ex) {
+            if (visionProbe) {
+                try { SavedModels.putSees(e.name(), false); } catch (IOException ignored) { }
+            }
             Throwable t = ex; while (t.getCause() != null && t.getMessage() != null && t.getMessage().startsWith("chat() failed")) t = t.getCause();
             System.out.println("it did not answer: " + t.getMessage());
             return 1;
         } finally { DriveClient.stopCounting(); }
+    }
+
+    /** Generates a tiny solid-blue 32x32 PNG in memory for {@code codezaiku model test <name> --vision}. */
+    static byte[] visionProbePng() {
+        BufferedImage img = new BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = img.createGraphics();
+        g.setColor(new Color(24, 96, 224));
+        g.fillRect(0, 0, 32, 32);
+        g.dispose();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try {
+            ImageIO.write(img, "png", out);
+        } catch (IOException e) {
+            throw new IllegalStateException("could not encode vision probe PNG", e);
+        }
+        return out.toByteArray();
     }
 
     /** What best judgement would pick for a job of a kind, and why. */

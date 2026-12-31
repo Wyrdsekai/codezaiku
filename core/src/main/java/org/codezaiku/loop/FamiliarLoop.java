@@ -14,9 +14,11 @@ import org.codezaiku.library.Library;
 import org.codezaiku.library.LibraryIndex;
 import org.codezaiku.review.ReportFindingTool;
 import org.codezaiku.shape.ProjectShape;
+import org.codezaiku.analyze.AnalysisAwareness;
 import org.codezaiku.tools.TaskBlockedTool;
 import org.codezaiku.tools.TaskDoneTool;
 import org.codezaiku.tools.ToolRegistry;
+import org.codezaiku.tools.VisionAttachments;
 import org.codezaiku.tools.WebLedger;
 import org.codezaiku.tools.PathScope;
 import org.codezaiku.verify.Timeout;
@@ -897,6 +899,8 @@ public final class FamiliarLoop {
     /** A task_done on the last turn whose check passes: the run is done, at the limit; the result document carries a warning. */
     public static final String DEADLINE_DONE_REPORT = "Done on the last turn";
     private boolean deadlineNoted = false;
+    private boolean budgetWarned75 = false;
+    private boolean budgetWarned88 = false;
     /** The files the goal names that this run has to write; looked at on disk once a turn. */
     private Deliverables deliverables = Deliverables.none();
     private boolean deliverablesBounced = false;
@@ -1209,12 +1213,15 @@ public final class FamiliarLoop {
     }
 
     /**
-     * The named programs as they are on disk, by what is in them. A file written again with the same text, or put back by the
+     * The named and modified programs as they are on disk, by what is in them. A file written again with the same text, or put back by the
      * harness, is the same program and its check stands; by size and time it looked changed, and the whole check ran again.
+     * Including {@code filesModified} ensures editing an already-existing source file (set aside by {@link Deliverables#of} on bug-fix tasks)
+     * invalidates a pre-edit check stamp instead of treating a red Turn-1 background check as current.
      */
     private String programStamp() {
         StringBuilder sb = new StringBuilder();
         Set<String> names = new LinkedHashSet<>(deliverables.names());
+        for (String m : filesModified) if (!m.isBlank()) names.add(m);
         String script = checkScript();
         if (script != null) names.add(script);
         String prepare = prepareScript();
@@ -1477,13 +1484,47 @@ public final class FamiliarLoop {
             if (!found.isEmpty()) note += found;
         }
         if (o.passes() && !handOverMode) {
-            enterHandOver(o, turn);
-            note += "\n\nThe goal's own check passes: the work is done. Put these numbers in the files the goal names and call task_done "
-                    + "with them in the report. From here the tools are read_file, write_file, edit_file, shell and task_done; the version that "
-                    + "passed is kept, and a change that no longer passes is put back.";
-            log.info("  ↳ the done check PASSES at turn {}: hand-over mode", turn);
+            if (shouldAutoHandOver(doneCheck)) {
+                enterHandOver(o, turn);
+                note += "\n\nThe goal's own check passes: the work is done. Put these numbers in the files the goal names and call task_done "
+                        + "with them in the report. From here the tools are read_file, write_file, edit_file, shell and task_done; the version that "
+                        + "passed is kept, and a change that no longer passes is put back.";
+                log.info("  ↳ the done check PASSES at turn {}: hand-over mode", turn);
+            } else {
+                note += "\n\nBuild and tests pass so far — continue implementing and adding tests for any remaining task requirements before calling task_done.";
+                log.info("  ↳ the done check passes at turn {} (exit-0 suite: staying in full coding mode)", turn);
+            }
         }
         history.addObject().put("role", "user").put("content", note);
+    }
+
+    /**
+     * Whether a mid-run passing done check should latch hand-over mode (restricting tools and reverting later edits
+     * if they break the check). Only numeric-threshold checks (e.g. {@code score >= 3}) prove the objective is met
+     * mid-run; a plain exit-0 test command ({@code npm test}, {@code pytest}) can exit 0 on turn 1 from pre-existing
+     * passing tests or a smoke test before the requested feature or acceptance tests have been implemented.
+     */
+    static String budgetNotice(double spent, double limit, boolean warned75, boolean warned88) {
+        if (!(limit > 0) || !Double.isFinite(limit) || !Double.isFinite(spent)) return null;
+        double ratio = spent / limit;
+        if (ratio >= 0.88 && !warned88) {
+            double left = Math.max(0.0, limit - spent);
+            return String.format(Locale.ROOT,
+                    "BUDGET CRITICAL — $%.2f of your $%.2f spend ceiling is used (only $%.2f remains; the next call "
+                    + "could hit the hard ceiling). Do not start new changes; fix any failing build/test immediately "
+                    + "and call task_done now.", spent, limit, left);
+        }
+        if (ratio >= 0.75 && !warned75) {
+            return String.format(Locale.ROOT,
+                    "BUDGET NOTICE — $%.2f of your $%.2f spend ceiling is used. Finish the change you are on, "
+                    + "avoid starting large refactors, verify your checks pass, and prepare to call task_done cleanly.",
+                    spent, limit);
+        }
+        return null;
+    }
+
+    static boolean shouldAutoHandOver(DoneCheck check) {
+        return check != null && !check.conditions.isEmpty();
     }
 
     private void enterHandOver(DoneCheck.Outcome o, int turn) {
@@ -1522,7 +1563,7 @@ public final class FamiliarLoop {
             freshCheck = null;
             lastCheck = o;
             lastCheckStamp = checkedStamp;
-            if (o.passes() && !handOverMode) enterHandOver(o, turn);
+            if (o.passes() && !handOverMode && shouldAutoHandOver(doneCheck)) enterHandOver(o, turn);
             log.info("  ↳ done check (started turn {}, {} s): {}", o.turn(), o.seconds(), o.report());
         }
         String stamp = programStamp();
@@ -1547,7 +1588,7 @@ public final class FamiliarLoop {
         }
         if (lastCheck == null) return null;
         if (lastCheck.passes()) {
-            if (!handOverMode) enterHandOver(lastCheck, turn);
+            if (!handOverMode && shouldAutoHandOver(doneCheck)) enterHandOver(lastCheck, turn);
             return null;
         }
         if (handOverMode && passedSnapshot != null) {
@@ -2099,8 +2140,10 @@ public final class FamiliarLoop {
     private void planAhead() {
         ArrayNode pm = j.createArrayNode();
         pm.addObject().put("role", "system").put("content", planPrompt());
+        String analysisPlanNote = AnalysisAwareness.planningBrief(projectRoot, goalShown());
         pm.addObject().put("role", "user").put("content", "THE TASK:\n" + goalShown() + "\n\nThe project folder now:\n"
                 + ProjectShape.render(projectRoot, PLAN_SHAPE_CHARS) + researchBlock()
+                + (analysisPlanNote.isEmpty() ? "" : "\n\n" + analysisPlanNote)
                 + (researchNotes.isBlank() ? "" : "\n\nWhere the notes describe how a step is done — a library, a definition, a rule — the step "
                         + "says so in the notes' own terms, so that the work follows them.")
                 + "\n\nWrite the plan.");
@@ -3766,6 +3809,21 @@ public final class FamiliarLoop {
                         + "work stands: what works, the results, and what is left, whether or not every target in the goal was "
                         + "reached. Prefer completing what exists over starting anything new.");
             }
+            // SPEND-CEILING pressure (one-shot at 75% and 88% of --max-usd): mirrors turn end-game pressure
+            // so a run approaching its dollar ceiling converges and passes checks instead of halting mid-edit.
+            Ceiling runCeiling = drive.ceiling();
+            if (runCeiling != null && !planOnly && !codingDeadline(turn)) {
+                double spentUsd = runCeiling.spent();
+                double limitUsd = runCeiling.amount();
+                String notice = budgetNotice(spentUsd, limitUsd, budgetWarned75, budgetWarned88);
+                if (notice != null) {
+                    if (spentUsd >= limitUsd * 0.88) { budgetWarned75 = true; budgetWarned88 = true; }
+                    else budgetWarned75 = true;
+                    log.info("  ↳ spend-ceiling notice at turn {} (${} of ${})",
+                            turn, String.format(Locale.ROOT, "%.2f", spentUsd), String.format(Locale.ROOT, "%.2f", limitUsd));
+                    history.addObject().put("role", "user").put("content", notice);
+                }
+            }
             // DEADLINE TURN (coding): the last turn offers task_done alone (see turnTools below); this says what to put in it.
             if (codingDeadline(turn) && !deadlineNoted && planOnly) {
                 deadlineNoted = true;
@@ -5155,6 +5213,21 @@ public final class FamiliarLoop {
                     for (JsonNode m : batch) if (!"tool".equals(m.path("role").asText())) history.add(m);
                 }
             }
+            // Attach rendered screenshots / images queued by tools during this batch as ONE follow-up
+            // user message after all tool responses, keeping only the newest batch's raw PNG bytes in history.
+            List<VisionAttachments.Attachment> visionBatch = VisionAttachments.drain();
+            if (!visionBatch.isEmpty()) {
+                stripEarlierVisionBlocks(history);
+                ObjectNode visionUser = history.addObject().put("role", "user");
+                ArrayNode parts = visionUser.putArray("content");
+                String labels = String.join(", ", visionBatch.stream().map(VisionAttachments.Attachment::label).toList());
+                parts.addObject().put("type", "text").put("text",
+                        "[Attached rendered image(s): " + labels + "] Inspect each rendered image directly for visual hierarchy, alignment, contrast, clipping, dark/light theme fidelity, and layout quality.");
+                for (VisionAttachments.Attachment att : visionBatch) {
+                    parts.add(DriveClient.imageUrlPart(j, att.mediaType(), att.bytes()));
+                }
+                log.info("  ↳ attached {} vision image(s) to follow-up user turn: {}", visionBatch.size(), labels);
+            }
             if (cancelled.getAsBoolean()) {
                 log.info("  ↳ cancelled by the host during turn {}", turn);
                 return new Result(false, "cancelled by the host after " + turn + " turns", turn);
@@ -5170,6 +5243,7 @@ public final class FamiliarLoop {
                     + "is the answer as gathered]", maxTurns);
         return new Result(false, "max turns (" + maxTurns + ") reached without task_done", maxTurns);
         } finally {
+            VisionAttachments.clear();
             if (ownLsp && lsp != null) lsp.close();
             Process p = checkProcess;
             if (p != null) p.destroyForcibly();
@@ -5561,6 +5635,13 @@ public final class FamiliarLoop {
         return rules;
     }
 
+    /** Cached once per loop run so tight turns never re-walk ~/.codezaiku/analysis or spawn git. */
+    private String analysisCardCache;
+    private String cachedAnalysisCard() {
+        if (analysisCardCache == null) analysisCardCache = AnalysisAwareness.promptCard(projectRoot);
+        return analysisCardCache;
+    }
+
     /** The part of the system prompt that is rebuilt every turn: the plan, what is remembered, examples, the project's files, the goal, the files still owed, the check. */
     private String systemNow() {
         if (conversational) {
@@ -5573,6 +5654,7 @@ public final class FamiliarLoop {
             sb.append("\n\n").append(ProjectShape.render(projectRoot, (int) (nctx / 10 * charsPerToken)));
             return sb.toString();
         }
+        String analysisCard = cachedAnalysisCard();
         return specCoverage()
                 + planSection()
                 + memory.pinned()
@@ -5587,6 +5669,7 @@ public final class FamiliarLoop {
                 // A tenth of the window, in this model's own characters per token. It was a fifth at a guessed 3 chars per
                 // token: on a 32k window the block came to 10,382 tokens and the fixed part of every request was 71%.
                 + "\n\n" + ProjectShape.render(projectRoot, (int) (nctx / 10 * charsPerToken))
+                + (analysisCard.isEmpty() ? "" : "\n\n" + analysisCard)
                 + "\n\nGOAL:\n" + goalShown()
                 // a plan only: its own instruction stands alone, with no list of files to write and no check the harness runs
                 + (planOnly ? "" : deliverables.pinned())
@@ -6176,14 +6259,28 @@ public final class FamiliarLoop {
     private static final int ELIDE_KEEP_TAIL = 6;
     private static final int ELIDE_ARG_MAX = 600;
     private static final int ELIDE_OBS_MAX = 800;
+    /** Local small-window cutoff below which continuous elision stays always-on to stretch tight context. */
+    static final int ELIDE_ALWAYS_BELOW_CTX = 65_536;
+    /** On large-window models (>64K), preserve full tool outputs & prompt cache until history hits this share. */
+    static final double ELIDE_START_SHARE = 0.35;
+
+    /**
+     * Whether continuous history elision should run for the current window and transcript size.
+     * On small windows (<=64K) it always runs; on large hosted windows (128K–1M) running it unconditionally
+     * erased freshly read files 1 turn later (causing repeated re-reads) and broke prefix KV caching.
+     */
+    static boolean shouldElide(int windowCtx, int historyTokens) {
+        return windowCtx <= ELIDE_ALWAYS_BELOW_CTX || historyTokens >= (long) (windowCtx * ELIDE_START_SHARE);
+    }
 
     /**
      * Continuous, lightweight elision: once a file is written it lives ON DISK and its current shape is in
      * the project-shape signatures, so the big write/edit code blob in OLD history is redundant; a bulky
      * build dump is redundant once its errors are captured. Strip those from messages older than the recent
-     * tail so the window fills far slower. The model can always re-read a file or re-run a build.
+     * tail so small windows fill far slower. Large-context models skip this until history approaches pressure.
      */
     private void elideRedundant(ArrayNode history) {
+        if (!shouldElide(nctx, estimateTokens(history))) return;
         int cutoff = history.size() - ELIDE_KEEP_TAIL;
         for (int i = 0; i < cutoff; i++) {
             if (!history.get(i).isObject()) continue;
@@ -6256,9 +6353,34 @@ public final class FamiliarLoop {
     }
 
     private static int requestChars(ArrayNode messages) {
-        int chars = 0;
-        for (var m : messages) chars += m.toString().length();
-        return chars;
+        return DriveClient.messagesChars(messages);
+    }
+
+    /** Replaces older base64 image payloads in history so multi-turn visual loops never bloat context. */
+    static void stripEarlierVisionBlocks(ArrayNode history) {
+        if (history == null) return;
+        for (int i = 0; i < history.size(); i++) {
+            JsonNode m = history.get(i);
+            if (!m.isObject() || !"user".equals(m.path("role").asText())) continue;
+            JsonNode content = m.path("content");
+            if (!content.isArray()) continue;
+            boolean hadImage = false;
+            StringBuilder text = new StringBuilder();
+            for (JsonNode part : content) {
+                String t = part.path("type").asText("");
+                if ("image_url".equals(t)) {
+                    hadImage = true;
+                } else if ("text".equals(t)) {
+                    if (!text.isEmpty()) text.append('\n');
+                    text.append(part.path("text").asText(""));
+                }
+            }
+            if (hadImage) {
+                String summary = text.isEmpty() ? "[earlier rendered screenshot(s) omitted — re-inspect if needed]"
+                        : text + " (earlier raw image bytes omitted — re-inspect if needed)";
+                ((ObjectNode) m).put("content", summary);
+            }
+        }
     }
 
     private static String preview(String s) {
