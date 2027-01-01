@@ -34,8 +34,8 @@ public final class RunBackgroundTool implements Tool {
     @Override
     public String description() {
         return "Run a shell command in the BACKGROUND and keep the conversation going — for "
-                + "builds, test suites, downloads, anything slow. Returns a task id immediately; "
-                + "the result arrives in a later turn. Use shell for quick commands.";
+                + "builds, test suites, training jobs, downloads, anything slow. Returns a task id immediately; "
+                + "inspect or stop it with manage_task, or schedule a follow-up check with schedule (never poll with shell sleep).";
     }
 
     @Override

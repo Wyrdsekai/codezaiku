@@ -162,7 +162,14 @@ class PagePolicyTest {
         // the script is the page's only writer of a model's words; read in a browser outside the suite, and its premises pinned here
         String js = WebChat.SCRIPTS.get("chat");
         assertTrue(js.contains(".replace(/\"/g,'&quot;')") && js.contains(".replace(/'/g,'&#39;')"), "a quote in a reply cannot end an attribute");
-        assertFalse(js.contains("<img") || js.contains("createElement('img')") || js.contains("new Image"), "no picture is ever made from a reply");
+        assertFalse(js.contains("<img") || js.contains("new Image"), "no picture markup is ever made from a reply");
+        // Markdown images from model replies stay plain links; the only DOM img element is strictly for server-issued local /media/m-<24 hex> tokens
+        int firstImg = js.indexOf("createElement('img')");
+        assertEquals(firstImg, js.lastIndexOf("createElement('img')"), "at most one img creator for local session media");
+        if (firstImg >= 0) {
+            assertTrue(js.contains("if(!/^m-[0-9a-f]{24}$/.test(tok))return;"), "media token must be strictly validated as server hex id");
+            assertTrue(js.contains("img.src='/media/'+tok"), "img src must be strictly local /media/<tok>");
+        }
         assertTrue(js.contains("class=\"leads\""), "a link shows the host it leads to");
     }
 }

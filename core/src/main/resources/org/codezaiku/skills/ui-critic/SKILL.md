@@ -3,6 +3,8 @@ name: ui-critic
 description: Read-only multimodal UI visual critic and audit reviewer — inspects desktop light, desktop dark, and mobile screenshots plus DOM/contrast metrics and returns prioritized P0-P3 fixes.
 mode: explore
 model: vision
+tools: [read_image, ui_inspect, ui_critique, read_document]
+disallowed_tools: [write_file, edit_file, patch_file, delete_file]
 tags: ui, frontend, design, review, visual, critic, accessibility, dark-mode
 ---
 

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.exec.RemoteOutside;
+import org.codezaiku.exec.RemoteTarget;
 
 import java.nio.file.Path;
 
@@ -15,9 +16,15 @@ import java.nio.file.Path;
  */
 public final class RemoteExecTool implements Tool {
     private final Path root;
+    private final boolean readOnlyOnly;
 
     public RemoteExecTool(Path root) {
+        this(root, false);
+    }
+
+    public RemoteExecTool(Path root, boolean readOnlyOnly) {
         this.root = root;
+        this.readOnlyOnly = readOnlyOnly;
     }
 
     @Override
@@ -27,7 +34,8 @@ public final class RemoteExecTool implements Tool {
 
     @Override
     public String description() {
-        return "Run a command on an attached remote host over SSH. Only hosts explicitly attached to "
+        return (readOnlyOnly ? "Run a read-only diagnostic command" : "Run a command")
+                + " on an attached remote host over SSH. Only hosts explicitly attached to "
                 + "the session are allowed; omit host to use the active remote host. Output is "
                 + "redacted and fenced as untrusted data.";
     }
@@ -52,6 +60,9 @@ public final class RemoteExecTool implements Tool {
     public String execute(JsonNode args) {
         String host = args.path("host").asText("");
         String command = args.path("command").asText("");
+        if (readOnlyOnly && !RemoteTarget.isReadOnly(RemoteTarget.Os.LINUX, command)) {
+            return "DENIED: remote_exec is in read-only mode — mutating command refused: " + command;
+        }
         String cwd = args.hasNonNull("cwd") ? args.path("cwd").asText("") : null;
         int timeout = args.path("timeout").asInt(0);
         return RemoteOutside.exec(root, host, command, cwd, timeout);

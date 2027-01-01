@@ -285,12 +285,37 @@ persisted by `/trust`, and still asks before reading sensitive credential paths.
 You can also work on remote machines from the same chat session, alongside your local project.
 Attach one or more hosts with `--remote <host>` or `/remote add <host>`, switch the default host
 with `/remote use <host>`, inspect attached hosts with `/remote list`, and detach with
-`/remote off [host]`. CodeZaiku exposes five brokered tools — `remote_exec`, `remote_read`,
-`remote_edit`, `remote_write` and `remote_transfer` — executed by CodeZaiku outside the local
-sandbox over your own SSH, `rsync` and `scp` credentials. Every remote action is limited to
-explicitly attached hosts, previews diffs or `rsync --dry-run` output before changing anything,
-asks with host-scoped consent, logs a redacted audit record, and lets `/undo remote` restore the
-last remote file edit.
+`/remote off [host]`. Register reusable fleet profiles in `~/.codezaiku/hosts.json` via `/fleet`
+(GPU thermal guardrails and per-host trusted command prefixes via `/remote trust`), check GPU, disk,
+job, and ADB device telemetry with `fleet_status`, launch detached POSIX training/build jobs with
+`remote_background`, and inspect remote plots or contact sheets with `remote_read_image`. CodeZaiku
+brokers `remote_exec`, `remote_read`, `remote_edit`, `remote_write`, `remote_transfer`,
+`remote_background`, and `remote_read_image` outside the local sandbox over your own SSH, `rsync`,
+and `scp` credentials. Every remote action is limited to explicitly attached hosts, previews diffs
+or `rsync --dry-run` output before changing anything, asks with host-scoped consent, logs a redacted
+audit record, and lets `/undo remote` restore the last remote file edit.
+
+Long-running local, remote, ResearchZosho, and batch subagent work runs reactively without polling
+loops: `manage_task` lists, tails, inspects, and kills background jobs, `schedule` sets one-shot or
+recurring check-ins (with early cancel and `$0` file-probe triggers), `/wakeup` configures
+environment-aware wakeup policy (routing routine checks to a local watchdog model when configured),
+`update_steps` maintains a live checklist in CLI and Web UI, and `ledger` records lineage-tracked
+experiments, decisions, and discarded hypotheses in `.codezaiku/ledger.jsonl` and
+`.codezaiku/LEDGER.md` so quantitative findings survive compactions and sessions.
+
+For multimodal engineering and UI craft, `/image <path>` (in CLI) and image upload, paste, or
+drag-and-drop (in `codezaiku web`) attach screenshots or mockups directly to a turn; `ui_inspect`
+captures multi-route light/dark/mobile screenshots with before/after pixel diffs; `ui_critique`
+runs an independent vision-model `/24` rubric audit directly (even inside subagents or from
+text-only coding models); `contact_sheet` tiles images for side-by-side visual QA; and
+`read_document` extracts text and rendered page images from PDFs.
+
+When ResearchZosho is running (HTTP via `CODEZAIKU_LIBRARIAN_URL` / `~/.codezaiku/libraries.json`,
+or attached over MCP), chat exposes first-class `rz_status`, `rz_ask`, `rz_search`, `rz_get`,
+`rz_read`, `rz_established`, `rz_research` (reactive async jobs wired into `manage_task`),
+`rz_job`, and `rz_patents` tools. Subagents support declarative tool and model-role routing
+(`director`, `fast`, `vision`, `code`, `watchdog` via `codezaiku model role`), resumable follow-ups
+via `subagent_message`, and consolidated background batches.
 
 `codezaiku v1 ~/myproject` serves the same assistant as an OpenAI-compatible API
 (`/v1/chat/completions`), so a chat UI like Open WebUI can be the front end. Over that wire it
@@ -445,7 +470,7 @@ codezaiku research "what changed in the Foo API in v3" depth
 
 ```bash
 codezaiku run --text "add pagination" --output-format json   # one task, one JSON result (add --skill ui-designer for specialist guidance)
-codezaiku skills                                # list built-in (ui-designer, ui-critic, verifier), user, and project specialist skills
+codezaiku skills                                # list built-in (ui-designer, ui-critic, verifier, rz-researcher, ml-engineer, data-scientist, reviewer, sre), user, and project specialist skills
 codezaiku ui-audit http://127.0.0.1:3000        # capture light, dark, and mobile screenshots via CDP and run UI/contrast/dark-mode checks
 codezaiku acp                                   # Agent Client Protocol v1 agent on stdio
 codezaiku mcp                                   # MCP server on stdio, all surfaces exposed

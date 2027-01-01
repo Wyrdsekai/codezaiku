@@ -290,11 +290,11 @@ public final class PathScope {
         } else {
             // FOREIGN-GHOST GUARD: a relative path whose first segment is an unambiguous SYSTEM directory
             // (home/, usr/, etc/ …) — the model mirrored a system path relative, which would nest a junk
-            // tree. Reject with a correction (these dir names are never a legitimate relative project root;
-            // bin/lib/tmp are deliberately NOT in the set since they can be real project dirs).
+            // tree. Reject only when that directory does not already exist in the project root (a real
+            // repository can legitimately have its own `private/` folder; observed 2026-12-31).
             int slash = r.indexOf('/');
             String head = slash < 0 ? r : r.substring(0, slash);
-            if (FOREIGN_HEADS.contains(head)) {
+            if (FOREIGN_HEADS.contains(head) && !exists(root.resolve(head))) {
                 throw new IllegalArgumentException("'" + relative + "' starts with a system directory ('" + head
                         + "/') written as a relative path — that nests a junk tree inside the project. Write a "
                         + "path relative to the project root instead (e.g. 'app/main.py').");

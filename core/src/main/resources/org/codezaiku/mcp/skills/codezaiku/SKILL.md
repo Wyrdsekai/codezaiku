@@ -169,6 +169,9 @@ Each returns the job's document, the one the command prints. Where the app runs 
 follows to its end; elsewhere give `async` as true to have the job's id at once, then call `job_status` with that `jobId` until it
 returns the document. For codebase architecture mapping, clean-room rebuild specs, and cross-repo topology, the server
 also exposes `analyze`, `analyze_spec`, `analyze_products`, `query_repo_map`, and `impact_of`.
+For peer-agent interop across UI audits, compute fleets, shared experiment ledgers, ResearchZosho,
+and specialist subagents, it also exposes `ui_audit`, `fleet_status`, `ledger`, `rz_ask`,
+`rz_research`, and `subagent_run`.
 
 ## Exit codes
 

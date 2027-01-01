@@ -206,8 +206,18 @@ public final class DelegateTool implements Tool {
                             + "\n\nEnd with the URLs of the sources you actually used.",
                             "depth", drive, maxTurns, null, projectRoot);
                 } else {
+                    PathScope delegateScope = new PathScope(projectRoot);
+                    ToolRegistry delegateTools = ToolRegistry.standard(projectRoot);
+                    if (activeSkill != null && ("ui-designer".equalsIgnoreCase(activeSkill.name())
+                            || "ui-critic".equalsIgnoreCase(activeSkill.name())
+                            || "frontend-engineer".equalsIgnoreCase(activeSkill.name()))) {
+                        delegateTools.add(new ReadImageTool(delegateScope))
+                                .add(new ContactSheetTool(delegateScope))
+                                .add(new UiInspectTool(projectRoot))
+                                .add(new UiCritiqueTool(projectRoot, delegateScope));
+                    }
                     r = new FamiliarLoop(drive,
-                            ToolRegistry.standard(projectRoot), projectRoot, fullTask, maxTurns,
+                            delegateTools, projectRoot, fullTask, maxTurns,
                             new Library()).run();
                 }
                 ok = r.done();

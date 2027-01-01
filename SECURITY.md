@@ -890,6 +890,25 @@ sandbox (`exec/RemoteOutside`), following the same isolation model as `GitOutsid
   `remote_write`, `remote_transfer`, `/undo remote`) while leaving read-only inspection available.
 - **Disabled by default on network-bound `web`.** When `codezaiku web` listens on a non-loopback address
   (`--host 0.0.0.0`), `--remote` and `/remote` are refused unless the server was started with `--allow-remote`.
+- **Fleet trusted-prefix allowlist (`~/.codezaiku/hosts.json`).** Operators may register per-host trusted
+  command prefixes (`/remote trust <host> <prefix>`) for non-interactive ML or build workflows. Matching
+  splits only on explicit `&&` segments and rejects any command containing pipes, redirections, command
+  substitution (`$()` / backticks), semicolons, newlines, `eval`/`exec`/`source`, sensitive paths, or
+  destructive patterns (`rm -rf`, `mkfs`, `dd`, `shutdown`, `reboot`, `chmod -R`, `chown -R`). Detached
+  `remote_background` jobs follow the same allowlist, kill switch (`CODEZAIKU_OPS_HALT`), and audit trail.
+
+## Specialist skills and WebChat media boundaries
+
+- **Untrusted project skill confinement.** Skills loaded from a repository's `.codezaiku/skills/<name>/SKILL.md`
+  are read strictly through `Descent` (no symlink following, 32 KiB cap) and fenced as untrusted repo
+  guidance. In `SubagentRunner`, a project-scoped skill may narrow available tools via `disallowed_tools`,
+  but can never unlock privileged `remote`, `fleet`, `tasks`, or `schedule` tools or grant mutating tools
+  inside a read-only (`explore` / `research`) subagent.
+- **WebChat image uploads and `/media/<token>`.** Browser uploads (`POST /chat/upload`) are owner-only,
+  subject to the same `OwnPage` CSRF checks and session cookie authentication, capped at 4 MiB, and
+  validated by magic-byte sniffing (PNG, JPEG, WebP, GIF only). Rendered thumbnails are served solely from
+  authenticated `GET /media/<token>` with unguessable session-scoped tokens, `X-Content-Type-Options: nosniff`,
+  and `Content-Security-Policy: default-src 'none'`, keeping the page CSP strict (`img-src 'self'`).
 
 What this leaves:
 

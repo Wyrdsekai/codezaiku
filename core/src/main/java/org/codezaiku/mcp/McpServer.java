@@ -23,10 +23,20 @@ import org.codezaiku.library.ProjectConventions;
 import org.codezaiku.run.RunVerb;
 import org.codezaiku.ops.OpsAuthority;
 import org.codezaiku.ops.OpsDiscovery;
+import org.codezaiku.research.LibraryRegistry;
 import org.codezaiku.research.ResearchMemory;
+import org.codezaiku.subagent.SubagentMode;
+import org.codezaiku.subagent.SubagentRunner;
+import org.codezaiku.tools.FleetStatusTool;
 import org.codezaiku.tools.GivenAddresses;
 import org.codezaiku.tools.ImpactOfTool;
+import org.codezaiku.tools.LedgerTool;
+import org.codezaiku.tools.PathScope;
 import org.codezaiku.tools.QueryRepoMapTool;
+import org.codezaiku.tools.RzTools;
+import org.codezaiku.tools.Tool;
+import org.codezaiku.tools.UiCritiqueTool;
+import org.codezaiku.ui.BrowserAudit;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -519,6 +529,68 @@ public final class McpServer {
                 schema(new String[]{"project", "target"},
                         prop("project", "string", "Absolute path to the project directory."),
                         prop("target", "string", "Relative file path or component name."))));
+        tools.add(tool("ui_audit",
+                "Run a deterministic headless Chromium UI audit (desktop light, desktop dark, mobile screenshots, "
+                + "DOM/WCAG contrast/overflow/anti-slop checks) on a local URL, with optional multimodal vision critique.",
+                schema(new String[]{"url"},
+                        prop("url", "string", "Localhost URL to inspect (e.g. http://127.0.0.1:3000)."),
+                        prop("project", "string", "Optional project directory for storing screenshots under .codezaiku/ui-audit/."),
+                        prop("checkDarkMode", "boolean", "Check light/dark theme toggle and dark surfaces (default true)."),
+                        prop("includeMobile", "boolean", "Capture 390x844 mobile viewport (default true)."),
+                        prop("critique", "boolean", "If true, also invoke the configured vision model for a /24 visual critique (default false)."),
+                        prop("focus", "string", "Optional focus hint when critique=true."),
+                        prop("async", "boolean", "If true, run in background and return a job id to poll with job_status."))));
+        tools.add(tool("fleet_status",
+                "Inspect registered compute fleet hosts (~/.codezaiku/hosts.json) and live GPU/disk/thermal/job telemetry for any attached remote hosts (read-only).",
+                schema(new String[]{},
+                        prop("project", "string", "Optional project directory with attached remote hosts."),
+                        prop("host", "string", "Optional specific host name to probe."))));
+        tools.add(tool("ledger",
+                "Read, search, find the best experiment, or record an entry in a project's shared experiment & decision ledger (.codezaiku/ledger.jsonl + LEDGER.md).",
+                schema(new String[]{"project", "action"},
+                        prop("project", "string", "Absolute path to the project directory."),
+                        prop("action", "string", "Action: list | search | summary | best | record."),
+                        prop("query", "string", "Search terms (for action='search')."),
+                        prop("metric_key", "string", "Primary metric name (for action='best' or 'record')."),
+                        prop("metric_direction", "string", "Metric direction: 'max' or 'min' (for action='best' or 'record')."),
+                        prop("kind", "string", "Entry kind for record: experiment | decision | discard | handoff | metric."),
+                        prop("title", "string", "Short title (required for action='record')."),
+                        prop("parent_id", "string", "Optional parent entry ID (e.g. 'exp-001') for ablation lineage."),
+                        prop("git_head", "string", "Optional git branch/commit SHA (auto-captured when omitted)."),
+                        prop("hypothesis", "string", "Hypothesis or decision rationale."),
+                        prop("metrics", "object", "Key-value quantitative metrics (e.g. {\"val_mae\": \"2.03\"})."),
+                        stringArrayProp("artifacts", "Relative paths or URLs of produced checkpoints, plots, or reports."),
+                        prop("verdict", "string", "Verdict: keep | discard | inconclusive | open | done."),
+                        prop("notes", "string", "Takeaway or failure mode."),
+                        prop("limit", "integer", "Max rows to return (default 20)."))));
+        tools.add(tool("rz_ask",
+                "Ask ResearchZosho's existing shelves ($0, fast, no web search) for synthesized findings and citations.",
+                schema(new String[]{"question"},
+                        prop("question", "string", "Question to ask ResearchZosho shelves."),
+                        prop("k", "integer", "Number of findings to retrieve (default 6, max 20)."),
+                        prop("instance", "string", "Optional named ResearchZosho instance or role."))));
+        tools.add(tool("rz_research",
+                "Launch a ResearchZosho research investigation ('quick', 'broad', or 'depth') and return its job_id.",
+                schema(new String[]{"question"},
+                        prop("question", "string", "Clear, problem-framed research question."),
+                        prop("mode", "string", "Investigation mode: quick (default) | broad | depth."),
+                        stringArrayProp("sub_questions", "Optional focused sub-questions guiding the investigation."),
+                        prop("turns", "integer", "Optional turn cap (0 = daemon default)."),
+                        prop("instance", "string", "Optional named ResearchZosho instance or role."))));
+        tools.add(tool("subagent_run",
+                "Run a focused CodeZaiku specialist subagent (explore, research, worker in isolated git worktree, or code) "
+                + "with optional skill (ui-designer, ui-critic, verifier, rz-researcher, ml-engineer, data-scientist, reviewer, sre) "
+                + "and model role routing. Respects .codezaiku/private and depth cap.",
+                schema(new String[]{"project", "task"},
+                        prop("project", "string", "Absolute path to the project directory."),
+                        prop("task", "string", "Self-contained task brief including verification criteria."),
+                        prop("mode", "string", "Subagent mode: explore (default, read-only) | research | worker | code."),
+                        prop("skill", "string", "Optional specialist skill name."),
+                        prop("model", "string", "Optional saved model name, role ('director', 'fast', 'vision', 'code'), or 'auto'."),
+                        prop("label", "string", "Optional short label."),
+                        prop("max_turns", "integer", "Optional turn budget (1..100)."),
+                        prop("drive", "string", "Optional drive URL when no saved model is selected."),
+                        prop("async", "boolean", "If true, run in background and return a job id to poll with job_status."))));
         tools.add(tool("job_status",
                 "Poll an async tool job submitted with async:true. Returns 'running', or the final result when "
                 + "the job is done/failed.",
@@ -818,6 +890,66 @@ public final class McpServer {
                 case "impact_of": {
                     Path project = Path.of(reqStr(args, "project"));
                     return new JobRegistry.ToolResult(new ImpactOfTool(project).execute(args), false);
+                }
+                case "ui_audit": {
+                    String url = reqStr(args, "url");
+                    String projRaw = args.path("project").asText("").strip();
+                    Path project = projRaw.isEmpty() ? cwd() : Path.of(projRaw).toAbsolutePath().normalize();
+                    Path outDir = project.resolve(".codezaiku").resolve("ui-audit");
+                    boolean dark = args.path("checkDarkMode").asBoolean(true);
+                    boolean mobile = args.path("includeMobile").asBoolean(true);
+                    BrowserAudit.Options opts = new BrowserAudit.Options(
+                            url, project, outDir, false, dark, mobile, false, 900, List.of());
+                    BrowserAudit.Report report = BrowserAudit.audit(opts);
+                    ObjectNode out = report.toJson();
+                    if (args.path("critique").asBoolean(false)) {
+                        ObjectNode cArgs = M.createObjectNode();
+                        ArrayNode paths = cArgs.putArray("paths");
+                        for (BrowserAudit.CapturedImage ci : report.images()) paths.add(ci.path());
+                        if (!args.path("focus").asText("").isBlank()) cArgs.put("focus", args.path("focus").asText());
+                        String crit = new UiCritiqueTool(project, new PathScope(project)).execute(cArgs);
+                        out.put("visionCritique", crit);
+                    }
+                    return new JobRegistry.ToolResult(M.writerWithDefaultPrettyPrinter().writeValueAsString(out), false);
+                }
+                case "fleet_status": {
+                    String projRaw = args.path("project").asText("").strip();
+                    Path project = projRaw.isEmpty() ? cwd() : Path.of(projRaw).toAbsolutePath().normalize();
+                    return new JobRegistry.ToolResult(new FleetStatusTool(project).execute(args), false);
+                }
+                case "ledger": {
+                    Path project = Path.of(reqStr(args, "project")).toAbsolutePath().normalize();
+                    return new JobRegistry.ToolResult(new LedgerTool(project, false).execute(args), false);
+                }
+                case "rz_ask": {
+                    reqStr(args, "question");
+                    Tool ask = RzTools.all(new LibraryRegistry(), null).stream()
+                            .filter(t -> "rz_ask".equals(t.name())).findFirst().orElseThrow();
+                    return new JobRegistry.ToolResult(ask.execute(args), false);
+                }
+                case "rz_research": {
+                    reqStr(args, "question");
+                    Tool resTool = RzTools.all(new LibraryRegistry(), null).stream()
+                            .filter(t -> "rz_research".equals(t.name())).findFirst().orElseThrow();
+                    return new JobRegistry.ToolResult(resTool.execute(args), false);
+                }
+                case "subagent_run": {
+                    Path project = Path.of(reqStr(args, "project")).toAbsolutePath().normalize();
+                    String task = reqStr(args, "task");
+                    String rawMode = args.path("mode").asText("").strip();
+                    SubagentMode mode = rawMode.isEmpty() ? null : SubagentMode.parse(rawMode, SubagentMode.EXPLORE);
+                    String skill = args.path("skill").asText("").strip();
+                    String model = args.path("model").asText("").strip();
+                    String label = args.path("label").asText("").strip();
+                    int maxTurns = args.path("max_turns").asInt(0);
+                    String drive = args.path("drive").asText(DEFAULT_DRIVE);
+                    SubagentRunner runner = new SubagentRunner()
+                            .sessionContext(new SubagentRunner.SessionContext(new LibraryRegistry(), null));
+                    SubagentRunner.Result res = runner.run(new SubagentRunner.Request(
+                            project, task, mode, skill.isEmpty() ? null : skill,
+                            label, model.isEmpty() ? null : model, maxTurns,
+                            drive, "", null, false));
+                    return new JobRegistry.ToolResult(res.digest(), !res.ok() && res.error() != null);
                 }
                 default:
                     throw new RpcError(-32602, "unknown tool: " + name);
@@ -1208,6 +1340,12 @@ public final class McpServer {
             Map.entry("analyze_products", new Kind("Inspect or stitch cross-repo product topology", false, false, false, false)),
             Map.entry("query_repo_map", new Kind("Query a project's saved architectural map", true, false, true, false)),
             Map.entry("impact_of", new Kind("Check blast radius and hidden couplings before editing", true, false, true, false)),
+            Map.entry("ui_audit", new Kind("Audit a local UI in headless Chromium and optional vision critique", false, false, false, true)),
+            Map.entry("fleet_status", new Kind("Inspect compute fleet hosts and live GPU or disk telemetry", true, false, true, true)),
+            Map.entry("ledger", new Kind("Read, rank, or record entries in the project experiment ledger", false, false, false, false)),
+            Map.entry("rz_ask", new Kind("Ask ResearchZosho shelves for existing findings and citations", true, false, true, true)),
+            Map.entry("rz_research", new Kind("Launch a ResearchZosho research investigation", false, false, false, true)),
+            Map.entry("subagent_run", new Kind("Run a focused CodeZaiku specialist subagent on a project", false, false, false, true)),
             Map.entry("job_status", new Kind("Read a job's state or result", true, false, true, false)));
 
     /** The schema of a tool that takes the option table: its own arguments, then each of the table's it does not have yet. */

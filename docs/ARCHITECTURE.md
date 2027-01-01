@@ -100,8 +100,24 @@ All of them are the loop above with a different tool surface, goal shape, and ve
 - **Local sandbox, optional `/full-access`, and brokered remote tools.** Local commands stay in the OS
   sandbox by default, with an explicit session-only `/full-access` escape hatch when unsandboxed host
   work is required. When remote hosts are attached (`--remote` / `/remote`), `exec/RemoteOutside`
-  brokers `remote_exec`, `remote_read`, `remote_edit`, `remote_write` and `remote_transfer` outside
-  the local sandbox using the user's own SSH credentials, with host-scoped consent and audit logging.
+  brokers `remote_exec`, `remote_read`, `remote_edit`, `remote_write`, `remote_transfer`,
+  `remote_background`, and `remote_read_image` outside the local sandbox using the user's own SSH
+  credentials, with fleet profiles (`exec/HostFleet`), GPU/disk/job telemetry (`fleet_status`),
+  host-scoped consent, and audit logging.
+- **Reactive async tasks, ledger, multimodal vision, ResearchZosho, and specialist subagents.**
+  `chat/ChatTasks`, `chat/WakeupPolicy`, and `chat/LiveSteps` coordinate background shell, remote,
+  ResearchZosho, and subagent batch jobs with event-driven wakeups and `$0` file-probe timers.
+  `chat/ExperimentLedger` persists lineage-linked experiments, best-run rankings, decisions, and
+  discarded hypotheses under `.codezaiku/ledger.jsonl` + `LEDGER.md` via `Descent`, surviving
+  compactions alongside the active checklist and workspace git revision. `ui/VisualTools`,
+  `tools/UiCritiqueTool`, `tools/ContactSheetTool`, `tools/ReadDocumentTool`, and `chat/SessionMedia`
+  close the multimodal loop across CLI and Web UI (`/chat/upload`, `/media/<token>`).
+  `research/LibraryRegistry` and `tools/RzTools` unify HTTP and MCP ResearchZosho instances.
+  `subagent/SubagentRunner` runs depth-capped (`MAX_DEPTH=1`) specialist subagents across 8 bundled
+  skills (`ui-designer`, `ui-critic`, `verifier`, `rz-researcher`, `ml-engineer`, `data-scientist`,
+  `reviewer`, `sre`) with declarative `tools`/`disallowed_tools` schema filtering, `ModelRoles`
+  heterogeneous routing, resumable `subagent_message` follow-ups, and MCP peer-interop endpoints
+  (`ui_audit`, `fleet_status`, `ledger`, `rz_ask`, `rz_research`, `subagent_run`).
 
 ### Being driven by another program
 

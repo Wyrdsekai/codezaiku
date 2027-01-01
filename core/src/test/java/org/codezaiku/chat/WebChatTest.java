@@ -5,6 +5,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import javax.imageio.ImageIO;
+import java.awt.Color;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -13,6 +17,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Base64;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -140,6 +145,52 @@ class WebChatTest {
             var out = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/logout")).header("Cookie", "cz=" + ada).POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
             assertTrue(out.headers().firstValue("Set-Cookie").orElse("").contains("Max-Age=0"));
             String kept = WebChat.tokenKept(tmp.resolve("home/.codezaiku/web/token")); assertEquals(kept, WebChat.tokenKept(tmp.resolve("home/.codezaiku/web/token")), "a kept token stays the same"); assertTrue(kept.matches("[a-z0-9-]{23}"), kept);
+        } finally { WebChats.end(web); }
+    }
+
+    @Test
+    void webChatUploadStoresImageAndServesAuthenticatedMedia(@TempDir Path tmp) throws Exception {
+        Path a = Files.createDirectories(tmp.resolve("alpha"));
+        WebChat web = new WebChat(List.of(a), "http://127.0.0.1:9", "local-model", null, ChatConsent.Mode.ASK, 5, null).token("media-secret");
+        web.start("127.0.0.1", 0);
+        int port = web.port();
+        HttpClient plain = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
+        try {
+            BufferedImage img = new BufferedImage(16, 16, BufferedImage.TYPE_INT_RGB);
+            img.setRGB(4, 4, Color.BLUE.getRGB());
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            ImageIO.write(img, "png", baos);
+            byte[] png = baos.toByteArray();
+            String payload = "{\"project\":\"alpha\",\"label\":\"mockup.png\",\"mediaType\":\"image/png\",\"data\":\"data:image/png;base64,"
+                    + Base64.getEncoder().encodeToString(png) + "\"}";
+
+            // Unauthenticated upload is rejected
+            assertEquals(401, plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/chat/upload"))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(payload)).build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+
+            // Authenticated upload succeeds and returns media token
+            var up = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/chat/upload"))
+                    .header("Cookie", "cz=media-secret")
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(payload)).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, up.statusCode(), up.body());
+            JsonNode j = new ObjectMapper().readTree(up.body());
+            assertTrue(j.path("ok").asBoolean());
+            String tok = j.path("token").asText("");
+            assertTrue(tok.startsWith("m-"), tok);
+
+            // Unauthenticated GET /media/<token> is rejected
+            assertEquals(401, plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/media/" + tok))
+                    .GET().build(), HttpResponse.BodyHandlers.ofByteArray()).statusCode());
+
+            // Authenticated GET /media/<token> returns exact PNG bytes and image/png
+            var fetched = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/media/" + tok))
+                    .header("Cookie", "cz=media-secret")
+                    .GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, fetched.statusCode());
+            assertEquals("image/png", fetched.headers().firstValue("Content-Type").orElse(""));
+            assertArrayEquals(png, fetched.body());
         } finally { WebChats.end(web); }
     }
 }

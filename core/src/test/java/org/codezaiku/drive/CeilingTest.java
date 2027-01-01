@@ -106,4 +106,19 @@ class CeilingTest {
         assertThrows(Ceiling.Reached.class, () -> d.again(e));
         assertTrue(d.stopped(), "a resend of the job's own work that does not fit stops the run");
     }
+
+    /** Transient contention from another concurrent in-flight call must refuse that call without poisoning the shared ceiling. */
+    @Test void transientInFlightContentionDoesNotPermanentlyStopSharedCeiling() {
+        Ceiling c = new Ceiling(1.0);
+        double[] p = {0, 1000};   // $0.001 per completion token
+        Ceiling.Entry mainCall = c.open(p, 0, 950, 100);   // holds $0.95 pending while spent is still $0.00
+        Ceiling.Reached contention = assertThrows(Ceiling.Reached.class, () -> c.open(p, 0, 200, 100));
+        assertTrue(contention.getMessage().contains("held for calls still in flight"), contention.getMessage());
+        assertFalse(c.stopped(), "transient pending contention must not permanently poison the shared ceiling");
+
+        // Once the in-flight call settles at its real modest cost, later calls proceed normally.
+        c.settle(mainCall, Ceiling.Ended.COUNTED, 0.05);
+        Ceiling.Entry next = c.open(p, 0, 200, 100);
+        assertEquals(200, next.allowed());
+    }
 }

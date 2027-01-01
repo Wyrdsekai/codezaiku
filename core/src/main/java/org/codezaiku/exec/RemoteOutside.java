@@ -1,10 +1,12 @@
 package org.codezaiku.exec;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.codezaiku.Config;
 import org.codezaiku.chat.ChatConsent;
 import org.codezaiku.chat.ChatSession;
+import org.codezaiku.chat.ChatTasks;
 import org.codezaiku.redact.Redactor;
 import org.codezaiku.tools.OutputStore;
 import org.codezaiku.tools.PathScope;
@@ -29,16 +31,20 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Deque;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -454,24 +460,30 @@ public final class RemoteOutside {
         }
 
         String sensitiveTok = !mutating ? findSensitiveCommandPath(command) : null;
-        String key = sensitiveTok != null
-                ? "remote:" + entry.spec + ":read:" + sensitiveTok
-                : "remote:" + entry.spec + ":" + verbKeyFor(command);
-        String what = (mutating ? "run mutating command on "
-                : sensitiveTok != null ? "run command reading sensitive path on " : "run read-only command on ")
-                + entry.spec;
-        List<String> preview = new ArrayList<>();
-        preview.add("[" + entry.spec + "] $ " + cleanLine(command));
-        if (cwd != null && !cwd.isBlank()) {
-            preview.add("  cwd: " + cleanLine(cwd));
-        }
-        if (sensitiveTok != null) {
-            preview.add("  warning: touches sensitive credential/key/privilege path — requires explicit confirmation");
-        }
-        String refusal = asker.ask(entry.spec, key, what, preview, mutating);
-        if (refusal != null) {
-            audit(entry.spec, "exec", command, -1, mutating, true);
-            return refusal;
+        Optional<HostFleet.HostProfile> fleetProfile = HostFleet.get(entry.spec);
+        boolean autoTrusted = sensitiveTok == null
+                && fleetProfile.isPresent()
+                && HostFleet.isTrustedCommand(fleetProfile.get(), command);
+        if (!autoTrusted) {
+            String key = sensitiveTok != null
+                    ? "remote:" + entry.spec + ":read:" + sensitiveTok
+                    : "remote:" + entry.spec + ":" + verbKeyFor(command);
+            String what = (mutating ? "run mutating command on "
+                    : sensitiveTok != null ? "run command reading sensitive path on " : "run read-only command on ")
+                    + entry.spec;
+            List<String> preview = new ArrayList<>();
+            preview.add("[" + entry.spec + "] $ " + cleanLine(command));
+            if (cwd != null && !cwd.isBlank()) {
+                preview.add("  cwd: " + cleanLine(cwd));
+            }
+            if (sensitiveTok != null) {
+                preview.add("  warning: touches sensitive credential/key/privilege path — requires explicit confirmation");
+            }
+            String refusal = asker.ask(entry.spec, key, what, preview, mutating);
+            if (refusal != null) {
+                audit(entry.spec, "exec", command, -1, mutating, true);
+                return refusal;
+            }
         }
 
         int timeout = timeoutSec <= 0 ? DEFAULT_EXEC_TIMEOUT_SEC : Math.min(timeoutSec, MAX_EXEC_TIMEOUT_SEC);
@@ -510,11 +522,310 @@ public final class RemoteOutside {
         return header + "\n" + fence(body) + red.note();
     }
 
+    /**
+     * Launch a detached long-running command on an attached POSIX remote host, surviving SSH drops,
+     * registered in {@link ChatTasks} for {@code manage_task} inspection/cancellation and reactive
+     * completion wakeups.
+     */
+    public static String startBackground(
+            Path project,
+            ChatTasks tasks,
+            String hostSpec,
+            String command,
+            String cwd,
+            String label
+    ) {
+        if (command == null || command.isBlank()) return "ERROR: command is empty.";
+        if (tasks == null) return "ERROR: background task registry unavailable in this context.";
+        ResolvedHost resolved = resolveAttached(project, hostSpec);
+        if (resolved.error() != null) {
+            audit(hostSpec, "remote_background", command, -1, true, true);
+            return resolved.error();
+        }
+        HostEntry entry = resolved.entry();
+        Asker asker = askerOf(project);
+        if (asker == null) {
+            audit(entry.spec, "remote_background", command, -1, true, true);
+            return noAskerMessage(entry.spec);
+        }
+        RemoteTarget.Host info = probeIfNeeded(project, entry);
+        if (!isPosixOrUnknown(info.os())) {
+            return "ERROR: remote_background currently requires a POSIX remote host (Linux/macOS); use remote_exec on Windows targets.";
+        }
+        boolean mutating = !RemoteTarget.isReadOnly(info.os(), command);
+        if (mutating && isHalted()) {
+            audit(entry.spec, "remote_background", command, -1, true, true);
+            return haltMessage();
+        }
+        String sensitiveTok = findSensitiveCommandPath(command);
+        Optional<HostFleet.HostProfile> fleetProfile = HostFleet.get(entry.spec);
+        boolean autoTrusted = sensitiveTok == null
+                && fleetProfile.isPresent()
+                && HostFleet.isTrustedCommand(fleetProfile.get(), command);
+        if (!autoTrusted) {
+            String key = "remote:" + entry.spec + ":bg:" + verbKeyFor(command);
+            List<String> preview = new ArrayList<>();
+            preview.add("[" + entry.spec + " detached background] $ " + cleanLine(command));
+            if (cwd != null && !cwd.isBlank()) preview.add("  cwd: " + cleanLine(cwd));
+            String refusal = asker.ask(entry.spec, key, "start detached background job on " + entry.spec, preview, mutating);
+            if (refusal != null) {
+                audit(entry.spec, "remote_background", command, -1, mutating, true);
+                return refusal;
+            }
+        }
+
+        String jobTag = "cz-" + Long.toHexString(System.currentTimeMillis()) + "-" + UUID.randomUUID().toString().substring(0, 6);
+        String jobDir = "$HOME/.codezaiku/remote-jobs/" + jobTag;
+        String safeCmd = command.replace("'", "'\"'\"'");
+        String cdPart = (cwd != null && !cwd.isBlank()) ? "cd '" + cwd.replace("'", "'\"'\"'") + "' && " : "";
+        String launchScript = "mkdir -p \"" + jobDir + "\" && "
+                + "nohup sh -c '" + cdPart + safeCmd + "; rc=$?; echo \"$rc\" > \"" + jobDir + "/exit\"' "
+                + "</dev/null >\"" + jobDir + "/out.log\" 2>&1 & "
+                + "pid=$!; echo \"$pid\" > \"" + jobDir + "/pid\"; echo \"CZ_BG_PID=$pid\"";
+
+        ExecOutcome launched = runRemoteCommand(project, entry, info.os(), launchScript, null, 30, asker, null);
+        audit(entry.spec, "remote_background", command, launched.exit(), mutating, false);
+        if (launched.exit() != 0) {
+            return "ERROR: failed to launch remote background job on " + entry.spec + ": " + cleanText(launched.combined());
+        }
+        String pid = "";
+        for (String line : launched.combined().split("\r?\n")) {
+            if (line.startsWith("CZ_BG_PID=")) {
+                pid = line.substring("CZ_BG_PID=".length()).strip();
+            }
+        }
+        final String remotePid = pid;
+        String jobLabel = (label == null || label.isBlank())
+                ? "@" + entry.spec + ": " + (command.length() > 40 ? command.substring(0, 37) + "..." : command)
+                : "@" + entry.spec + ": " + label;
+
+        ChatTasks.Job[] jobRef = new ChatTasks.Job[1];
+        Runnable killer = () -> {
+            if (remotePid.isEmpty() || !remotePid.matches("\\d+")) return;
+            String killCmd = "kill -TERM -" + remotePid + " 2>/dev/null || kill -TERM " + remotePid + " 2>/dev/null || true";
+            runRemoteCommand(project, entry, info.os(), killCmd, null, 15, asker, null, true);
+        };
+        Supplier<String> statusSup = () -> {
+            String pidArg = remotePid.matches("\\d+") ? remotePid : "0";
+            String probe = "printf 'pid=%s alive=' '" + remotePid + "'; "
+                    + "(kill -0 " + pidArg + " 2>/dev/null && printf yes || printf no); "
+                    + "printf ' exit='; (cat \"" + jobDir + "/exit\" 2>/dev/null || echo running); "
+                    + "tail -n 35 \"" + jobDir + "/out.log\" 2>/dev/null || true";
+            ExecOutcome st = runRemoteCommand(project, entry, info.os(), probe, null, 20, asker, null, true);
+            return Redactor.redact(cleanText(st.combined())).text();
+        };
+
+        Thread watcher = new Thread(() -> {
+            long delayMs = 3_000L;
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    Thread.sleep(delayMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                ChatTasks.Job j = jobRef[0];
+                if (j == null || j.state() != ChatTasks.State.RUNNING) return;
+                // Avoid nested double-quotes inside $(...) which POSIX sh passes literally to `cat`
+                // (observed live: `echo "CZ_EXIT=$(cat \".../exit\")"` printed blank `CZ_EXIT=`).
+                String check = "if [ -f \"" + jobDir + "/exit\" ]; then "
+                        + "printf 'CZ_EXIT='; cat \"" + jobDir + "/exit\"; echo ''; "
+                        + "tail -n 20 \"" + jobDir + "/out.log\" 2>/dev/null || true; "
+                        + "elif [ -n \"" + remotePid + "\" ] && ! kill -0 " + (remotePid.matches("\\d+") ? remotePid : "0") + " 2>/dev/null; then "
+                        + "echo 'CZ_EXIT=1'; tail -n 20 \"" + jobDir + "/out.log\" 2>/dev/null || true; "
+                        + "else echo 'CZ_STILL_RUNNING'; fi";
+                ExecOutcome poll = runRemoteCommand(project, entry, info.os(), check, null, 20, asker, null, true);
+                if (poll.exit() != 0) {
+                    // Transient SSH blip: back off gently without failing the detached job.
+                    delayMs = Math.min(20_000L, delayMs + 3_000L);
+                    continue;
+                }
+                String out = poll.combined();
+                if (out.contains("CZ_STILL_RUNNING")) {
+                    delayMs = Math.min(15_000L, delayMs + 2_000L);
+                    continue;
+                }
+                int rc = 1;
+                StringBuilder tailBuf = new StringBuilder();
+                for (String ln : out.split("\r?\n")) {
+                    if (ln.startsWith("CZ_EXIT=")) {
+                        try { rc = Integer.parseInt(ln.substring("CZ_EXIT=".length()).strip()); } catch (NumberFormatException ignored) { }
+                    } else if (!ln.isBlank()) {
+                        tailBuf.append(ln).append('\n');
+                    }
+                }
+                String summary = "remote exit " + rc + " on " + entry.spec
+                        + (tailBuf.isEmpty() ? "" : "; tail: " + Redactor.scrub(cleanText(tailBuf.toString())).replaceAll("\\s+", " "));
+                if (summary.length() > 500) summary = summary.substring(0, 497) + "...";
+                tasks.complete(j, rc == 0, summary);
+                return;
+            }
+        }, "cz-remote-watch-" + jobTag);
+        watcher.setDaemon(true);
+        ChatTasks.Job job = tasks.startManaged(ChatTasks.Kind.REMOTE, jobLabel, null, watcher, killer, statusSup);
+        jobRef[0] = job;
+        watcher.start();
+        return "started detached remote job task-" + job.id + " on " + entry.spec
+                + (remotePid.isEmpty() ? "" : " (pid " + remotePid + ")")
+                + " · log=" + jobDir + "/out.log. Inspect/tail/kill with manage_task, or wait for reactive completion wakeup.";
+    }
+
+    /** Read-only GPU/disk/job/device probe for an attached fleet host, returned as structured JSON. */
+    public static ObjectNode probeFleetHost(Path project, String hostSpec, HostFleet.HostProfile profile) {
+        ObjectNode out = new ObjectMapper().createObjectNode();
+        out.put("host", hostSpec);
+        ResolvedHost resolved = resolveAttached(project, hostSpec);
+        if (resolved.error() != null) {
+            out.put("reachable", false);
+            out.put("error", resolved.error());
+            return out;
+        }
+        HostEntry entry = resolved.entry();
+        Asker asker = askerOf(project);
+        RemoteTarget.Host info = probeIfNeeded(project, entry);
+        out.put("os", info.os().name().toLowerCase(Locale.ROOT));
+        if (profile != null) {
+            ArrayNode r = out.putArray("roles");
+            for (String role : profile.roles()) r.add(role);
+            if (profile.maxGpuTempC() > 0) out.put("maxGpuTempC", profile.maxGpuTempC());
+            out.put("trustedPrefixCount", profile.trustedPrefixes().size());
+        }
+        if (!isPosixOrUnknown(info.os())) {
+            out.put("reachable", true);
+            out.put("note", "Windows target — GPU/disk telemetry probe is POSIX-only.");
+            return out;
+        }
+        boolean checkMobile = profile != null && profile.hasRole("mobile");
+        Asker quietAsker = asker != null ? asker : new Asker() {
+            @Override public String ask(String h, String k, String w, List<String> p, boolean m) { return null; }
+            @Override public void liveOut(String h, String c) { }
+        };
+        ExecOutcome res = runRemoteCommand(project, entry, info.os(), HostFleet.posixProbeScript(checkMobile), null, 20, quietAsker, null);
+        out.put("reachable", res.exit() == 0);
+        if (res.exit() != 0) {
+            out.put("error", Redactor.scrub(cleanText(res.combined())));
+            return out;
+        }
+        ArrayNode gpus = out.putArray("gpus");
+        ArrayNode adbs = out.putArray("adbDevices");
+        boolean inGpu = false, inAdb = false;
+        int maxSeenTemp = 0;
+        for (String line : res.combined().split("\r?\n")) {
+            String t = line.strip();
+            if (t.equals("CZ_GPU_START")) { inGpu = true; continue; }
+            if (t.equals("CZ_GPU_END")) { inGpu = false; continue; }
+            if (t.equals("CZ_ADB_START")) { inAdb = true; continue; }
+            if (t.equals("CZ_ADB_END")) { inAdb = false; continue; }
+            if (inGpu && !t.isEmpty()) {
+                gpus.add(t);
+                // Extract trailing temperature from nvidia-smi CSV (index, name, util%, memUsed, memTotal, tempC)
+                String[] cols = t.split(",");
+                if (cols.length >= 6) {
+                    try {
+                        String num = cols[5].replaceAll("[^0-9.]", "");
+                        if (!num.isEmpty()) {
+                            int temp = (int) Math.round(Double.parseDouble(num));
+                            if (temp > maxSeenTemp) maxSeenTemp = temp;
+                        }
+                    } catch (NumberFormatException ignored) { }
+                }
+            } else if (inAdb && !t.isEmpty()) {
+                adbs.add(t);
+            } else if (t.startsWith("CZ_HOST=")) {
+                out.put("hostname", t.substring(8).strip());
+            } else if (t.startsWith("CZ_LOAD=")) {
+                out.put("load", t.substring(8).strip());
+            } else if (t.startsWith("CZ_DISK=")) {
+                out.put("disk", t.substring(8).strip());
+            } else if (t.startsWith("CZ_JOBS=")) {
+                try { out.put("activeRemoteJobs", Integer.parseInt(t.substring(8).strip())); } catch (NumberFormatException ignored) { }
+            }
+        }
+        if (profile != null && profile.maxGpuTempC() > 0 && maxSeenTemp >= profile.maxGpuTempC()) {
+            out.put("thermalWarning", "GPU temp " + maxSeenTemp + "C >= guardrail " + profile.maxGpuTempC() + "C");
+        }
+        return out;
+    }
+
+    /** Result of reading a bounded remote binary file (e.g. an image or contact sheet). */
+    public record BinaryRead(String host, byte[] bytes, String error) { }
+
+    /**
+     * Reads a bounded remote image file (&lt;= {@code maxBytes}) over SSH via base64 encoding,
+     * honoring attached-host confinement, sensitive-path checks, and fleet trust/consent.
+     */
+    public static BinaryRead readImageBytes(Path project, String hostSpec, String remotePath, int maxBytes) {
+        if (remotePath == null || remotePath.isBlank()) {
+            return new BinaryRead(hostSpec, null, "ERROR: remote path is empty.");
+        }
+        ResolvedHost resolved = resolveAttached(project, hostSpec);
+        if (resolved.error() != null) {
+            return new BinaryRead(hostSpec, null, resolved.error());
+        }
+        HostEntry entry = resolved.entry();
+        Asker asker = askerOf(project);
+        if (asker == null) {
+            return new BinaryRead(entry.spec, null, noAskerMessage(entry.spec));
+        }
+        if (ChatConsent.isSensitivePath(remotePath)) {
+            return new BinaryRead(entry.spec, null, "ERROR: refusing to read sensitive path as image: " + remotePath);
+        }
+        RemoteTarget.Host info = probeIfNeeded(project, entry);
+        if (!isPosixOrUnknown(info.os())) {
+            return new BinaryRead(entry.spec, null, "ERROR: remote_read_image requires a POSIX remote host.");
+        }
+        Optional<HostFleet.HostProfile> fleet = HostFleet.get(entry.spec);
+        boolean autoTrusted = fleet.isPresent() && !fleet.get().trustedPrefixes().isEmpty();
+        if (!autoTrusted) {
+            String refusal = asker.ask(entry.spec, "remote:" + entry.spec + ":read_image",
+                    "read image " + remotePath + " on " + entry.spec,
+                    List.of("[" + entry.spec + "] read image " + cleanLine(remotePath) + " (max " + maxBytes + " bytes)"),
+                    false);
+            if (refusal != null) return new BinaryRead(entry.spec, null, refusal);
+        }
+        int cap = Math.max(1024, maxBytes);
+        String qPath = "'" + remotePath.replace("'", "'\"'\"'") + "'";
+        String script = "if [ ! -f " + qPath + " ]; then echo 'CZ_IMG_ERR=not_found'; exit 1; fi; "
+                + "sz=$(wc -c < " + qPath + " | tr -d ' '); "
+                + "if [ \"$sz\" -gt " + cap + " ]; then echo \"CZ_IMG_ERR=too_large:$sz\"; exit 1; fi; "
+                + "echo 'CZ_IMG_B64_START'; base64 < " + qPath + " | tr -d '\\r\\n'; echo ''; echo 'CZ_IMG_B64_END'";
+        ExecOutcome res = runRemoteCommand(project, entry, info.os(), script, null, 30, asker, null, true);
+        audit(entry.spec, "remote_read_image", remotePath, res.exit(), false, false);
+        if (res.exit() != 0) {
+            String msg = cleanText(res.combined());
+            if (msg.contains("CZ_IMG_ERR=not_found")) return new BinaryRead(entry.spec, null, "ERROR: remote image not found: " + remotePath);
+            if (msg.contains("CZ_IMG_ERR=too_large:")) return new BinaryRead(entry.spec, null, "ERROR: remote image exceeds " + cap + " byte limit: " + remotePath);
+            return new BinaryRead(entry.spec, null, "ERROR: failed to read remote image: " + msg);
+        }
+        try {
+            String raw = res.combined();
+            int s = raw.indexOf("CZ_IMG_B64_START");
+            int e = raw.indexOf("CZ_IMG_B64_END");
+            if (s >= 0 && e > s) {
+                raw = raw.substring(s + "CZ_IMG_B64_START".length(), e);
+            }
+            String b64 = raw.replaceAll("\\s+", "");
+            byte[] decoded = Base64.getDecoder().decode(b64);
+            if (decoded.length == 0 || decoded.length > cap) {
+                return new BinaryRead(entry.spec, null, "ERROR: remote image empty or exceeds size cap.");
+            }
+            return new BinaryRead(entry.spec, decoded, null);
+        } catch (IllegalArgumentException e) {
+            return new BinaryRead(entry.spec, null, "ERROR: invalid base64 payload returned for remote image.");
+        }
+    }
+
     private record ExecOutcome(int exit, String combined, boolean cutOff) { }
 
     private static ExecOutcome runRemoteCommand(Path project, HostEntry entry, RemoteTarget.Os os,
                                                 String command, String cwd, int timeout,
                                                 Asker asker, String sudoSecret) {
+        return runRemoteCommand(project, entry, os, command, cwd, timeout, asker, sudoSecret, false);
+    }
+
+    private static ExecOutcome runRemoteCommand(Path project, HostEntry entry, RemoteTarget.Os os,
+                                                String command, String cwd, int timeout,
+                                                Asker asker, String sudoSecret, boolean silent) {
         String nonce = RemoteTarget.newNonce();
         Path mux = muxSocketFor(project, entry);
         List<String> argv = new ArrayList<>(RemoteTarget.sshBaseArgs(entry.parsed, mux, RemoteTarget.isWindowsClient(), true));
@@ -541,7 +852,7 @@ public final class RemoteOutside {
         }
 
         if (mux != null) entry.muxUsed = true;
-        Consumer<String> live = chunk -> {
+        Consumer<String> live = silent ? null : chunk -> {
             if (chunk == null || chunk.contains(nonce)) return;
             String safe = cleanPreservingLayout(Redactor.scrub(scrubSecret(chunk, sudoSecret)));
             if (!safe.isEmpty()) {
@@ -872,10 +1183,25 @@ public final class RemoteOutside {
         Path mux = muxSocketFor(project, entry);
 
         String localArg = resolvedLocal.toString();
-        if (push && localScope.isDirectory(resolvedLocal) && localPath.endsWith("/") && !localArg.endsWith("/")) {
-            localArg = localArg + "/";
+        String normRemotePath = useRsync || !winTarget ? remotePath : remotePath.replace('\\', '/');
+        String localBase = resolvedLocal.getFileName() == null ? "" : resolvedLocal.getFileName().toString();
+        String strippedRemote = normRemotePath.endsWith("/") && normRemotePath.length() > 1
+                ? normRemotePath.substring(0, normRemotePath.length() - 1)
+                : normRemotePath;
+        int slash = strippedRemote.lastIndexOf('/');
+        String remoteBase = slash >= 0 ? strippedRemote.substring(slash + 1) : strippedRemote;
+        if (useRsync && push && localScope.isDirectory(resolvedLocal) && !localArg.endsWith("/")) {
+            // Avoid rsync's double-nesting trap (`push src -> /remote/src` creating `/remote/src/src`)
+            // when the caller explicitly adds a trailing slash OR pushes a directory onto a same-named target.
+            if (localPath.endsWith("/") || normRemotePath.endsWith("/") || (!localBase.isEmpty() && localBase.equals(remoteBase))) {
+                localArg = localArg + "/";
+            }
+        } else if (useRsync && !push && localScope.isDirectory(resolvedLocal) && !normRemotePath.endsWith("/")
+                && !localBase.isEmpty() && localBase.equals(remoteBase) && !remoteBase.contains(".")) {
+            // Symmetric pull guard: `pull /remote/plots -> artifacts/plots` syncs contents into `artifacts/plots/`.
+            normRemotePath = normRemotePath + "/";
         }
-        String remoteArg = entry.parsed.target() + ":" + (useRsync || !winTarget ? remotePath : remotePath.replace('\\', '/'));
+        String remoteArg = entry.parsed.target() + ":" + normRemotePath;
 
         List<String> execArgv;
         Path execWorkDir = null;

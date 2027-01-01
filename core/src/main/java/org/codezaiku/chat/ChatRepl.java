@@ -4,6 +4,7 @@ import org.codezaiku.exec.Programs;
 import org.codezaiku.exec.Descent;
 import org.codezaiku.exec.GitDirGuard;
 import org.codezaiku.exec.GitOutside;
+import org.codezaiku.exec.HostFleet;
 import org.codezaiku.exec.JobGroup;
 import org.codezaiku.exec.RemoteOutside;
 import org.codezaiku.exec.RemoteTarget;
@@ -28,6 +29,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import org.codezaiku.drive.Ceiling;
 import org.codezaiku.drive.DriveClient;
 import org.codezaiku.drive.Auto;
+import org.codezaiku.drive.ModelRoles;
 import org.codezaiku.drive.SavedModels;
 import org.codezaiku.drive.Spend;
 import org.codezaiku.library.Library;
@@ -60,8 +62,10 @@ import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -83,17 +87,32 @@ import org.codezaiku.Notice;
 import org.codezaiku.SelfUpdate;
 import org.codezaiku.mcp.McpClient;
 import org.codezaiku.research.LibraryBridge;
+import org.codezaiku.research.LibraryRegistry;
 import org.codezaiku.skills.Skill;
 import org.codezaiku.skills.SkillRegistry;
+import org.codezaiku.subagent.SubagentMessageTool;
 import org.codezaiku.subagent.SubagentRunner;
 import org.codezaiku.subagent.SubagentTool;
 import org.codezaiku.subagent.WorktreePool;
+import org.codezaiku.tools.ContactSheetTool;
 import org.codezaiku.tools.DelegateTool;
+import org.codezaiku.tools.FleetStatusTool;
+import org.codezaiku.tools.LedgerTool;
+import org.codezaiku.tools.ManageTaskTool;
 import org.codezaiku.tools.McpBridgeTool;
+import org.codezaiku.tools.ReadDocumentTool;
 import org.codezaiku.tools.ReadImageTool;
 import org.codezaiku.tools.RememberTool;
+import org.codezaiku.tools.RemoteBackgroundTool;
+import org.codezaiku.tools.RemoteReadImageTool;
 import org.codezaiku.tools.RunBackgroundTool;
+import org.codezaiku.tools.RzTools;
+import org.codezaiku.tools.ScheduleTool;
+import org.codezaiku.tools.Tool;
+import org.codezaiku.tools.UiCritiqueTool;
 import org.codezaiku.tools.UiInspectTool;
+import org.codezaiku.tools.UpdateStepsTool;
+import org.codezaiku.tools.VisionAttachments;
 import org.codezaiku.tools.WebFetchTool;
 import org.codezaiku.tools.WebSearchTool;
 import org.codezaiku.verify.ProjectTests;
@@ -150,6 +169,16 @@ public final class ChatRepl {
     private final ChatModelControl modelControl;
     /** Subagent runner (explore, research, isolated git worktree workers, and specialist skills). */
     private final SubagentRunner subagents = new SubagentRunner();
+    /** Live progress checklist updated by {@code update_steps} for CLI and Web UI rendering. */
+    private final LiveSteps liveSteps = new LiveSteps();
+    /** Environment-aware autonomous wakeup policy for timers and background job completions. */
+    private final WakeupPolicy wakeupPolicy = new WakeupPolicy();
+    /** Pending reactive wakeup events delivered while the session is active or idle. */
+    private final BlockingQueue<ChatTasks.WakeEvent> wakeups = new LinkedBlockingQueue<>();
+    /** Per-session media gallery for user uploads and inline tool visual previews. */
+    private final SessionMedia media = new SessionMedia();
+    /** User-attached images queued for the next turn via Web UI upload or CLI {@code /image}. */
+    private final List<VisionAttachments.Attachment> pendingUserImages = new CopyOnWriteArrayList<>();
     /** Optional specialist skill pinned into this chat session via {@code /skill <name>}. */
     private volatile String activeSkill;
     /** Persistent wire-level conversation state carried across turns and saved to {@code .messages.jsonl}. */
@@ -204,6 +233,33 @@ public final class ChatRepl {
 
     /** The session's subagent runner (for WebChat inspection and merge/discard actions). */
     public SubagentRunner subagents() { return subagents; }
+
+    /** Live progress checklist for WebChat and tests. */
+    public LiveSteps liveSteps() { return liveSteps; }
+
+    /** Background task &amp; schedule registry (null before {@link #run()} initializes it). */
+    public ChatTasks tasks() { return tasks; }
+
+    /** Reactive wakeup policy governing autonomous task/timer turns. */
+    public WakeupPolicy wakeupPolicy() { return wakeupPolicy; }
+
+    /** Per-session media gallery for WebChat inline previews and uploads. */
+    public SessionMedia media() { return media; }
+
+    /** Queue a user-uploaded or CLI-attached image for the next turn and emit a WebChat preview card. */
+    public SessionMedia.Item queueUserImage(String label, String mediaType, byte[] bytes) {
+        SessionMedia.Item item = media.put(label, mediaType, bytes);
+        if (item == null) return null;
+        if (pendingUserImages.size() >= VisionAttachments.MAX_PER_TURN) {
+            pendingUserImages.remove(0);
+        }
+        pendingUserImages.add(new VisionAttachments.Attachment(item.label(), item.mediaType(), item.bytes()));
+        ChatIo targetIo = ioRef != null ? ioRef : givenIo;
+        if (targetIo instanceof WebIo wio) {
+            wio.media(item.token(), item.label());
+        }
+        return item;
+    }
 
     /** The currently active specialist skill name, or null. */
     public String activeSkill() { return activeSkill; }
@@ -440,6 +496,7 @@ public final class ChatRepl {
     private ChatTasks tasks;
     private ChatMemory memory;
     private List<McpClient> mcpClients = List.of();
+    private LibraryRegistry libraryRegistry = new LibraryRegistry();
 
     /** /diff and /commit are git features and honestly say so; /undo no longer is. */
     private boolean gitRepo() {
@@ -755,11 +812,21 @@ public final class ChatRepl {
             // May arrive while the person is typing; the io picks the safe way to show it.
             if (io != null) io.notifyLine(line);
         }, root);
+        tasks.onWake(ev -> {
+            wakeups.offer(ev);
+            if (io != null) io.signalWakeup();
+        });
+        liveSteps.listener(steps -> {
+            if (io != null && !steps.isEmpty()) io.notifyLine(liveSteps.renderTerminal());
+        });
         // MCP servers this chat consumes (CODEZAIKU_MCP_SERVERS: name=command;name2=command2).
         // Started once per session; a broken entry is reported, not fatal.
         mcpClients = McpClient.fromConfig(
                 Config.get("CODEZAIKU_MCP_SERVERS"), root,
                 line -> { if (io != null) io.println("  ! " + line); });
+        libraryRegistry = new LibraryRegistry(mcpClients);
+        subagents.sessionContext(new SubagentRunner.SessionContext(libraryRegistry, tasks));
+        subagents.onProgress(io::println);
         banner(io);
         for (String notice : startupNotices) io.println("  ! " + notice);
         LspClient lsp = null;
@@ -792,7 +859,15 @@ public final class ChatRepl {
                         + " > ";
                 String line;
                 if (queuedLine != null) { line = queuedLine; queuedLine = null; io.println(mainPrompt + line); }
-                else line = io.readMessage(mainPrompt);
+                else {
+                    ChatIo.InputOrWake in = io.nextInput(mainPrompt, wakeups);
+                    if (in.eof()) break;
+                    if (in.wakeup() != null) {
+                        handleWakeup(io, lsp, library, index, in.wakeup());
+                        continue;
+                    }
+                    line = in.userLine();
+                }
                 if (line == null) break;                 // ctrl-D
                 line = line.strip();
                 if (line.isEmpty()) continue;
@@ -800,6 +875,7 @@ public final class ChatRepl {
                     if (!command(io, line)) break;
                     continue;
                 }
+                wakeupPolicy.noteUserTurn(currentSessionSpendUsd());
                 GivenAddresses.personSaid(line);   // the person's message: an address in it may be opened (a carried note is not theirs to give)
                 modelControl.noteUserMessage(line);
                 String note = carried;
@@ -872,8 +948,8 @@ public final class ChatRepl {
     }
 
     private static final List<String> SLASH_COMMANDS = List.of(
-            "/help", "/status", "/mode", "/model", "/effort", "/web", "/plan", "/full-access", "/remote",
-            "/compact", "/budget", "/add-dir",
+            "/help", "/status", "/mode", "/model", "/effort", "/web", "/plan", "/full-access", "/remote", "/fleet",
+            "/compact", "/budget", "/add-dir", "/wakeup", "/ledger", "/steps", "/image", "/skill", "/agents", "/analyze",
             "/undo", "/diff", "/test", "/commit", "/trust", "/trusted", "/forget",
             "/sessions", "/resume", "/onboard", "/handoff", "/new", "/switch", "/carry",
             "/note", "/unnote", "/remember", "/forget-memory", "/memory", "/librarian",
@@ -1142,6 +1218,7 @@ public final class ChatRepl {
                 + " · plan=" + planMode
                 + " · full-access=" + faState);
         io.println("  web          " + webBackendSummary());
+        io.println("  wakeup       " + wakeupPolicy.statusLine(driveUrl, findLocalWatchdog()));
         if (lastContextWindow > 0 && lastPromptTokens > 0) {
             int pct = (int) Math.min(100, Math.round(lastPromptTokens * 100.0 / lastContextWindow));
             io.println(String.format(Locale.ROOT, "  context      %,d / %,d tokens (%d%%)",
@@ -1600,9 +1677,11 @@ public final class ChatRepl {
                             }
                         }
                     }
-                    default -> io.println("  usage: /remote [add <host> | use <host> | list | off [host]]");
+                    case "trust" -> handleRemoteTrustSlash(io, rest);
+                    default -> io.println("  usage: /remote [add <host> | use <host> | list | trust <host> ... | off [host]]");
                 }
             }
+            case "/fleet" -> handleFleetSlash(io, arg);
             case "/compact" -> {
                 FamiliarLoop.Carried cs = conversationState;
                 if (cs == null || cs.history() == null || cs.history().size() <= 2) {
@@ -1822,7 +1901,11 @@ public final class ChatRepl {
                 // hold, states and sources included, plus open threads. Model-free on purpose:
                 // what you read is what the library says, not a composition over it.
                 if (arg.isEmpty()) {
-                    io.println("    usage: /librarian <question>   (asks the library, not the web)");
+                    io.println("    usage: /librarian <question> | /librarian status | /librarian instances");
+                    break;
+                }
+                if (arg.equalsIgnoreCase("status") || arg.equalsIgnoreCase("instances")) {
+                    io.println(libraryRegistry.formatSummary());
                     break;
                 }
                 io.println(LibraryBridge.answer(arg, 5).stripTrailing());
@@ -1856,12 +1939,79 @@ public final class ChatRepl {
                 }
             }
             case "/tasks" -> {
-                var all = tasks.all();
-                if (all.isEmpty()) { io.println("    no background tasks this session"); break; }
-                for (ChatTasks.Job j : all) {
-                    io.println("    " + j.id + "  " + j.state + "  " + j.label
-                            + (j.state == ChatTasks.State.RUNNING ? "" : "  (exit " + j.exit + ")")
-                            + "  → " + j.outFile);
+                if (arg.isEmpty() || arg.equalsIgnoreCase("list")) {
+                    var all = tasks.all();
+                    if (all.isEmpty()) { io.println("    no background tasks or schedules this session"); break; }
+                    for (ChatTasks.Job j : all) {
+                        io.println("    task-" + j.id + "  [" + j.kind.name().toLowerCase(Locale.ROOT) + "]  "
+                                + j.state + "  " + j.elapsedText() + "  " + j.label
+                                + (j.state == ChatTasks.State.RUNNING || j.kind == ChatTasks.Kind.TIMER ? "" : "  (exit " + j.exit + ")")
+                                + (j.outFile == null ? "" : "  → " + j.outFile));
+                    }
+                    break;
+                }
+                String[] parts = arg.split("\\s+");
+                String sub = parts[0].toLowerCase(Locale.ROOT);
+                if (sub.equals("cancel-timers")) {
+                    int n = tasks.cancelAllTimers();
+                    io.println("    cancelled " + n + " active timer(s)");
+                } else if ((sub.equals("status") || sub.equals("tail")) && parts.length >= 2) {
+                    int id = parseTaskId(parts[1]);
+                    int lines = parts.length >= 3 ? parsePositiveInt(parts[2], 40) : 40;
+                    io.println(id <= 0 ? "    usage: /tasks tail <id> [lines]" : tasks.statusDetail(id, lines));
+                } else if (sub.equals("kill") && parts.length >= 2) {
+                    int id = parseTaskId(parts[1]);
+                    io.println(id <= 0 ? "    usage: /tasks kill <id>" : "    " + tasks.kill(id));
+                } else {
+                    io.println("    usage: /tasks [list | status <id> | tail <id> [lines] | kill <id> | cancel-timers]");
+                }
+            }
+            case "/wakeup" -> {
+                if (arg.isEmpty() || arg.equalsIgnoreCase("status")) {
+                    io.println("  wakeup: " + wakeupPolicy.statusLine(driveUrl, findLocalWatchdog()));
+                } else if (arg.equalsIgnoreCase("auto") || arg.equalsIgnoreCase("on") || arg.equalsIgnoreCase("off")) {
+                    WakeupPolicy.Mode m = WakeupPolicy.Mode.parse(arg);
+                    wakeupPolicy.mode(m);
+                    if (m == WakeupPolicy.Mode.OFF) {
+                        int n = tasks.cancelAllTimers();
+                        wakeups.clear();
+                        io.println("  wakeup: off" + (n > 0 ? " (cancelled " + n + " timer(s))" : ""));
+                    } else {
+                        wakeupPolicy.noteUserTurn(currentSessionSpendUsd());
+                        io.println("  wakeup: " + wakeupPolicy.statusLine(driveUrl, findLocalWatchdog()));
+                    }
+                } else {
+                    io.println("  usage: /wakeup [auto|on|off|status]");
+                }
+            }
+            case "/steps" -> {
+                if (arg.equalsIgnoreCase("clear")) {
+                    liveSteps.clear();
+                    io.println("  checklist cleared");
+                } else {
+                    io.println(liveSteps.renderTerminal());
+                }
+            }
+            case "/image" -> handleImageSlash(io, arg);
+            case "/ledger" -> {
+                if (arg.isEmpty() || arg.equalsIgnoreCase("list") || arg.equalsIgnoreCase("summary")) {
+                    List<ExperimentLedger.Entry> all = ExperimentLedger.list(root);
+                    if (all.isEmpty()) {
+                        io.println("  ledger is empty (.codezaiku/ledger.jsonl)");
+                    } else {
+                        int start = Math.max(0, all.size() - 15);
+                        io.println("  ledger (" + all.size() + " entries in " + ExperimentLedger.JSONL_REL + "):");
+                        for (int i = all.size() - 1; i >= start; i--) {
+                            io.println("    " + ExperimentLedger.formatOneLine(all.get(i)));
+                        }
+                    }
+                } else if (arg.toLowerCase(Locale.ROOT).startsWith("search ")) {
+                    String qStr = arg.substring(7).strip();
+                    List<ExperimentLedger.Entry> hits = ExperimentLedger.search(root, qStr);
+                    if (hits.isEmpty()) io.println("  no ledger entries match: " + qStr);
+                    else for (ExperimentLedger.Entry e : hits) io.println("    " + ExperimentLedger.formatOneLine(e));
+                } else {
+                    io.println("  usage: /ledger [list|summary|search <query>]");
                 }
             }
             case "/mode" -> {
@@ -2095,6 +2245,27 @@ public final class ChatRepl {
                 }
                 String[] parts = arg.split("\\s+");
                 String sub = parts[0].toLowerCase(Locale.ROOT);
+                if (sub.equals("role")) {
+                    if (parts.length < 2 || parts[1].equalsIgnoreCase("list")) {
+                        for (var e : ModelRoles.allConfigured().entrySet()) {
+                            String val = e.getValue().isEmpty() ? "(auto)" : e.getValue();
+                            SavedModels.Entry res = ModelRoles.resolve(e.getKey(), root);
+                            String eff = res == null ? "" : "  -> " + res.name() + " (" + res.model() + ")";
+                            io.println(String.format(Locale.ROOT, "  %-10s %-14s%s", e.getKey(), val, eff));
+                        }
+                    } else if (parts.length >= 3) {
+                        try {
+                            ModelRoles.set(parts[1], parts[2]);
+                            String cur = ModelRoles.configured(parts[1]);
+                            io.println("  role " + parts[1].toLowerCase(Locale.ROOT) + " = " + (cur.isEmpty() ? "(auto)" : cur));
+                        } catch (IllegalArgumentException | IOException e) {
+                            io.println("  ! " + e.getMessage());
+                        }
+                    } else {
+                        io.println("  usage: /model role [list | <director|fast|vision|code|watchdog> <saved-name|clear>]");
+                    }
+                    break;
+                }
                 if (sub.equals("effort")) {
                     if (parts.length < 2) {
                         io.println("  effort: " + (sessionEffort == null || sessionEffort.isBlank() ? "default" : sessionEffort));
@@ -2410,6 +2581,15 @@ public final class ChatRepl {
                 ? ToolRegistry.readOnly(scope, lsp)
                 : ToolRegistry.standard(scope, lsp).withGit(root, true);    // push, fetch and pull requests, done by CodeZaiku on the person's yes
         tools.withRemote(root, consent.mode() == ChatConsent.Mode.PLAN);
+        if (RemoteOutside.hasAny(root)) {
+            if (consent.mode() != ChatConsent.Mode.PLAN) {
+                tools.add(new RemoteBackgroundTool(root, tasks));
+            }
+            tools.add(new RemoteReadImageTool(root));
+            tools.add(new FleetStatusTool(root));
+        } else if (!HostFleet.all().isEmpty()) {
+            tools.add(new FleetStatusTool(root));
+        }
         tools.withoutControlTools();
         if (outputStore != null) {
             tools.add(new ReadOutputTool(outputStore));
@@ -2434,17 +2614,33 @@ public final class ChatRepl {
         }
         if (SubagentRunner.enabledForModel(driveUrl, model)) {
             tools.add(new SubagentTool(subagents, tasks, root, driveUrl, model, budget,
-                    consent.mode() == ChatConsent.Mode.PLAN));
+                    consent.mode() == ChatConsent.Mode.PLAN))
+                 .add(new SubagentMessageTool(subagents));
         }
-        tools.add(new ReadImageTool(scope));
+        tools.add(new ReadImageTool(scope))
+             .add(new ReadDocumentTool(scope))
+             .add(new ManageTaskTool(tasks, consent.mode() == ChatConsent.Mode.PLAN))
+             .add(new UpdateStepsTool(liveSteps))
+             .add(new LedgerTool(root, consent.mode() == ChatConsent.Mode.PLAN));
+        if (consent.mode() != ChatConsent.Mode.PLAN) {
+            tools.add(new ContactSheetTool(scope));
+        }
         if (SubagentRunner.enabledForModel(driveUrl, model)
                 || "ui-designer".equalsIgnoreCase(activeSkill)
                 || "ui-critic".equalsIgnoreCase(activeSkill)) {
-            tools.add(new UiInspectTool(root));
+            tools.add(new UiInspectTool(root))
+                 .add(new UiCritiqueTool(root, scope));
+        }
+        if (libraryRegistry.hasAnyBackend() || "rz-researcher".equalsIgnoreCase(activeSkill)) {
+            List<Tool> rz = consent.mode() == ChatConsent.Mode.PLAN
+                    ? RzTools.shelfOnly(libraryRegistry)
+                    : RzTools.all(libraryRegistry, tasks);
+            for (Tool t : rz) tools.add(t);
         }
         if (consent.mode() != ChatConsent.Mode.PLAN) {
             tools.add(new RememberTool(memory));
             if (Sandbox.commandsRun(root)) tools.add(new RunBackgroundTool(tasks));
+            tools.add(new ScheduleTool(tasks, scope));
             tools.add(new DelegateTool(tasks, root, driveUrl, model, budget));
         }
         for (var mc : mcpClients) {
@@ -2506,6 +2702,19 @@ public final class ChatRepl {
                 .append(" — when the user asks to list, switch, load locally, configure, save, or consult models, use inspect_models, switch_model, or consult_model.]\n\n");
         String analysisCard = AnalysisAwareness.promptCard(root);
         if (!analysisCard.isEmpty()) standing.append(analysisCard).append('\n');
+        String gitHead = ExperimentLedger.readGitHead(root);
+        if (!gitHead.isEmpty()) {
+            standing.append("[workspace revision: ").append(gitHead).append("]\n\n");
+        }
+        if (!liveSteps.isEmpty()) {
+            standing.append("[active plan checklist (survives compaction; update via `update_steps`)]\n")
+                    .append(liveSteps.renderTerminal()).append("\n\n");
+        }
+        String ledgerDigest = ExperimentLedger.promptDigest(root, 10);
+        if (!ledgerDigest.isEmpty()) standing.append(ledgerDigest);
+        if (tasks != null && tasks.anyRunning()) {
+            standing.append("[background tasks/schedules running: use `manage_task` to inspect/tail/kill and `schedule` for timers — never poll with shell sleep]\n\n");
+        }
         String pinnedSkill = activeSkill;
         if (pinnedSkill != null && !pinnedSkill.isBlank()) {
             SkillRegistry.find(root, pinnedSkill).ifPresent(s -> standing.append(s.toPromptBlock()).append('\n'));
@@ -2627,6 +2836,11 @@ public final class ChatRepl {
 
         var thinking = new AtomicBoolean();
         FamiliarLoop.Result result;
+        List<VisionAttachments.Attachment> turnUserImages = new ArrayList<>();
+        if (!pendingUserImages.isEmpty()) {
+            turnUserImages.addAll(pendingUserImages);
+            pendingUserImages.clear();
+        }
         String currentUserTurn = userTurn;
         boolean continueCarriedMidTurn = false;
         activeTurnHandoffs = 0;
@@ -2670,9 +2884,16 @@ public final class ChatRepl {
             FamiliarLoop loop = new FamiliarLoop(this.drive, tools, root, currentUserTurn, turnBudget, library, index)
                     .conversational()
                     .sessionContext(standingContext)
+                    .userImages(turnUserImages)
                     .lsp(lsp)
                     .cancelIf(abandoned::get)
                     .handoffIf(() -> handoffRequested.get());
+            VisionAttachments.listener(att -> {
+                SessionMedia.Item it = media.put(att.label(), att.mediaType(), att.bytes());
+                if (it != null && io instanceof WebIo wio) {
+                    wio.media(it.token(), it.label());
+                }
+            });
             if (conversationState != null) {
                 if (continueCarriedMidTurn) loop.continueCarried(conversationState);
                 else loop.carryOn(conversationState, currentUserTurn);
@@ -2702,6 +2923,7 @@ public final class ChatRepl {
                     result = loop.run();
                 } finally {
                     ticker.stop();
+                    VisionAttachments.listener(null);
                 }
             } catch (Ceiling.Reached e) {
                 if (loop.contextWindow() > 0) lastContextWindow = loop.contextWindow();
@@ -2737,6 +2959,7 @@ public final class ChatRepl {
                 synchronized (turnWriting) { turnOpen.set(false); }
                 return;
             } finally {
+                VisionAttachments.listener(null);
                 DriveClient.streamTo(null);
             }
 
@@ -3169,6 +3392,21 @@ public final class ChatRepl {
             } else if ("inspect_models".equals(tool)) {
                 String pu = args != null ? args.path("probe_url").asText("") : "";
                 detail = !pu.isEmpty() ? pu : (args != null && args.path("scan_local").asBoolean(false) ? "scan local" : "");
+            } else if ("subagent".equals(tool)) {
+                JsonNode batch = args != null ? args.path("tasks") : null;
+                if (batch != null && batch.isArray() && !batch.isEmpty()) {
+                    detail = "batch (" + batch.size() + " tasks)";
+                } else {
+                    String m = args != null ? args.path("mode").asText("explore") : "explore";
+                    String sk = args != null ? args.path("skill").asText("").strip() : "";
+                    String lb = args != null ? args.path("label").asText("").strip() : "";
+                    if (lb.isEmpty() && args != null) lb = args.path("task").asText("").strip().replaceAll("\\s+", " ");
+                    detail = m + (sk.isEmpty() ? "" : " · " + sk) + (lb.isEmpty() ? "" : " — " + lb);
+                }
+            } else if ("subagent_message".equals(tool)) {
+                String aid = args != null ? args.path("agent_id").asText("").strip() : "";
+                String msg = args != null ? args.path("message").asText("").strip().replaceAll("\\s+", " ") : "";
+                detail = aid + (msg.isEmpty() ? "" : " — " + msg);
             } else {
                 detail = path != null ? path
                         : args != null && args.hasNonNull("command") ? args.get("command").asText()
@@ -3448,6 +3686,214 @@ public final class ChatRepl {
                 io.println(removed ? "  discarded worktree and branch for " + id : "  no active worktree found for " + id);
             }
             default -> io.println("  usage: /agents [list | show <id> | merge <id> | discard <id>]");
+        }
+    }
+
+    private double currentSessionSpendUsd() {
+        Ceiling b = budget;
+        if (b != null) return b.spent();
+        if (entry != null) {
+            try { return entry.cost(chatUsage); } catch (RuntimeException ignored) { }
+        }
+        return 0.0;
+    }
+
+    private SavedModels.Entry findLocalWatchdog() {
+        SavedModels.Entry wd = ModelRoles.resolve("watchdog", root);
+        if (wd != null && wd.drive() != null && Ceiling.ownNetwork(wd.drive())) return wd;
+        return null;
+    }
+
+    private void handleRemoteTrustSlash(ChatIo io, String rest) {
+        if (rest == null || rest.isBlank()) {
+            io.println("  usage: /remote trust <host> [list | add <prefix> | remove <prefix> | role <gpu,mobile,...> | max-temp <C>]");
+            return;
+        }
+        String[] parts = rest.split("\\s+", 3);
+        String host = parts[0].strip();
+        String verb = parts.length >= 2 ? parts[1].toLowerCase(Locale.ROOT) : "list";
+        String val = parts.length >= 3 ? parts[2].strip() : "";
+        try {
+            switch (verb) {
+                case "list" -> {
+                    var hp = HostFleet.get(host);
+                    if (hp.isEmpty()) { io.println("  no saved fleet profile for " + host); return; }
+                    HostFleet.HostProfile p = hp.get();
+                    io.println("  host " + p.name() + "  roles=" + String.join(",", p.roles())
+                            + (p.maxGpuTempC() > 0 ? "  maxGpuTempC=" + p.maxGpuTempC() : ""));
+                    io.println("  trusted prefixes: " + (p.trustedPrefixes().isEmpty() ? "(none)" : String.join(", ", p.trustedPrefixes())));
+                }
+                case "add" -> {
+                    if (val.isEmpty()) { io.println("  usage: /remote trust <host> add <command-prefix>"); return; }
+                    HostFleet.HostProfile p = HostFleet.addTrustedPrefix(host, val);
+                    io.println("  trusted prefixes on " + p.name() + ": " + String.join(", ", p.trustedPrefixes()));
+                }
+                case "remove", "rm" -> {
+                    if (val.isEmpty()) { io.println("  usage: /remote trust <host> remove <command-prefix>"); return; }
+                    HostFleet.HostProfile p = HostFleet.removeTrustedPrefix(host, val);
+                    io.println("  trusted prefixes on " + p.name() + ": " + (p.trustedPrefixes().isEmpty() ? "(none)" : String.join(", ", p.trustedPrefixes())));
+                }
+                case "role", "roles" -> {
+                    if (val.isEmpty()) { io.println("  usage: /remote trust <host> role <gpu,mobile,build,...>"); return; }
+                    HostFleet.HostProfile cur = HostFleet.get(host)
+                            .orElse(new HostFleet.HostProfile(host, List.of("general"), "", 0, List.of(), ""));
+                    HostFleet.HostProfile p = HostFleet.upsert(new HostFleet.HostProfile(
+                            cur.name(), List.of(val.split("[,\\s]+")), cur.defaultCwd(), cur.maxGpuTempC(), cur.trustedPrefixes(), cur.note()));
+                    io.println("  roles on " + p.name() + ": " + String.join(", ", p.roles()));
+                }
+                case "max-temp" -> {
+                    int c = parsePositiveInt(val, -1);
+                    if (c <= 0) { io.println("  usage: /remote trust <host> max-temp <celsius>"); return; }
+                    HostFleet.HostProfile cur = HostFleet.get(host)
+                            .orElse(new HostFleet.HostProfile(host, List.of("gpu"), "", 0, List.of(), ""));
+                    HostFleet.HostProfile p = HostFleet.upsert(new HostFleet.HostProfile(
+                            cur.name(), cur.roles(), cur.defaultCwd(), c, cur.trustedPrefixes(), cur.note()));
+                    io.println("  maxGpuTempC on " + p.name() + " = " + p.maxGpuTempC() + "C");
+                }
+                default -> io.println("  usage: /remote trust <host> [list | add <prefix> | remove <prefix> | role <roles> | max-temp <C>]");
+            }
+        } catch (IllegalArgumentException | IOException e) {
+            io.println("  ! " + e.getMessage());
+        }
+    }
+
+    private void handleImageSlash(ChatIo io, String arg) {
+        if (arg == null || arg.isBlank()) {
+            if (pendingUserImages.isEmpty()) {
+                io.println("  usage: /image <path> [prompt]   (attaches a PNG/JPEG/WebP/GIF image to your next message)");
+            } else {
+                io.println("  queued image(s) for next turn: "
+                        + String.join(", ", pendingUserImages.stream().map(VisionAttachments.Attachment::label).toList()));
+            }
+            return;
+        }
+        if (arg.equalsIgnoreCase("clear")) {
+            pendingUserImages.clear();
+            io.println("  cleared queued image attachment(s)");
+            return;
+        }
+        List<String> toks = splitQuotedArgs(arg);
+        if (toks.isEmpty()) return;
+        String rawPath = toks.get(0);
+        if (rawPath.startsWith("~/")) {
+            rawPath = System.getProperty("user.home", "") + rawPath.substring(1);
+        }
+        Path p = Path.of(rawPath);
+        if (!p.isAbsolute()) p = root.resolve(p).normalize();
+        try {
+            SessionMedia.Item item = media.loadUserFile(p, p.getFileName().toString());
+            if (item == null) {
+                io.println("  ! could not attach image: " + rawPath);
+                return;
+            }
+            if (pendingUserImages.size() >= VisionAttachments.MAX_PER_TURN) pendingUserImages.remove(0);
+            pendingUserImages.add(new VisionAttachments.Attachment(item.label(), item.mediaType(), item.bytes()));
+            if (io instanceof WebIo wio) wio.media(item.token(), item.label());
+            io.println("  attached image: " + item.label() + " (" + item.mediaType() + ", " + item.bytes().length + " bytes)");
+            if (toks.size() > 1) {
+                String prompt = arg.substring(arg.indexOf(toks.get(0)) + toks.get(0).length()).strip();
+                if (!prompt.isEmpty()) queuedLine = prompt;
+            }
+        } catch (IllegalArgumentException | IOException e) {
+            io.println("  ! " + e.getMessage());
+        }
+    }
+
+    private void handleFleetSlash(ChatIo io, String arg) {
+        Map<String, HostFleet.HostProfile> saved = HostFleet.all();
+        List<String> attached = RemoteOutside.attached(root);
+        if (saved.isEmpty() && attached.isEmpty()) {
+            io.println("  no fleet hosts configured or attached — use `/remote add <host>` and `/remote trust <host> ...`");
+            return;
+        }
+        io.println("  attached remotes: " + (attached.isEmpty() ? "(none)" : String.join(", ", attached)));
+        for (HostFleet.HostProfile p : saved.values()) {
+            boolean on = attached.stream().anyMatch(a -> a.equalsIgnoreCase(p.name()));
+            io.println("  " + (on ? "* " : "  ") + p.name() + "  [" + String.join(",", p.roles()) + "]"
+                    + (p.maxGpuTempC() > 0 ? "  maxTemp=" + p.maxGpuTempC() + "C" : "")
+                    + (p.trustedPrefixes().isEmpty() ? "" : "  trusted=" + p.trustedPrefixes().size()));
+        }
+    }
+
+    private void handleWakeup(ChatIo io, LspClient lsp, Library library, LibraryIndex index, ChatTasks.WakeEvent ev) {
+        SavedModels.Entry watchdog = findLocalWatchdog();
+        WakeupPolicy.Decision dec = wakeupPolicy.evaluate(ev, driveUrl, currentSessionSpendUsd(), budget, watchdog);
+        switch (dec.action()) {
+            case SUPPRESS -> { /* Passive mode: console notify already printed, digest rides next user turn. */ }
+            case PAUSE_FOR_USER -> io.println("  [wakeup paused] " + dec.reason());
+            case WAKE_WATCHDOG -> {
+                io.println("  ↻ watchdog (" + dec.watchdogEntry().name() + ") checking task-" + ev.taskId() + "…");
+                String reply = runWatchdogCheck(dec.watchdogEntry(), ev);
+                if (reply == null || reply.toUpperCase(Locale.ROOT).startsWith("ESCALATE:")) {
+                    String note = reply == null ? "watchdog could not run; escalating to director" : reply;
+                    io.println("  ↑ " + note);
+                    runDirectorWakeup(io, lsp, library, index, ev, note);
+                } else {
+                    io.println("  [watchdog] " + reply);
+                }
+            }
+            case WAKE_DIRECTOR -> runDirectorWakeup(io, lsp, library, index, ev, null);
+        }
+    }
+
+    private void runDirectorWakeup(
+            ChatIo io, LspClient lsp, Library library, LibraryIndex index,
+            ChatTasks.WakeEvent ev, String watchdogNote
+    ) {
+        io.println("  ↻ wakeup (" + ev.kind().name().toLowerCase(Locale.ROOT)
+                + " task-" + ev.taskId() + " " + ev.state() + "): " + ev.label());
+        StringBuilder msg = new StringBuilder();
+        msg.append("[REACTIVE WAKEUP — ").append(ev.kind().name().toLowerCase(Locale.ROOT))
+           .append(" task-").append(ev.taskId()).append(" (").append(ev.state()).append(")]\n")
+           .append(ev.prompt()).append('\n');
+        if (ev.summary() != null && !ev.summary().isBlank()) {
+            msg.append("Details: ").append(ev.summary().strip()).append('\n');
+        }
+        if (watchdogNote != null && !watchdogNote.isBlank()) {
+            msg.append("Watchdog note: ").append(watchdogNote.strip()).append('\n');
+        }
+        turn(io, lsp, library, index, msg.toString().strip());
+    }
+
+    private String runWatchdogCheck(SavedModels.Entry watchdog, ChatTasks.WakeEvent ev) {
+        try {
+            StringBuilder snapshot = new StringBuilder();
+            snapshot.append("Wakeup timer/event: ").append(ev.prompt()).append('\n');
+            if (tasks != null) {
+                for (ChatTasks.Job j : tasks.all()) {
+                    snapshot.append("  task-").append(j.id).append(" [").append(j.kind).append("] ")
+                            .append(j.state).append(' ').append(j.elapsedText()).append(" — ").append(j.label).append('\n');
+                }
+            }
+            DriveClient wdDrive = new DriveClient(watchdog.drive(), watchdog.model());
+            String sys = "You are a lightweight local watchdog monitoring background jobs. "
+                    + "If everything is still running normally and needs no action yet, reply with ONE concise status line starting with 'OK:'. "
+                    + "If a job finished, failed, stalled, or requires the director model to act or make a decision, reply starting with 'ESCALATE:' followed by the reason.";
+            ObjectMapper om = new ObjectMapper();
+            ArrayNode msgs = om.createArrayNode();
+            msgs.addObject().put("role", "system").put("content", sys);
+            msgs.addObject().put("role", "user").put("content", snapshot.toString());
+            String text = wdDrive.chat(msgs, om.createArrayNode(), 200, "none").path("content").asText("").strip();
+            return text.isEmpty() ? null : text.replaceAll("\\s+", " ");
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static int parseTaskId(String raw) {
+        if (raw == null || raw.isBlank()) return -1;
+        String s = raw.strip().toLowerCase(Locale.ROOT);
+        if (s.startsWith("task-")) s = s.substring(5);
+        if (s.startsWith("#")) s = s.substring(1);
+        try { return Integer.parseInt(s); } catch (NumberFormatException e) { return -1; }
+    }
+
+    private static int parsePositiveInt(String raw, int fallback) {
+        try {
+            int v = Integer.parseInt(raw.strip());
+            return v > 0 ? v : fallback;
+        } catch (Exception e) {
+            return fallback;
         }
     }
 

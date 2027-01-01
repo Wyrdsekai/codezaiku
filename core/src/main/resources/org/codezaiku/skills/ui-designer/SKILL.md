@@ -2,6 +2,7 @@
 name: ui-designer
 description: Specialized UI designer and frontend engineer — establishes a DESIGN.md token system with first-class light/dark mode, anti-slop visual craft, zero-dead-button cold-start flows, and real-browser visual verification.
 mode: worker
+tools: [ui_inspect, ui_critique, read_image, contact_sheet, read_document, ledger]
 tags: ui, frontend, design, react, vue, svelte, html, css, spa, dashboard, workspace, theme
 ---
 
@@ -39,7 +40,7 @@ Audit every interactive flow on a **brand-new empty database**:
 ## 5. Production Build & Closed-Loop Visual Verification
 1. Run the **production UI bundler** (`npm run build:ui`, `vite build`, `next build`, etc.) and verify emitted HTML, JS, CSS, and runtime config resolve cleanly behind reverse proxies (relative `/api` paths).
 2. **Closed-loop visual audit (whenever a local server/preview or built HTML is available):**
-   - Call `ui_inspect` on the local URL (with `check_dark_mode: true`, `include_mobile: true`) to capture desktop-light, desktop-dark, and mobile screenshots and run deterministic layout, contrast, dark-mode, and anti-slop checks.
-   - If the `subagent` tool is available, spawn a fresh-eyes **`ui-critic`** subagent (`mode="explore"`, `skill="ui-critic"`) pointing at `.codezaiku/ui-audit/` to critique the rendered screenshots independently and return prioritized `P0–P3` fixes.
+   - Call `ui_inspect` on the local URL (with `check_dark_mode: true`, `include_mobile: true`, optional `routes: [...]` for key screens, and `compare_with` for before/after pixel diffs) to capture desktop-light, desktop-dark, and mobile screenshots and run deterministic layout, contrast, dark-mode, and anti-slop checks.
+   - Call `ui_critique` directly (works inside subagents and even when your main coding model is text-only!) — or spawn the `ui-critic` subagent when running at the top level — to get an independent multimodal vision critique and prioritized `P0–P3` fixes against the rendered screenshots (and any user-provided `reference_image`).
    - Fix every `P0` and `P1` defect (and meaningful `P2` layout/craft defects), rebuild, and re-verify (capped at 2–3 visual cycles).
 3. Never break existing ARIA roles, accessible names, or text assertions relied on by the test suite.

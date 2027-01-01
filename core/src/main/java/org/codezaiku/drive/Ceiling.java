@@ -99,7 +99,12 @@ public final class Ceiling {
                 + "$%.4f of the $%.4f ceiling is spent%s; what is left does not cover the prompt and %,d completion tokens, the least a call is "
                 + "made with, so it was not made", most, promptTokens, maxTokens, taken, amount,
                 pending > 0 ? String.format(Locale.ROOT, " ($%.4f of it held for calls still in flight, at their most)", pending) : "", least);
-        if (!handBack) { stopped = true; why = said; }   // a hand-back that did not fit says so in the report; the job's own work was not stopped
+        // Only mark the session permanently stopped when settled spend itself exhausts the ceiling.
+        // If a concurrent background worker collides with a temporary in-flight hold (`pending > 0`)
+        // while `spent` still covers the minimum call, refuse that call without poisoning the whole session.
+        double minCallCost = prompt + least * prices[1] / 1e6;
+        boolean transientContention = pending > 0 && spent + minCallCost <= amount + 1e-12;
+        if (!handBack && !transientContention) { stopped = true; why = said; }   // a hand-back or transient hold does not kill the job
         throw new Reached(said);
     }
 

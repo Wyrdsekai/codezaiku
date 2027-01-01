@@ -53,7 +53,7 @@ class NetRulesTest {
     void theRegistriesAreLetInOnHttpsAndNothingElseIs() {
         NetRules r = NetRules.at(project);
         for (String h : List.of("pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "repo.maven.apache.org", "index.crates.io",
-                "static.crates.io", "proxy.golang.org", "sum.golang.org", "plugins.gradle.org", "services.gradle.org"))
+                "static.crates.io", "proxy.golang.org", "sum.golang.org", "plugins.gradle.org", "plugins-artifacts.gradle.org", "services.gradle.org"))
             assertTrue(r.decide(h, 443).let(), h + ": " + r.decide(h, 443));
         assertTrue(r.decide("PyPI.org.", 443).let(), "a name as the tools may write it");
         assertFalse(r.decide("pypi.org", 80).let(), "a registry on another port is not");

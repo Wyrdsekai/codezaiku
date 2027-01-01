@@ -99,6 +99,8 @@ class FileActsByPathTest {
                 "the background tasks' logs in the chat store, a folder no task may write but its own log: each made new by this program, what stood at its name removed as itself, its end read with no link followed");
         may("org.codezaiku.chat.SessionArchive", 10,
                 "the chat store (a link in it left out) and the archive the person names, a link at its name refused");
+        may("org.codezaiku.chat.SessionMedia", 3,
+                "reads a user-named local image file exclusively for the explicit CLI /image slash command (bounded to 4 MiB and magic-byte validated; never invoked by model tools)");
         may("org.codezaiku.chat.WebAccounts", 10,
                 "~/.codezaiku/web (or CODEZAIKU_WEB_DIR): the accounts and their secret");
         may("org.codezaiku.chat.WebChat", 12,
@@ -125,6 +127,8 @@ class FileActsByPathTest {
                 "~/.codezaiku/git (the repository kept outside, its template, hooks and records) and the person's own hooks folder");
         may("org.codezaiku.exec.GitRemotes", 7,
                 "a copy, in ~/.codezaiku/git, of the project's git settings made from a read by descent, for git to read; CodeZaiku's own empty folder");
+        may("org.codezaiku.exec.HostFleet", 7,
+                "~/.codezaiku/hosts.json: named compute-fleet profiles, GPU thermal caps, and explicit user-approved safe command-prefix allowlists, written atomically owner-only (0600)");
         may("org.codezaiku.exec.GradleDistribution", 24,
                 "its staging folder in ~/.codezaiku/sandbox/staging, removed whatever happens, from which a sandboxed command places Gradle; in the job's cache only a look whether Gradle is in place, which only decides a fetch");
         may("org.codezaiku.exec.NetProxy", 12,
@@ -185,6 +189,8 @@ class FileActsByPathTest {
                 "the learned cards, in the folder the person names in CODEZAIKU_OPS_LEARN");
         may("org.codezaiku.ops.OpsPromote", 5,
                 "an ops card in the knowledge or learned folders");
+        may("org.codezaiku.research.LibraryRegistry", 6,
+                "~/.codezaiku/libraries.json: optional named ResearchZosho instances configured by the user");
         may("org.codezaiku.research.ResearchMemory", 4,
                 "~/.codezaiku/research, or the pool file the person names");
         may("org.codezaiku.review.WorkingTreeChange", 7,

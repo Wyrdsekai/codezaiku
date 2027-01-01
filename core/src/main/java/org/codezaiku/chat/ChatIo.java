@@ -7,6 +7,8 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
@@ -46,6 +48,32 @@ public interface ChatIo extends AutoCloseable {
      * prompt without altering single-line consent prompts or piped scripts.
      */
     default String readMessage(String prompt) { return readLine(prompt); }
+
+    /**
+     * One turn trigger: either a human message, a reactive {@link ChatTasks.WakeEvent}, or EOF.
+     */
+    record InputOrWake(String userLine, ChatTasks.WakeEvent wakeup, boolean eof) {
+        public static InputOrWake user(String line) { return new InputOrWake(line, null, false); }
+        public static InputOrWake wake(ChatTasks.WakeEvent ev) { return new InputOrWake(null, ev, false); }
+        public static InputOrWake end() { return new InputOrWake(null, null, true); }
+    }
+
+    /**
+     * Wait for either the next user message or an incoming reactive wakeup event.
+     * Piped / scripted transports poll any already-queued wakeup without blocking EOF; interactive
+     * terminal and Web UI transports wake cleanly while never dropping half-typed user input.
+     */
+    default InputOrWake nextInput(String prompt, BlockingQueue<ChatTasks.WakeEvent> wakeups) {
+        if (wakeups != null) {
+            ChatTasks.WakeEvent ev = wakeups.poll();
+            if (ev != null) return InputOrWake.wake(ev);
+        }
+        String line = readMessage(prompt);
+        return line == null ? InputOrWake.end() : InputOrWake.user(line);
+    }
+
+    /** Hint the transport that a reactive wakeup event has been enqueued. */
+    default void signalWakeup() { }
 
     /**
      * Read a secret out-of-band (such as a sudo password) without echoing characters or saving them
@@ -170,6 +198,7 @@ public interface ChatIo extends AutoCloseable {
         private volatile boolean multilineKeys = false;
         /** True only inside readMessage so Tab never pops up /commands on consent or secret prompts. */
         private volatile boolean completing = false;
+        private final AtomicBoolean wakeInterrupted = new AtomicBoolean(false);
         private volatile BiFunction<String, String, List<String>> completionProvider;
 
         @Override public synchronized void status(String s) {
@@ -292,6 +321,35 @@ public interface ChatIo extends AutoCloseable {
                 terminal.writer().println(s);
                 terminal.writer().flush();
             }
+        }
+
+        @Override public void signalWakeup() {
+            // Only wake the idle main prompt when the person has NOT typed any characters, so we
+            // never clobber a half-typed message. If they are typing, notifyLine already showed
+            // above their prompt and the wakeup waits cleanly until they submit or clear the line.
+            if (reading && multilineKeys) {
+                try {
+                    if (reader.getBuffer().length() == 0 && wakeInterrupted.compareAndSet(false, true)) {
+                        reader.callWidget(LineReader.ACCEPT_LINE);
+                    }
+                } catch (RuntimeException ignored) {
+                    wakeInterrupted.set(false);
+                }
+            }
+        }
+
+        @Override public InputOrWake nextInput(String prompt, BlockingQueue<ChatTasks.WakeEvent> wakeups) {
+            if (wakeups != null) {
+                ChatTasks.WakeEvent already = wakeups.poll();
+                if (already != null) return InputOrWake.wake(already);
+            }
+            wakeInterrupted.set(false);
+            String line = readMessage(prompt);
+            if (wakeInterrupted.getAndSet(false) && (line == null || line.isBlank()) && wakeups != null) {
+                ChatTasks.WakeEvent ev = wakeups.poll();
+                if (ev != null) return InputOrWake.wake(ev);
+            }
+            return line == null ? InputOrWake.end() : InputOrWake.user(line);
         }
 
         @Override public String readLine(String prompt) {

@@ -94,4 +94,29 @@ class PathScopeConfinementTest {
         assertThrows(IllegalArgumentException.class,
                 () -> new PathScope(root).resolve("../outside/secret.txt"));
     }
+
+    /**
+     * A real repository can legitimately have a top-level {@code private/} directory; allow paths
+     * inside it when that directory already exists in the project root, while still blocking
+     * nonexistent system-head paths that would nest a junk tree (and still confining symlinks).
+     */
+    @Test void existingPrivateProjectDirIsAllowedWhileMissingSystemHeadIsBlocked(@TempDir Path tmp) throws IOException {
+        Path root = Files.createDirectories(tmp.resolve("proj"));
+        PathScope scope = new PathScope(root);
+
+        // Nonexistent `private/` or `home/` must still be rejected as a junk-tree guard.
+        assertThrows(IllegalArgumentException.class, () -> scope.resolve("private/var/junk.txt"));
+        assertThrows(IllegalArgumentException.class, () -> scope.resolve("home/user/junk.txt"));
+
+        // Once `private/` genuinely exists inside the project, reading files inside it works.
+        Files.createDirectories(root.resolve("private/next"));
+        Path handoff = Files.writeString(root.resolve("private/next/HANDOFF.md"), "settled decisions");
+        assertEquals(handoff.toRealPath(), scope.resolve("private/next/HANDOFF.md"));
+
+        // A symlink inside `private/` pointing outside the project must still be refused.
+        Path outside = Files.createDirectories(tmp.resolve("outside"));
+        Files.writeString(outside.resolve("secret.txt"), "SECRET");
+        Files.createSymbolicLink(root.resolve("private/escape.txt"), outside.resolve("secret.txt"));
+        assertThrows(IllegalArgumentException.class, () -> scope.resolve("private/escape.txt"));
+    }
 }

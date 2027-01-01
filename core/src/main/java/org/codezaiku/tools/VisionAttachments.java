@@ -3,6 +3,7 @@ package org.codezaiku.tools;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Consumer;
 
 /**
  * Thread-local queue of rendered images produced by tools during a single turn (for example,
@@ -26,8 +27,15 @@ public final class VisionAttachments {
     public record Attachment(String label, String mediaType, byte[] bytes) { }
 
     private static final ThreadLocal<List<Attachment>> PENDING = ThreadLocal.withInitial(ArrayList::new);
+    private static final ThreadLocal<Consumer<Attachment>> LISTENER = new ThreadLocal<>();
 
     private VisionAttachments() { }
+
+    /** Registers a thread-local observer notified whenever a tool enqueues an image (e.g. WebChat gallery). */
+    public static void listener(Consumer<Attachment> sink) {
+        if (sink == null) LISTENER.remove();
+        else LISTENER.set(sink);
+    }
 
     /**
      * Enqueues one image to be attached on the follow-up user turn. Returns true if accepted,
@@ -40,7 +48,12 @@ public final class VisionAttachments {
         List<Attachment> list = PENDING.get();
         if (list.size() >= MAX_PER_TURN) return false;
         String cleanLabel = (label == null || label.isBlank()) ? "image-" + (list.size() + 1) : label.strip();
-        list.add(new Attachment(cleanLabel, mime, bytes.clone()));
+        Attachment att = new Attachment(cleanLabel, mime, bytes.clone());
+        list.add(att);
+        Consumer<Attachment> sink = LISTENER.get();
+        if (sink != null) {
+            try { sink.accept(att); } catch (RuntimeException ignored) { }
+        }
         return true;
     }
 

@@ -30,6 +30,12 @@ public final class ToolRegistry {
         return this;
     }
 
+    /** Removes a registered tool by name so it is hidden from both schema advertisement and execution. */
+    public ToolRegistry remove(String name) {
+        if (name != null) tools.remove(name);
+        return this;
+    }
+
     private ToolRegistry scope(PathScope s) {
         this.scope = s;
         return this;

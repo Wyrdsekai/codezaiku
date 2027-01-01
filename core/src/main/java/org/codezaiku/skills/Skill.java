@@ -12,6 +12,12 @@ import java.util.regex.Pattern;
  * A reusable craft/specialist skill ({@code SKILL.md} with YAML frontmatter) that can be attached
  * to a subagent (e.g., {@code subagent(mode="worker", skill="ui-designer")}), to an interactive
  * chat session ({@code /skill ui-designer}), or to a {@code run} / {@code analyze build} job.
+ *
+ * <p>Frontmatter supports optional declarative {@code tools} (capability allowlist) and
+ * {@code disallowed_tools} / {@code disallowedTools} (schema- and execution-level denylist).
+ * Project-scoped skills are strictly confined: they can narrow tools via {@code disallowed_tools}
+ * or request safe workspace read tools, but never widen a read-only mode or grant remote/privileged
+ * execution capabilities.
  */
 public record Skill(
         String name,
@@ -19,10 +25,26 @@ public record Skill(
         String defaultMode,
         String modelHint,
         List<String> tags,
+        List<String> tools,
+        List<String> disallowedTools,
         String body,
         Source source,
         String location
 ) {
+    /** Backwards-compatible 8-argument constructor defaulting tool lists to empty. */
+    public Skill(
+            String name,
+            String description,
+            String defaultMode,
+            String modelHint,
+            List<String> tags,
+            String body,
+            Source source,
+            String location
+    ) {
+        this(name, description, defaultMode, modelHint, tags, List.of(), List.of(), body, source, location);
+    }
+
     /** Precedence order when resolving a skill by name: PROJECT > USER > BUNDLED. */
     public enum Source {
         BUNDLED,
@@ -31,7 +53,7 @@ public record Skill(
     }
 
     private static final Pattern NAME_OK = Pattern.compile("^[a-z0-9][a-z0-9_-]{0,63}$");
-    private static final Pattern FIELD = Pattern.compile("^([a-z][a-z0-9_-]*):\\s*(.*)$");
+    private static final Pattern FIELD = Pattern.compile("^([a-zA-Z][a-zA-Z0-9_-]*):\\s*(.*)$");
 
     /** Normalizes a requested skill name to lowercase kebab/underscore slug form. */
     public static String normalizeName(String raw) {
@@ -67,12 +89,26 @@ public record Skill(
             }
         }
         Map<String, String> fm = new LinkedHashMap<>();
+        Map<String, List<String>> fmLists = new LinkedHashMap<>();
+        String currentListKey = null;
         for (String line : normalized.substring(4, end).split("\n")) {
             String trimmed = line.strip();
             if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+            if (currentListKey != null && trimmed.startsWith("- ")) {
+                String item = unquote(trimmed.substring(2).strip());
+                if (!item.isEmpty()) {
+                    fmLists.computeIfAbsent(currentListKey, k -> new ArrayList<>()).add(item);
+                }
+                continue;
+            }
             Matcher m = FIELD.matcher(trimmed);
             if (m.matches()) {
-                fm.put(m.group(1).toLowerCase(Locale.ROOT), unquote(m.group(2).strip()));
+                String key = m.group(1).toLowerCase(Locale.ROOT);
+                String val = unquote(m.group(2).strip());
+                fm.put(key, val);
+                currentListKey = val.isEmpty() ? key : null;
+            } else {
+                currentListKey = null;
             }
         }
         String name = normalizeName(fm.getOrDefault("name", ""));
@@ -85,12 +121,18 @@ public record Skill(
         }
         String mode = normalizeMode(fm.getOrDefault("mode", "worker"));
         String modelHint = fm.getOrDefault("model", fm.getOrDefault("model_hint", "")).strip();
-        List<String> tags = parseTags(fm.getOrDefault("tags", ""));
+        List<String> tags = parseListField(fm, fmLists, "tags");
+        List<String> tools = parseListField(fm, fmLists, "tools");
+        List<String> disallowed = new ArrayList<>();
+        disallowed.addAll(parseListField(fm, fmLists, "disallowed_tools"));
+        disallowed.addAll(parseListField(fm, fmLists, "disallowedtools"));
         String body = normalized.substring(Math.min(bodyStart, normalized.length())).strip();
         if (body.isEmpty()) {
             throw new IllegalArgumentException("Skill body is empty in " + location);
         }
-        return new Skill(name, description, mode, modelHint, List.copyOf(tags), body, source, location);
+        return new Skill(name, description, mode, modelHint,
+                List.copyOf(tags), List.copyOf(tools), List.copyOf(disallowed),
+                body, source, location);
     }
 
     /**
@@ -113,7 +155,11 @@ public record Skill(
 
     /** One-line human summary for CLI/chat catalogs. */
     public String summaryLine() {
-        return name + " [" + defaultMode + ", " + source.name().toLowerCase(Locale.ROOT) + "] — " + description;
+        StringBuilder sb = new StringBuilder();
+        sb.append(name).append(" [").append(defaultMode);
+        if (modelHint != null && !modelHint.isBlank()) sb.append(", model=").append(modelHint);
+        sb.append(", ").append(source.name().toLowerCase(Locale.ROOT)).append("] — ").append(description);
+        return sb.toString();
     }
 
     private static String normalizeMode(String raw) {
@@ -126,14 +172,23 @@ public record Skill(
         };
     }
 
-    private static List<String> parseTags(String raw) {
-        if (raw == null || raw.isBlank()) return List.of();
-        String s = raw.strip();
-        if (s.startsWith("[") && s.endsWith("]")) s = s.substring(1, s.length() - 1);
+    private static List<String> parseListField(Map<String, String> fm, Map<String, List<String>> fmLists, String key) {
         List<String> out = new ArrayList<>();
-        for (String part : s.split(",")) {
-            String t = unquote(part.strip()).toLowerCase(Locale.ROOT);
-            if (!t.isEmpty()) out.add(t);
+        List<String> yamlList = fmLists.get(key);
+        if (yamlList != null) {
+            for (String item : yamlList) {
+                String clean = item.strip().toLowerCase(Locale.ROOT);
+                if (!clean.isEmpty()) out.add(clean);
+            }
+        }
+        String inline = fm.getOrDefault(key, "");
+        if (!inline.isBlank()) {
+            String s = inline.strip();
+            if (s.startsWith("[") && s.endsWith("]")) s = s.substring(1, s.length() - 1);
+            for (String part : s.split(",")) {
+                String t = unquote(part.strip()).toLowerCase(Locale.ROOT);
+                if (!t.isEmpty()) out.add(t);
+            }
         }
         return out;
     }

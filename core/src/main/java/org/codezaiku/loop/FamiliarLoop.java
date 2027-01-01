@@ -230,6 +230,26 @@ public final class FamiliarLoop {
     private boolean noCommit = false;
 
     private boolean appendFollowUp = true;
+    private List<VisionAttachments.Attachment> initialUserImages = List.of();
+
+    public FamiliarLoop userImages(List<VisionAttachments.Attachment> images) {
+        this.initialUserImages = (images == null || images.isEmpty()) ? List.of() : List.copyOf(images);
+        return this;
+    }
+
+    private void addUserTurnMessage(ArrayNode history, String text) {
+        if (initialUserImages.isEmpty()) {
+            history.addObject().put("role", "user").put("content", text);
+            return;
+        }
+        stripEarlierVisionBlocks(history);
+        ObjectNode user = history.addObject().put("role", "user");
+        ArrayNode parts = user.putArray("content");
+        parts.addObject().put("type", "text").put("text", text);
+        for (VisionAttachments.Attachment att : initialUserImages) {
+            parts.add(DriveClient.imageUrlPart(j, att.mediaType(), att.bytes()));
+        }
+    }
 
     /** Go on from an earlier round of the same job: its conversation, plan and ledger, then {@code message} from whoever gave the task. */
     public FamiliarLoop carryOn(Carried earlier, String message) {
@@ -481,7 +501,9 @@ public final class FamiliarLoop {
         String declared = doneCheck == null || checkGiven ? null
                 : "DONE CHECK:\nrun: " + doneCheck.command + "\n" + String.join("\n", doneCheck.conditions.stream().map(c -> "pass: " + c).toList())
                   + (doneCheck.prepare == null ? "" : "\nprepare: " + doneCheck.prepare);
-        return new Carried(closeOpenCalls(lastHistory), checkpoint, planSteps, planFiles, reviewFocus, Set.copyOf(completedSteps), declared,
+        ArrayNode closed = closeOpenCalls(lastHistory);
+        stripConsumedVisionBlocks(closed);
+        return new Carried(closed, checkpoint, planSteps, planFiles, reviewFocus, Set.copyOf(completedSteps), declared,
                 List.copyOf(filesModified), List.copyOf(filesRead));
     }
 
@@ -823,6 +845,7 @@ public final class FamiliarLoop {
 
     private boolean chatMode = false;
     private boolean conversational = false;
+    private boolean subagentMode = false;
     private boolean ownLsp = true;
     private String standingContext = "";
     // In chat the model writes its answer to the person as prose CONTENT, then calls task_done with a short
@@ -852,6 +875,26 @@ public final class FamiliarLoop {
         this.bootGate = false;
         this.deadlineTurn = true;
         this.multiConcern = false;      // no plan-of-slices prompt: there is one slice
+        return this;
+    }
+
+    /**
+     * SUBAGENT mode: a focused task delegated by a parent loop. Never runs {@code planAhead()}
+     * (the parent already planned the delegation), never triggers outer coding self-verify/drive/boot
+     * gates or full-suite keep-best-green scans (measured 2026-12-31: a read-only {@code explore}
+     * subagent hit the coding test gate on {@code task_done}, ran {@code gradlew test}, failed on a
+     * sandbox proxy error, and overwrote its own 100-line codebase report with a build-error apology),
+     * captures rich final prose when {@code task_done} carries only a short summary, and keeps the
+     * deadline turn on so the last turn always reports what was found.
+     */
+    public FamiliarLoop subagent(boolean readOnly) {
+        this.subagentMode = true;
+        this.coding = !readOnly;
+        this.selfVerifyOn = false;
+        this.driveGate = false;
+        this.bootGate = false;
+        this.multiConcern = false;
+        this.deadlineTurn = true;
         return this;
     }
 
@@ -1024,6 +1067,8 @@ public final class FamiliarLoop {
     static final int CHAT_WORDS_WITHOUT_ACTION = 3;
     /** Replies in words with no tool call in a row, this turn of a chat; a reply that calls a tool starts it again from nothing. */
     private int wordsWithoutAction = 0;
+    /** Consecutive conversational turns where a hosted provider leaked raw tool-call markup as plain text. */
+    private int leakedToolMarkupRetries = 0;
     static final String WORDS_WITHOUT_ACTION = "The model answered without acting";
 
     /** What the person reads when a chat's turn ends that way: what happened, and what the model said. */
@@ -1160,6 +1205,33 @@ public final class FamiliarLoop {
         }
         return sb.length() > 0 ? sb.toString()
                 : s.replaceAll("(?s)</?tool_call>|</?function[^>]*>|</?parameter[^>]*>", "").strip();
+    }
+
+    /**
+     * Detects when a hosted/local provider leaks raw model tool-call template tokens as plain text
+     * with empty structured {@code tool_calls} (observed 2026-12-31 on OpenRouter Kimi K3.1 Pro:
+     * {@code <|open|>tools<|open|>call tool="edit_file"...}). Used in {@link #conversational()} mode
+     * so malformed provider tool output triggers a clean retry instead of ending the turn mid-edit.
+     */
+    public static boolean looksLikeLeakedToolMarkup(String s) {
+        if (s == null || s.isBlank()) return false;
+        return s.contains("<|open|>tools")
+                || s.contains("<|open|>call ")
+                || s.contains("<tool_call>")
+                || s.contains("<｜tool▁call▁begin｜>")
+                || (s.contains("<function=") && s.contains("<parameter="));
+    }
+
+    /**
+     * Effective compaction window for a drive. Hosted models with 1M-token windows otherwise never
+     * shed thinking or mask stale tool outputs until ~700k tokens, burning $0.50+/call re-sending
+     * stale transcripts (observed 2026-12-31: 376k prompt tokens cost $7.35 in 7 minutes).
+     * Configurable via {@code CODEZAIKU_HOSTED_COMPACT_TOKENS} (default {@code 160000}; {@code 0} disables).
+     */
+    public static int effectiveCompactWindow(String driveUrl, int nctx) {
+        if (nctx <= 200_000 || driveUrl == null || Ceiling.ownNetwork(driveUrl)) return nctx;
+        int cap = Config.getInt("CODEZAIKU_HOSTED_COMPACT_TOKENS", 160_000);
+        return cap > 0 ? Math.min(nctx, cap) : nctx;
     }
 
     /**
@@ -3682,11 +3754,11 @@ public final class FamiliarLoop {
             history.addAll(prior);
             if (appendFollowUp) {
                 String userMsg = followUp != null ? followUp : goal;
-                history.addObject().put("role", "user").put("content", conversational ? userMsg : userMsg + noCommitNote());
+                addUserTurnMessage(history, conversational ? userMsg : userMsg + noCommitNote());
             }
         } else if (conversational) {
             // Turn 1 of an interactive conversation opens directly with the person's message, never a task_done kickoff.
-            history.addObject().put("role", "user").put("content", goal);
+            addUserTurnMessage(history, goal);
         } else
         // The kickoff names what finishing MEANS, and that differs by deliverable. The coding form
         // says "met and verified (build + tests pass)" — for a conversational turn that goal can
@@ -3959,6 +4031,7 @@ public final class FamiliarLoop {
                     }
                 }
             }
+            stripConsumedVisionBlocks(history);
             elideRedundant(history);
             compact(history);
             ArrayNode messages = j.createArrayNode();
@@ -4192,7 +4265,7 @@ public final class FamiliarLoop {
             if (thought > 0) log.info("  ↳ thinking: {} chars this turn{}", thought, assistant.has("reasoning_details") ? " (reasoning_details kept for the next request)" : "");
             consecutiveDriveFailures = 0;
             observePlan(assistant.path("content").asText(""), assistant.path("reasoning_content").asText("")); // the plan's steps said done (orientation only)
-            if (chatMode && !conversational) {
+            if ((chatMode || subagentMode) && !conversational) {
                 String c = unwrapToolMarkup(assistant.path("content").asText("").strip());
                 if (c.length() > bestChatProse.length()) bestChatProse = c;   // the longest is the real reply, not the "let me look" chatter
             }
@@ -4233,9 +4306,18 @@ public final class FamiliarLoop {
                 continue;
             }
             if (conversational && (!calls.isArray() || calls.isEmpty()) && !"length".equals(drive.lastFinishReason())) {
+                String raw = assistant.path("content").asText("").strip();
+                if (looksLikeLeakedToolMarkup(raw) && leakedToolMarkupRetries < 2 && turn < maxTurns) {
+                    leakedToolMarkupRetries++;
+                    log.warn("turn {}: provider leaked raw tool-call markup in text with empty tool_calls — retrying ({}/2)", turn, leakedToolMarkupRetries);
+                    history.addObject().put("role", "user").put("content",
+                            "Your last reply came back as raw tool-call markup text instead of a structured tool call, so nothing ran. "
+                            + "Re-issue that action using the structured tool-calling API (not text tags) and continue.");
+                    continue;
+                }
                 // Conversational mode runs with tool_choice="auto": plain prose with no tool_calls ends the turn
                 // directly using that final assistant message's text (never clobbered by earlier turn chatter).
-                String said = unwrapToolMarkup(assistant.path("content").asText("").strip());
+                String said = unwrapToolMarkup(raw);
                 log.info("turn {}: conversational reply without tool_calls ({} chars) — turn complete", turn, said.length());
                 return new Result(true, withDraft(said), turn);
             }
@@ -4243,7 +4325,7 @@ public final class FamiliarLoop {
                 // The drive cannot force a tool call (tool_choice is "auto"), so a reply of text alone is the model ending its
                 // turn — what such a model does when it has nothing further to run.
                 String said = unwrapToolMarkup(assistant.path("content").asText("").strip());
-                if (chatMode && !said.isBlank()) {
+                if ((chatMode || subagentMode) && !said.isBlank()) {
                     log.info("turn {}: a reply in text with no tool call — in a chat that is the reply", turn);
                     return new Result(true, withDraft(said.length() >= bestChatProse.length() ? said : bestChatProse), turn);
                 }
@@ -4291,6 +4373,7 @@ public final class FamiliarLoop {
             }
 
             wordsWithoutAction = 0;
+            leakedToolMarkupRetries = 0;
             int batchStart = history.size();
             for (var call : calls) {
                 // Honour user stop/cancel immediately between calls in a multi-tool batch; closeOpenCalls closes skipped calls.
@@ -4922,7 +5005,7 @@ public final class FamiliarLoop {
                     // Coding runs only: a research or report run changes no code, and running the tests of whatever project it was
                     // started in cost minutes at the end of every such run (found when a research pass inside a test ran this
                     // program's own suite, 2026-10-03).
-                    if (coding && !chatMode && devAnswersPath == null && !checkGiven && ProjectTests.testsGreen(projectRoot)) {   // a given check: its own keep-the-passing-version does this
+                    if (coding && !chatMode && !subagentMode && devAnswersPath == null && !checkGiven && ProjectTests.testsGreen(projectRoot)) {   // a given check: its own keep-the-passing-version does this
                         String g = snapshotCheckpoint(9000 + turn);
                         if (g != null) { bestGreenCheckpoint = g; bestGreenTurn = turn;
                             log.info("  keep-best-green: tests pass at task_done -> snapshot saved (turn {})", turn); }
@@ -5129,7 +5212,7 @@ public final class FamiliarLoop {
                     if (conversational) {
                         String prose = unwrapToolMarkup(assistant.path("content").asText("").strip());
                         if (prose.length() > 200 && prose.length() > (observation == null ? 0 : observation.length())) answer = prose;
-                    } else if (chatMode) {
+                    } else if (chatMode || subagentMode) {
                         String prose = unwrapToolMarkup(assistant.path("content").asText("").strip());
                         if (prose.length() < bestChatProse.length()) prose = bestChatProse;
                         if (prose.length() > 200 && prose.length() > (observation == null ? 0 : observation.length())) answer = prose;
@@ -5910,10 +5993,21 @@ public final class FamiliarLoop {
     /** The most output a provider said it takes on one request, learned from a refusal mid-run; 0 until one says. */
     private int outCapFromServer;
 
+    /**
+     * Default per-turn completion cap when a hosted/large-window model reports a huge context window
+     * (e.g. 200k–1M) without an explicit server output cap. Asking for 500k output tokens per turn
+     * causes {@link Ceiling} to reserve the entire remaining session budget on a single in-flight call,
+     * starving concurrent {@code delegate} / {@code subagent} workers. Override via
+     * {@code CODEZAIKU_MAX_OUTPUT_TOKENS} ({@code 0} disables the cap).
+     */
+    static final int DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
+
     private int outputBudget(ArrayNode messages) {
         int inputTokens = estimateTokens(messages);
         int budget = Math.min(nctx / 2, nctx - inputTokens - 256);
         if (outCapFromServer > 0) budget = Math.min(budget, outCapFromServer);
+        int configuredMaxOut = Config.getInt("CODEZAIKU_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS);
+        if (configuredMaxOut > 0) budget = Math.min(budget, configuredMaxOut);
         return Math.max(512, budget);
     }
 
@@ -6099,40 +6193,39 @@ public final class FamiliarLoop {
         // growth rather than letting it grow and compressing later. Compaction is a rare backstop
         // here, not a hot path — which is why the mask-first experiment below stays off: it optimises
         // something that, on these task shapes, does not run.
+        int effectiveCtx = effectiveCompactWindow(drive.baseUrl(), nctx);
+        boolean hostedCapped = effectiveCtx < nctx;
         int pct = nctx > 0 ? used * 100 / nctx : 0;
         if (pct >= ctxHighWater + 10) {
             ctxHighWater = pct - (pct % 10);
-            log.info("ctx high-water: {}% of {} ({} tokens; compaction fires at 70%)", pct, nctx, used);
+            log.info("ctx high-water: {}% of {} ({} tokens; compaction fires at {} tokens)", pct, nctx, used, (int) (effectiveCtx * 0.70));
         }
         // The oldest thinking goes first, before any of the transcript is summarised away.
-        int shedAt = (int) (nctx * SHED_THINKING_AT);
+        int shedAt = (int) (effectiveCtx * SHED_THINKING_AT);
         if (used > shedAt) {
             int shed = shedOldestThinking(history, (long) ((used - shedAt) * charsPerToken));
             if (shed > 0) {
                 used = sysTokens + estimateTokens(history);
-                log.info("ctx above {}% of the window: dropped {} chars of the oldest thinking; now {}%", (int) (SHED_THINKING_AT * 100), shed, nctx > 0 ? used * 100 / nctx : 0);
+                log.info("ctx above {} tokens: dropped {} chars of the oldest thinking; now {} tokens", shedAt, shed, used);
             }
         }
-        if (used < (int) (nctx * 0.70)) return;
+        if (used < (int) (effectiveCtx * 0.70)) return;
 
-        // EXPERIMENT (CODEZAIKU_COMPACT_MASK_FIRST, default off): reclaim context by masking old
-        // observations BEFORE paying for a summary. Summarizing costs a blocking model call mid-run
-        // and risks a summary that loses the detail it was meant to preserve; masking costs nothing
-        // and, on frontier models, published results put it level with summarization on solve rate at
-        // roughly half the cost. Whether that holds for a 9B is UNMEASURED — a smaller model may lean
-        // harder on verbatim recent detail — so this is off until a controlled flip says otherwise.
-        if (Config.isOn("CODEZAIKU_COMPACT_MASK_FIRST", false)) {
-            int saved = maskObservations(history, 8);
+        // Reclaim context by masking old tool observations BEFORE paying for a summary when explicitly
+        // enabled or on huge-context hosted drives (>200k) where stale observations otherwise burn dollars
+        // on every turn without hitting the physical window.
+        if (hostedCapped || Config.isOn("CODEZAIKU_COMPACT_MASK_FIRST", false)) {
+            int saved = maskObservations(history, hostedCapped ? 10 : 8);
             if (saved > 0) {
                 log.info("mask-first: reclaimed {} chars from old observations", saved);
-                if (sysTokens + estimateTokens(history) < (int) (nctx * 0.70)) {
+                if (sysTokens + estimateTokens(history) < (int) (effectiveCtx * 0.70)) {
                     log.info("mask-first: under threshold — no summary needed this turn");
                     return;
                 }
             }
         }
 
-        int tailBudget = (int) (nctx * 0.30);
+        int tailBudget = (int) (effectiveCtx * 0.30);
         int acc = 0, cut = -1;
         for (int i = history.size() - 1; i >= 1; i--) {
             acc += (int) (history.get(i).toString().length() / charsPerToken);
@@ -6357,9 +6450,32 @@ public final class FamiliarLoop {
     }
 
     /** Replaces older base64 image payloads in history so multi-turn visual loops never bloat context. */
+    /**
+     * Strips inline {@code image_url} base64 payloads from user turns that have already been answered
+     * by a subsequent {@code assistant} message, while preserving any pending image at the tail of
+     * {@code history} for the upcoming turn. Prevents multi-megabyte diagnostic PNGs from being
+     * re-uploaded on every later turn or bloating saved {@code .messages.jsonl} transcripts.
+     */
+    static void stripConsumedVisionBlocks(ArrayNode history) {
+        if (history == null || history.isEmpty()) return;
+        int lastAssistant = -1;
+        for (int i = history.size() - 1; i >= 0; i--) {
+            if ("assistant".equals(history.get(i).path("role").asText())) {
+                lastAssistant = i;
+                break;
+            }
+        }
+        if (lastAssistant <= 0) return;
+        stripVisionRange(history, lastAssistant);
+    }
+
     static void stripEarlierVisionBlocks(ArrayNode history) {
         if (history == null) return;
-        for (int i = 0; i < history.size(); i++) {
+        stripVisionRange(history, history.size());
+    }
+
+    private static void stripVisionRange(ArrayNode history, int limitExclusive) {
+        for (int i = 0; i < limitExclusive && i < history.size(); i++) {
             JsonNode m = history.get(i);
             if (!m.isObject() || !"user".equals(m.path("role").asText())) continue;
             JsonNode content = m.path("content");

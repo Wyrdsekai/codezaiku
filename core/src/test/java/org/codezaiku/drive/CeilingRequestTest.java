@@ -113,6 +113,16 @@ class CeilingRequestTest {
         assertTrue(bodies.isEmpty(), "not sent");
     }
 
+    @Test void inlineBase64ImagesCountAsFixedVisionBudgetNotRawTextTokens() {
+        String hugePngBase64 = "data:image/png;base64," + "A".repeat(4_800_000);
+        String body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"inspect plot\"},"
+                + "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + hugePngBase64 + "\"}}]}]}";
+        long tokens = DriveClient.promptTokensAsCounted(body, 3.0);
+        assertTrue(tokens < 10_000, "a single 3.5 MB PNG must count as ~4k vision tokens, not 1.6M base64 text tokens: " + tokens);
+        assertTrue(tokens >= DriveClient.VISION_TOKENS_PER_IMAGE, "must still include conservative vision budget: " + tokens);
+        assertTrue(DriveClient.nonMediaTextLength(body) < 300, "non-media length excludes base64 payload");
+    }
+
     @Test void aDistillerSeatThatCannotBePricedRefusesTheCeiling() {
         Ceiling.distillerCostsNothing(null);
         Ceiling.distillerCostsNothing("http://127.0.0.1:8201");

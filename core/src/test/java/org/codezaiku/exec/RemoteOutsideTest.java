@@ -822,4 +822,45 @@ class RemoteOutsideTest {
             assertFalse(anyControlPath, "symlinked mux directory must fail closed and disable ControlMaster");
         }
     }
+
+    @Test void rsyncDirectorySyncAppendsTrailingSlashForMatchingDirNames() throws Exception {
+        Path srcDir = Files.createDirectories(project.resolve("src"));
+        Files.writeString(srcDir.resolve("train.py"), "print('ok')\n");
+        Path plotsDir = Files.createDirectories(project.resolve("artifacts").resolve("plots"));
+        PathScope scope = new PathScope(project);
+
+        RemoteOutside.attach(project, "gpu-box");
+        RemoteOutside.asker(project, (h, k, w, p, m) -> null);
+        RemoteOutside.localRsyncForTests(true);
+        RemoteTarget.windowsClientForTests(false);
+        RemoteTarget.macClientForTests(false);
+
+        List<List<String>> calls = new ArrayList<>();
+        RemoteOutside.runnerForTests((argv, stdin, timeout, onOut) -> {
+            calls.add(argv);
+            String last = argv.get(argv.size() - 1);
+            if (last.contains("uname -s")) return new RemoteOutside.RunResult(0, "Linux\nCZ_HAS_RSYNC\n", "", false);
+            return new RemoteOutside.RunResult(0, ">f+++++++++ train.py\n", "", false);
+        });
+
+        // Push `src` -> `/remote/src` must add trailing `/` to localArg so rsync does not create `/remote/src/src`.
+        String pushSame = RemoteOutside.transfer(project, scope, "gpu-box", "push", "src", "/remote/src", "rsync", true);
+        assertTrue(pushSame.contains("[via rsync]"), pushSame);
+        List<String> sameCmd = calls.stream().filter(c -> c.get(0).equals("rsync") && !c.contains("--dry-run")).findFirst().orElseThrow();
+        assertTrue(sameCmd.get(sameCmd.size() - 2).endsWith("/src/"), "expected trailing slash on matching push dir: " + sameCmd);
+
+        // Push `src` -> `/remote/workspace` (different basename, no trailing `/`) preserves standard rsync nesting.
+        calls.clear();
+        RemoteOutside.transfer(project, scope, "gpu-box", "push", "src", "/remote/workspace", "rsync", false);
+        List<String> diffCmd = calls.stream().filter(c -> c.get(0).equals("rsync") && !c.contains("--dry-run")).findFirst().orElseThrow();
+        assertTrue(diffCmd.get(diffCmd.size() - 2).endsWith("/src") && !diffCmd.get(diffCmd.size() - 2).endsWith("/"),
+                "different basename without slash should not force trailing slash: " + diffCmd);
+
+        // Pull `/remote/runs/plots` -> existing local dir `artifacts/plots` must add trailing `/` to remoteArg.
+        calls.clear();
+        RemoteOutside.transfer(project, scope, "gpu-box", "pull", "artifacts/plots", "/remote/runs/plots", "rsync", false);
+        List<String> pullCmd = calls.stream().filter(c -> c.get(0).equals("rsync") && !c.contains("--dry-run")).findFirst().orElseThrow();
+        assertTrue(pullCmd.get(pullCmd.size() - 2).endsWith(":/remote/runs/plots/"),
+                "expected trailing slash on matching pull dir: " + pullCmd);
+    }
 }

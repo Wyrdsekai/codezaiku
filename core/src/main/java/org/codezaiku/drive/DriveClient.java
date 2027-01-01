@@ -21,6 +21,8 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -235,7 +237,7 @@ public final class DriveClient {
         } catch (IOException e) { throw new IllegalStateException("a request that is no JSON object cannot be held to the run's ceiling", e); }
         int asked = limitIn(read);
         if (asked < 0) throw new IllegalStateException("a request without a completion limit cannot be held to the run's ceiling");
-        lastRequestChars = body.length();
+        lastRequestChars = nonMediaTextLength(body);
         int floor = Math.max(1, Config.getInt("CODEZAIKU_RUN_CEILING_FLOOR", 4096));
         Ceiling.Entry e = c.open(boundPrices(), promptTokensAsCounted(body, countedCharsPerToken), asked, floor);
         inFlight.set(e);
@@ -322,22 +324,59 @@ public final class DriveClient {
     private volatile int lastMaxTokens;
     public int lastMaxTokens() { return lastMaxTokens; }
 
+    /** Inline base64 media payloads (OpenAI data URIs, Anthropic image.source.data, Bedrock bytes). */
+    private static final Pattern INLINE_BASE64_MEDIA = Pattern.compile(
+            "data:(?:image|audio|video)/[A-Za-z0-9.+_-]+;base64,[A-Za-z0-9+/=\\r\\n]+"
+            + "|\"(?:data|bytes)\"\\s*:\\s*\"[A-Za-z0-9+/=]{1024,}\"");
+
+    /** Conservative prompt-token budget per inline image (real vision models bill ~1k–3k tokens, never base64-chars/3). */
+    static final long VISION_TOKENS_PER_IMAGE = 4096L;
+
+    /** Character count of {@code text} excluding raw base64 media blobs so vision turns never skew {@code countedCharsPerToken}. */
+    static int nonMediaTextLength(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        Matcher m = INLINE_BASE64_MEDIA.matcher(text);
+        int len = text.length();
+        while (m.find()) {
+            len -= (m.end() - m.start());
+        }
+        return Math.max(0, len);
+    }
+
     /**
      * The prompt's tokens as counted before a call, on the safe side: three ASCII characters to a token (code and paths are denser than
      * prose, so three is the safe side of the usual four) and two tokens for every other character (a character of Japanese, Chinese or
      * Korean is about one token or more); once this server has counted a request, also its own ratio of characters to tokens with a
-     * tenth more; the larger of the two.
+     * tenth more; the larger of the two. Inline base64 media payloads are counted at {@link #VISION_TOKENS_PER_IMAGE} per media block
+     * rather than as raw base64 text (a 3.5 MB PNG is ~4.7M base64 chars, which previously inflated estimates to 1.7M tokens).
      */
     static long promptTokensAsCounted(String text, double countedCharsPerToken) {
-        long ascii = 0, other = 0;
-        for (int i = 0; i < text.length(); ) {
+        if (text == null || text.isEmpty()) return 0;
+        long ascii = 0, other = 0, textLen = 0, mediaBlocks = 0;
+        Matcher m = INLINE_BASE64_MEDIA.matcher(text);
+        int pos = 0;
+        while (m.find()) {
+            int end = m.start();
+            for (int i = pos; i < end; ) {
+                int cp = text.codePointAt(i);
+                if (cp < 128) ascii++; else other++;
+                i += Character.charCount(cp);
+            }
+            textLen += (end - pos);
+            mediaBlocks++;
+            pos = m.end();
+        }
+        for (int i = pos; i < text.length(); ) {
             int cp = text.codePointAt(i);
             if (cp < 128) ascii++; else other++;
             i += Character.charCount(cp);
         }
+        textLen += (text.length() - pos);
         long tokens = (long) Math.ceil(ascii / 3.0) + 2 * other;
-        if (countedCharsPerToken > 0) tokens = Math.max(tokens, (long) Math.ceil(text.length() / countedCharsPerToken * 1.1));
-        return tokens;
+        if (countedCharsPerToken > 0 && textLen > 0) {
+            tokens = Math.max(tokens, (long) Math.ceil(textLen / countedCharsPerToken * 1.1));
+        }
+        return tokens + mediaBlocks * VISION_TOKENS_PER_IMAGE;
     }
 
     /** After a call: what it cost, the host's own figure where the answer carries one, else its tokens at the prices. */

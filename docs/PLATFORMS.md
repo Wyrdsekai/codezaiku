@@ -27,6 +27,19 @@ server, all runs the same day:
 The macOS run reached the model server through an ssh tunnel to `127.0.0.1`. The Debian package was
 installed and run on a second Linux machine before publishing.
 
+### Acceptance run for 0.6.0 (2027-01-01)
+
+34-check `scripts/verify-platform.sh` pass on the built `0.6.0` release bundles plus 0.6.0 feature checks (`skills` with 8 bundled skills, `model role`, piped `/steps`/`/ledger`/`/wakeup`/`/skill`/`/agents` chat commands, live `codezaiku web` `/chat/upload`, and end-to-end live remote-GPU + ResearchZosho + browser UI audit trials):
+
+| Platform | passed | failed | skipped | model server |
+|---|---|---|---|---|
+| Linux (reference) | 34 | 0 | 0 | built `linux-x64` runtime tarball against a 27B on another machine on the LAN; plus `skills` (8), `model role`, live `web` `/chat/upload` media check, and end-to-end live remote-GPU ML + headless Chromium `ui_inspect` / `ui_critique` trial |
+| macOS arm64 | 26 | 0 | 3 | bundled `macos-arm64` runtime tarball verified against `SHA256SUMS`; no drive (`http://127.0.0.1:9`, 3 model-dependent skips); plus `skills` (8) and `model role` |
+| Windows 11 native | 12 | 0 | 0 | bundled `windows-x64` runtime tarball verified against `SHA256SUMS` (`jre/bin/java.exe`, `--version`, `doctor`, `skills`, `model role`, `model serve models`, `analyze --dry-run`, `ui-audit --help`, piped `/status`/`/steps`/`/ledger`/`/wakeup`/`/skill`/`/agents`/`/quit`, unsafe `--remote` rejection, network `web` `--remote` gate) |
+| WSL2 | not re-run | | | |
+
+The Debian package (`codezaiku_0.6.0_all.deb`) installed, ran (`--version`, `skills`), and purged cleanly in a fresh `ubuntu:24.04` container; the `linux-x64` runtime tarball verified against `SHA256SUMS` and ran in a fresh `debian:bookworm-slim` container with no Java installed; `codezaiku model serve check` verified every pinned model row and build; `ops-knowledge/lint.py` passed (`77/77`); and `npm test` (`10/10`) passed against the built `dist/` release artifacts.
+
 ### Acceptance run for 0.5.0 (2026-12-31)
 
 34-check `scripts/verify-platform.sh` pass plus 0.5.0 feature checks (`skills`, `analyze --dry-run`, native headless Chromium `ui-audit`, `model serve models`, and piped `/skill`/`/agents` chat commands):

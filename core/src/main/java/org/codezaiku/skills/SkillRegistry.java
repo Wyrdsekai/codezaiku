@@ -36,7 +36,9 @@ public final class SkillRegistry {
     /** Maximum size of a single skill markdown file (32 KB) to prevent prompt bloat. */
     public static final int MAX_SKILL_BYTES = 32 * 1024;
 
-    private static final List<String> BUNDLED_NAMES = List.of("ui-designer", "ui-critic", "verifier");
+    private static final List<String> BUNDLED_NAMES = List.of(
+            "ui-designer", "ui-critic", "verifier", "rz-researcher",
+            "ml-engineer", "data-scientist", "reviewer", "sre");
     private static final String BUNDLED_PREFIX = "/org/codezaiku/skills/";
 
     private static final Pattern UI_TITLE_SIGNALS = Pattern.compile(

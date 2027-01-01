@@ -45,6 +45,7 @@ public final class NetRules {
         m.put("registry.npmjs.org", "npm");             // npm's default registry (doc; seen)
         m.put("repo.maven.apache.org", "Maven");        // the super POM's central (doc; seen from Maven and Gradle)
         m.put("plugins.gradle.org", "Gradle");          // the plugin portal (doc)
+        m.put("plugins-artifacts.gradle.org", "Gradle"); // plugin portal artifact CDN (seen: 303 from plugins.gradle.org, 2026-12-31)
         m.put("services.gradle.org", "Gradle");         // the wrapper's distributionUrl (doc; seen: it answers 307 to github.com)
         m.put("index.crates.io", "Cargo");              // crates.io's sparse index (doc; seen)
         m.put("static.crates.io", "Cargo");             // the crates themselves (seen)

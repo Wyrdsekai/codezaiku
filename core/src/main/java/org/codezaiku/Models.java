@@ -24,6 +24,7 @@ import org.codezaiku.drive.DriveClient;
 import org.codezaiku.drive.Auto;
 import org.codezaiku.drive.Fallback;
 import org.codezaiku.drive.ModelPlaces;
+import org.codezaiku.drive.ModelRoles;
 import org.codezaiku.drive.OpenRouterProviders;
 import org.codezaiku.drive.SavedModels;
 import org.codezaiku.drive.Spend;
@@ -83,6 +84,7 @@ public final class Models {
                 case "key" -> key(a);
                 case "test" -> test(a);
                 case "auto" -> auto(a);
+                case "role" -> role(a);
                 case "private" -> priv(a);
                 case "serve" -> ModelServer.command(a, 1, System.out);
                 default -> {
@@ -104,6 +106,8 @@ public final class Models {
                                                                --vision: whether this model accepts images/screenshots (on|off)
                           codezaiku model auto [--kind code|review|research|chat] [--tier A|B|C] [--project <dir>] [--wait <minutes>]
                                                                what best judgement would pick for such a job, and why
+                          codezaiku model role [list | <director|fast|vision|code|watchdog> <saved-name|clear>]
+                                                               bind heterogeneous local/hosted saved models to agent roles
                           codezaiku model private <project dir> on|off
                                                                mark a project private: only local models may read it
                           codezaiku model use <name|url>       make it the drive for every job (the entry called default)
@@ -445,6 +449,27 @@ public final class Models {
             if (!e.models().isEmpty()) System.out.println("serving: " + String.join(", ", e.models()));
             System.out.println("check it:  codezaiku smoke");
         }
+        return 0;
+    }
+
+    private static int role(String[] a) throws IOException {
+        if (a.length < 2 || a[1].equalsIgnoreCase("list")) {
+            System.out.println("model roles (override per role with `codezaiku model role <role> <saved-name|clear>`):");
+            for (var e : ModelRoles.allConfigured().entrySet()) {
+                String val = e.getValue().isEmpty() ? "(auto)" : e.getValue();
+                SavedModels.Entry resolved = ModelRoles.resolve(e.getKey(), null);
+                String eff = resolved == null ? "" : "  -> " + resolved.name() + " (" + resolved.model() + " @ " + resolved.drive() + ")";
+                System.out.printf(Locale.ROOT, "  %-10s %-14s%s%n", e.getKey(), val, eff);
+            }
+            return 0;
+        }
+        if (a.length < 3) {
+            System.err.println("usage: codezaiku model role [list | <director|fast|vision|code|watchdog> <saved-name|clear>]");
+            return 2;
+        }
+        ModelRoles.set(a[1], a[2]);
+        String cur = ModelRoles.configured(a[1]);
+        System.out.println("role " + a[1].toLowerCase(Locale.ROOT) + " = " + (cur.isEmpty() ? "(auto)" : cur));
         return 0;
     }
 

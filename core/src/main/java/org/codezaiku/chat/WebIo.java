@@ -2,6 +2,7 @@ package org.codezaiku.chat;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.regex.Pattern;
 
@@ -19,6 +20,7 @@ public final class WebIo implements ChatIo {
     private final List<Entry> entries = new ArrayList<>();
     private long seq = 0;
     private final StringBuilder partial = new StringBuilder(), thinking = new StringBuilder(), toolOut = new StringBuilder();
+    private static final String WAKE_SENTINEL = "\u0000__CZ_WAKE__";
     /** A line from the page and who sent it, for the transcript: the page says it when several people share a chat. */
     private record Said(String line, String who) { }
     private final LinkedBlockingQueue<Said> in = new LinkedBlockingQueue<>();
@@ -56,13 +58,55 @@ public final class WebIo implements ChatIo {
         flush();
         pending = prompt;
         add("prompt", prompt);
-        String line;
-        Said said;
-        try { said = in.take(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); pending = null; return null; }
-        line = said.line();
-        pending = null;
-        synchronized (this) { entries.add(new Entry(++seq, "me", line, said.who())); }
-        return line;
+        while (true) {
+            Said said;
+            try { said = in.take(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); pending = null; return null; }
+            if (WAKE_SENTINEL.equals(said.line())) continue; // consent/single-line prompts wait only for a real user answer
+            String line = said.line();
+            pending = null;
+            synchronized (this) { entries.add(new Entry(++seq, "me", line, said.who())); }
+            return line;
+        }
+    }
+
+    @Override public void signalWakeup() {
+        in.offer(new Said(WAKE_SENTINEL, ""));
+    }
+
+    @Override public InputOrWake nextInput(String prompt, BlockingQueue<ChatTasks.WakeEvent> wakeups) {
+        // User input always takes priority over pending autonomous wakeups so timers can never starve the user.
+        while (true) {
+            Said already = in.poll();
+            if (already == null) break;
+            if (WAKE_SENTINEL.equals(already.line())) continue;
+            pending = null;
+            synchronized (this) { entries.add(new Entry(++seq, "me", already.line(), already.who())); }
+            return InputOrWake.user(already.line());
+        }
+        if (wakeups != null) {
+            ChatTasks.WakeEvent ev = wakeups.poll();
+            if (ev != null) return InputOrWake.wake(ev);
+        }
+        flush();
+        pending = prompt;
+        add("prompt", prompt);
+        while (true) {
+            Said said;
+            try { said = in.take(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); pending = null; return InputOrWake.end(); }
+            if (WAKE_SENTINEL.equals(said.line())) {
+                if (wakeups != null) {
+                    ChatTasks.WakeEvent ev = wakeups.poll();
+                    if (ev != null) {
+                        pending = null;
+                        return InputOrWake.wake(ev);
+                    }
+                }
+                continue;
+            }
+            pending = null;
+            synchronized (this) { entries.add(new Entry(++seq, "me", said.line(), said.who())); }
+            return InputOrWake.user(said.line());
+        }
     }
 
     /**
@@ -114,6 +158,11 @@ public final class WebIo implements ChatIo {
     @Override public void printThinking(String s) { synchronized (this) { thinking.append(plain(s)); } }
     @Override public void printThinkingStart() { }
     @Override public void notifyLine(String s) { add("notify", s); }
+    /** Emit an inline session media preview card ({@code token|label}) for the browser transcript. */
+    public void media(String token, String label) {
+        if (token == null || token.isBlank()) return;
+        add("media", token + "|" + (label == null ? "" : label));
+    }
     @Override public void status(String s) { status = s == null ? "" : s; }
     @Override public void clearStatus() { status = ""; }
     @Override public AutoCloseable onInterrupt(Runnable handler) { interrupt = handler; return () -> { if (interrupt == handler) interrupt = null; }; }

@@ -1,26 +1,46 @@
 package org.codezaiku.subagent;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import org.codezaiku.Config;
 import org.codezaiku.FamiliarMain;
 import org.codezaiku.analyze.AnalysisAwareness;
+import org.codezaiku.chat.ChatTasks;
 import org.codezaiku.drive.Auto;
 import org.codezaiku.drive.Ceiling;
 import org.codezaiku.drive.DriveClient;
+import org.codezaiku.drive.ModelRoles;
 import org.codezaiku.drive.ModelTiers;
 import org.codezaiku.drive.SavedModels;
 import org.codezaiku.drive.Spend;
 import org.codezaiku.drive.aws.Bedrock;
 import org.codezaiku.exec.Descent;
+import org.codezaiku.exec.RemoteOutside;
 import org.codezaiku.library.Library;
 import org.codezaiku.loop.FamiliarLoop;
+import org.codezaiku.research.LibraryRegistry;
 import org.codezaiku.skills.Skill;
 import org.codezaiku.skills.SkillRegistry;
+import org.codezaiku.tools.ContactSheetTool;
+import org.codezaiku.tools.FleetStatusTool;
 import org.codezaiku.tools.ImpactOfTool;
+import org.codezaiku.tools.LedgerTool;
+import org.codezaiku.tools.ManageTaskTool;
 import org.codezaiku.tools.PathScope;
 import org.codezaiku.tools.QueryRepoMapTool;
+import org.codezaiku.tools.ReadDocumentTool;
 import org.codezaiku.tools.ReadImageTool;
+import org.codezaiku.tools.RemoteBackgroundTool;
+import org.codezaiku.tools.RemoteExecTool;
+import org.codezaiku.tools.RemoteReadImageTool;
+import org.codezaiku.tools.RemoteReadTool;
+import org.codezaiku.tools.RzTools;
+import org.codezaiku.tools.ScheduleTool;
+import org.codezaiku.tools.Tool;
 import org.codezaiku.tools.ToolRegistry;
+import org.codezaiku.tools.UiCritiqueTool;
 import org.codezaiku.tools.UiInspectTool;
+import org.codezaiku.tools.WebFetchTool;
+import org.codezaiku.tools.WebSearchTool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -28,12 +48,16 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -41,6 +65,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 /**
  * Shared execution engine for CodeZaiku subagents across {@code chat}, {@code web}, {@code run},
@@ -48,17 +73,16 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>Enforces the non-negotiable guardrails:
  * <ul>
- *   <li><b>Depth cap ({@code MAX_DEPTH = 1}):</b> child loops never receive {@code subagent} or
- *       {@code delegate} tools, preventing recursive agent trees.</li>
- *   <li><b>Shared spend ceiling:</b> every child {@link DriveClient} attaches the parent's atomic
- *       {@link Ceiling} instance and checks {@link Spend#capReached} before starting.</li>
- *   <li><b>Privacy &amp; key checks:</b> respects {@code .codezaiku/private} and API key checks
- *       uniformly across default, saved, and {@code auto} models.</li>
- *   <li><b>Concurrency caps:</b> defaults to 2 concurrent subagents on local drives and 4 on hosted
- *       drives, plus a per-workspace lock for shared-tree {@link SubagentMode#CODE} runs.</li>
- *   <li><b>Worktree isolation:</b> {@link SubagentMode#WORKER} runs inside its own {@link WorktreePool}
- *       checkout on branch {@code cz/subagent-<id>}, returning changed files and diff stats for clean
- *       review/merge.</li>
+ *   <li><b>Depth cap ({@code MAX_DEPTH = 1}):</b> child loops never receive {@code subagent},
+ *       {@code subagent_message}, or {@code delegate} tools, preventing recursive agent trees.</li>
+ *   <li><b>Declarative skill tool composition &amp; project trust boundary:</b> skills declare
+ *       optional {@code tools} and {@code disallowed_tools} enforced at both schema and execution
+ *       level; untrusted {@link Skill.Source#PROJECT} skills can never widen a read-only mode or
+ *       unlock remote/fleet capabilities.</li>
+ *   <li><b>Resumable follow-ups:</b> retains bounded {@link FamiliarLoop.Carried} state per
+ *       completed subagent so the director can call {@code subagent_message} instead of starting
+ *       from scratch.</li>
+ *   <li><b>Shared spend ceiling, privacy, concurrency caps, and git worktree isolation.</b></li>
  * </ul>
  */
 public final class SubagentRunner {
@@ -69,10 +93,22 @@ public final class SubagentRunner {
     public static final int MAX_TURNS = 100;
     public static final int DEFAULT_LOCAL_PARALLEL = 2;
     public static final int DEFAULT_HOSTED_PARALLEL = 4;
+    private static final int MAX_RETAINED_SESSIONS = 24;
+
+    private static final Set<String> MUTATING_TOOLS = Set.of(
+            "write_file", "edit_file", "patch_file", "delete_file",
+            "shell", "run_background", "remote_background", "remote_edit", "remote_write", "remote_transfer"
+    );
+    private static final Set<String> PRIVILEGED_CAPABILITIES = Set.of("remote", "fleet", "tasks", "schedule");
 
     private static final ThreadLocal<Integer> DEPTH = ThreadLocal.withInitial(() -> 0);
     private static final AtomicInteger SEQ = new AtomicInteger(0);
     private static final Map<String, ReentrantLock> WORKSPACE_WRITE_LOCKS = new ConcurrentHashMap<>();
+
+    /** Optional parent-session handles forwarded to specialist subagents (RZ, tasks, remote hosts). */
+    public record SessionContext(LibraryRegistry libraryRegistry, ChatTasks tasks) {
+        public static final SessionContext EMPTY = new SessionContext(null, null);
+    }
 
     /** Specification for a single subagent run. */
     public record Request(
@@ -173,23 +209,70 @@ public final class SubagentRunner {
             String effort,
             int maxTurns,
             Ceiling ceiling,
-            double[] ceilingPrices
+            double[] ceilingPrices,
+            FamiliarLoop.Carried priorState,
+            String followUpMessage,
+            SessionContext sessionContext
+    ) {
+        /** Backwards-compatible 12-argument constructor for callers/tests without follow-up state. */
+        public ExecutionContext(
+                String id, Path workspace, Path projectRoot, SubagentMode mode, Skill skill,
+                String fullTask, String driveUrl, String model, String effort,
+                int maxTurns, Ceiling ceiling, double[] ceilingPrices
+        ) {
+            this(id, workspace, projectRoot, mode, skill, fullTask, driveUrl, model, effort,
+                    maxTurns, ceiling, ceilingPrices, null, null, SessionContext.EMPTY);
+        }
+    }
+
+    public record LoopOutcome(boolean done, int turns, String summary, double costUsd, FamiliarLoop.Carried carried) {
+        public LoopOutcome(boolean done, int turns, String summary, double costUsd) {
+            this(done, turns, summary, costUsd, null);
+        }
+    }
+
+    private record RetainedSession(
+            ExecutionContext lastCtx,
+            FamiliarLoop.Carried carried
     ) { }
 
-    public record LoopOutcome(boolean done, int turns, String summary, double costUsd) { }
-
     private final LoopExecutor executor;
+    private volatile SessionContext sessionContext = SessionContext.EMPTY;
+    private volatile Consumer<String> progressSink;
     private final Map<String, AgentRecord> records = new ConcurrentHashMap<>();
     private final List<String> order = Collections.synchronizedList(new ArrayList<>());
+    private final Map<String, RetainedSession> retained = new ConcurrentHashMap<>();
+    private final Deque<String> retainedOrder = new ArrayDeque<>();
     private final Map<Boolean, Semaphore> concurrency = new ConcurrentHashMap<>();
 
     public SubagentRunner() {
-        this(SubagentRunner::defaultExecute);
+        this.executor = this::defaultExecute;
     }
 
     /** Package/test constructor accepting a custom {@link LoopExecutor} for fast hermetic tests. */
     public SubagentRunner(LoopExecutor executor) {
-        this.executor = executor == null ? SubagentRunner::defaultExecute : executor;
+        this.executor = executor == null ? this::defaultExecute : executor;
+    }
+
+    /** Attaches parent session context (ResearchZosho registry, background task tracker) for specialist subagents. */
+    public SubagentRunner sessionContext(SessionContext ctx) {
+        this.sessionContext = ctx == null ? SessionContext.EMPTY : ctx;
+        return this;
+    }
+
+    /** Registers a live line callback for subagent lifecycle and inner tool narration in CLI/Web UI. */
+    public SubagentRunner onProgress(Consumer<String> sink) {
+        this.progressSink = sink;
+        return this;
+    }
+
+    private void emitProgress(String line) {
+        Consumer<String> sink = progressSink;
+        if (sink != null && line != null && !line.isBlank()) {
+            try {
+                sink.accept(line);
+            } catch (RuntimeException ignored) { }
+        }
     }
 
     /** Whether the current thread is already running inside a subagent (enforces {@code MAX_DEPTH = 1}). */
@@ -229,7 +312,6 @@ public final class SubagentRunner {
 
         Path projectRoot = req.projectRoot().toAbsolutePath().normalize();
 
-        // Resolve optional skill
         Skill resolvedSkill = null;
         if (req.skill() != null && !req.skill().isBlank()) {
             Optional<Skill> found = SkillRegistry.find(projectRoot, req.skill());
@@ -244,7 +326,6 @@ public final class SubagentRunner {
                 : (resolvedSkill != null ? SubagentMode.parse(resolvedSkill.defaultMode(), SubagentMode.WORKER) : SubagentMode.EXPLORE);
         int maxTurns = Math.max(1, Math.min(MAX_TURNS, req.maxTurns() > 0 ? req.maxTurns() : mode.defaultTurns()));
 
-        // Resolve drive, model, privacy, keys, monthly cap, and shared session Ceiling
         ResolvedDrive target;
         try {
             target = resolveDrive(projectRoot, mode, req.requestedModel(),
@@ -274,7 +355,6 @@ public final class SubagentRunner {
                     worktree = WorktreePool.create(projectRoot, id);
                     runWorkspace = worktree.worktreePath();
                 } else {
-                    // Non-git folder: serialize cleanly rather than letting concurrent workers stomp files.
                     writeLock = WORKSPACE_WRITE_LOCKS.computeIfAbsent(projectRoot.toString(), k -> new ReentrantLock());
                     writeLock.lock();
                 }
@@ -287,7 +367,11 @@ public final class SubagentRunner {
             ExecutionContext ctx = new ExecutionContext(
                     id, runWorkspace, projectRoot, mode, resolvedSkill, fullTask,
                     target.driveUrl(), target.model(), target.effort(), maxTurns,
-                    req.ceiling(), target.ceilingPrices());
+                    req.ceiling(), target.ceilingPrices(), null, null, sessionContext);
+
+            emitProgress("  ↳ [subagent " + id + " · " + mode.id()
+                    + (resolvedSkill != null ? " · skill=" + resolvedSkill.name() : "")
+                    + " · " + target.model() + "] " + label);
 
             DEPTH.set(DEPTH.get() + 1);
             LoopOutcome outcome;
@@ -296,6 +380,11 @@ public final class SubagentRunner {
             } finally {
                 DEPTH.set(Math.max(0, DEPTH.get() - 1));
             }
+            emitProgress("  ↳ [subagent " + id + " · " + (outcome.done() ? "done" : "incomplete")
+                    + " · " + outcome.turns() + " turn(s) · " + ((System.currentTimeMillis() - startedMs) / 1000) + "s"
+                    + (outcome.costUsd() > 0 ? String.format(Locale.ROOT, " · $%.3f", outcome.costUsd()) : "") + "]");
+
+            retainSession(id, ctx, outcome.carried());
 
             List<String> changedFiles = List.of();
             String diffStat = "";
@@ -342,6 +431,109 @@ public final class SubagentRunner {
             putRecord(new AgentRecord(id, label, mode, res.skill(), target.model(),
                     "failed", startedAt, Instant.now(), res, null));
             return res;
+        } finally {
+            if (writeLock != null) writeLock.unlock();
+            if (acquired) gate.release();
+        }
+    }
+
+    /**
+     * Sends a follow-up message to a previously completed subagent, resuming its retained
+     * conversation state (and existing worktree checkout if still active) instead of starting fresh.
+     */
+    public Result message(String agentId, String followUp, int maxTurnsOverride) {
+        long startedMs = System.currentTimeMillis();
+        String id = agentId == null ? "" : agentId.strip();
+        if (inSubagent()) {
+            return failedResult(id, "follow-up", SubagentMode.EXPLORE, null, null, null, startedMs,
+                    "Subagent nesting depth limit (" + MAX_DEPTH + ") reached.");
+        }
+        if (followUp == null || followUp.isBlank()) {
+            return failedResult(id, "follow-up", SubagentMode.EXPLORE, null, null, null, startedMs,
+                    "Follow-up message cannot be empty.");
+        }
+        AgentRecord rec = records.get(id);
+        RetainedSession prev = retained.get(id);
+        if (rec == null || prev == null) {
+            return failedResult(id, "follow-up", SubagentMode.EXPLORE, null, null, null, startedMs,
+                    "No resumable subagent found with id '" + id + "'.");
+        }
+        if ("merged".equals(rec.status()) || "discarded".equals(rec.status())) {
+            return failedResult(id, rec.label(), rec.mode(), rec.skill(), rec.model(), prev.lastCtx().driveUrl(),
+                    startedMs, "Subagent '" + id + "' worktree was already " + rec.status() + " and cannot be resumed.");
+        }
+        ExecutionContext prior = prev.lastCtx();
+        // Follow-up messages resume an existing context, so default to a compact turn cap (10)
+        // unless the caller passes an explicit max_turns override.
+        int defaultFollowUpTurns = Math.min(10, prior.maxTurns());
+        int turns = Math.max(1, Math.min(MAX_TURNS, maxTurnsOverride > 0 ? maxTurnsOverride : defaultFollowUpTurns));
+        if (prior.ceiling() != null && prior.ceiling().stopped()) {
+            return failedResult(id, rec.label(), rec.mode(), rec.skill(), rec.model(), prior.driveUrl(),
+                    startedMs, "Session budget ceiling has already been reached.");
+        }
+
+        boolean hosted = !Ceiling.ownNetwork(prior.driveUrl());
+        Semaphore gate = semaphoreFor(hosted);
+        ReentrantLock writeLock = null;
+        boolean acquired = false;
+        try {
+            gate.acquire();
+            acquired = true;
+            if (rec.mode() == SubagentMode.CODE || (rec.mode() == SubagentMode.WORKER && rec.worktree() == null)) {
+                writeLock = WORKSPACE_WRITE_LOCKS.computeIfAbsent(prior.projectRoot().toString(), k -> new ReentrantLock());
+                writeLock.lock();
+            }
+
+            String nextPrompt = followUp.strip();
+            ExecutionContext nextCtx = new ExecutionContext(
+                    id, prior.workspace(), prior.projectRoot(), prior.mode(), prior.skill(),
+                    prior.fullTask() + "\n\nFollow-up instruction:\n" + nextPrompt,
+                    prior.driveUrl(), prior.model(), prior.effort(), turns,
+                    prior.ceiling(), prior.ceilingPrices(), prev.carried(), nextPrompt, sessionContext);
+
+            emitProgress("  ↳ [subagent " + id + " · follow-up · " + prior.model() + "] " + trimLabel(nextPrompt));
+
+            DEPTH.set(DEPTH.get() + 1);
+            LoopOutcome outcome;
+            try {
+                outcome = executor.execute(nextCtx);
+            } finally {
+                DEPTH.set(Math.max(0, DEPTH.get() - 1));
+            }
+            emitProgress("  ↳ [subagent " + id + " · " + (outcome.done() ? "done" : "incomplete")
+                    + " · " + outcome.turns() + " turn(s) · " + ((System.currentTimeMillis() - startedMs) / 1000) + "s"
+                    + (outcome.costUsd() > 0 ? String.format(Locale.ROOT, " · $%.3f", outcome.costUsd()) : "") + "]");
+            retainSession(id, nextCtx, outcome.carried() != null ? outcome.carried() : prev.carried());
+
+            List<String> changedFiles = List.of();
+            String diffStat = "";
+            String branch = null;
+            Path worktreePath = null;
+            if (rec.worktree() != null) {
+                WorktreePool.commitWorktreeChanges(rec.worktree(), "subagent(" + id + " follow-up): " + trimLabel(nextPrompt));
+                changedFiles = WorktreePool.changedFiles(rec.worktree());
+                diffStat = WorktreePool.diffStat(rec.worktree());
+                branch = rec.worktree().branch();
+                worktreePath = rec.worktree().worktreePath();
+            }
+
+            Path logPath = prior.projectRoot().resolve(".codezaiku").resolve("subagent-" + id + ".log");
+            Result res = new Result(
+                    id, rec.label(), rec.mode(), rec.skill(), rec.model(), prior.driveUrl(),
+                    outcome.done(), outcome.turns(), outcome.costUsd(), System.currentTimeMillis() - startedMs,
+                    outcome.summary() == null ? "" : outcome.summary(),
+                    branch, worktreePath, changedFiles, diffStat, logPath, null);
+            Descent.writeNoLinkIn(prior.projectRoot(), logPath, (res.digest() + "\n").getBytes(StandardCharsets.UTF_8));
+            putRecord(new AgentRecord(id, rec.label(), rec.mode(), rec.skill(), rec.model(),
+                    res.ok() ? "done" : "incomplete", rec.startedAt(), Instant.now(), res, rec.worktree()));
+            return res;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return failedResult(id, rec.label(), rec.mode(), rec.skill(), rec.model(), prior.driveUrl(),
+                    startedMs, "Subagent follow-up interrupted.");
+        } catch (Exception e) {
+            return failedResult(id, rec.label(), rec.mode(), rec.skill(), rec.model(), prior.driveUrl(),
+                    startedMs, e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
         } finally {
             if (writeLock != null) writeLock.unlock();
             if (acquired) gate.release();
@@ -399,6 +591,7 @@ public final class SubagentRunner {
         WorktreePool.MergeResult merged = WorktreePool.mergeInto(projectRoot, rec.worktree().branch());
         if (merged.ok()) {
             WorktreePool.remove(projectRoot, rec.worktree(), true);
+            retained.remove(rec.id());
             putRecord(new AgentRecord(rec.id(), rec.label(), rec.mode(), rec.skill(), rec.model(),
                     "merged", rec.startedAt(), rec.finishedAt(), rec.result(), null));
         }
@@ -410,9 +603,22 @@ public final class SubagentRunner {
         AgentRecord rec = records.get(id == null ? "" : id.strip());
         if (rec == null || rec.worktree() == null) return false;
         WorktreePool.remove(projectRoot, rec.worktree(), true);
+        retained.remove(rec.id());
         putRecord(new AgentRecord(rec.id(), rec.label(), rec.mode(), rec.skill(), rec.model(),
                 "discarded", rec.startedAt(), rec.finishedAt(), rec.result(), null));
         return true;
+    }
+
+    private void retainSession(String id, ExecutionContext ctx, FamiliarLoop.Carried carried) {
+        synchronized (retainedOrder) {
+            retainedOrder.remove(id);
+            retainedOrder.addLast(id);
+            retained.put(id, new RetainedSession(ctx, carried));
+            while (retainedOrder.size() > MAX_RETAINED_SESSIONS) {
+                String oldest = retainedOrder.removeFirst();
+                retained.remove(oldest);
+            }
+        }
     }
 
     private void putRecord(AgentRecord rec) {
@@ -457,6 +663,111 @@ public final class SubagentRunner {
         return sb.toString();
     }
 
+    /**
+     * Composes the subagent's {@link ToolRegistry} from its {@link SubagentMode}, declarative
+     * {@link Skill#tools()}, and {@link Skill#disallowedTools()} denylist (enforced at both schema
+     * advertisement and execution layers).
+     *
+     * <p>Trust boundary: a {@link Skill.Source#PROJECT} skill can narrow tools via
+     * {@code disallowed_tools} or request safe workspace read/UI/ledger tools, but can NEVER unlock
+     * privileged remote/fleet/task capabilities or mutating tools inside a read-only mode.
+     */
+    public static ToolRegistry composeTools(ExecutionContext ctx) {
+        boolean readOnly = ctx.mode().readOnly();
+        ToolRegistry tools = readOnly
+                ? ToolRegistry.readOnly(new PathScope(ctx.workspace()), null)
+                : ToolRegistry.standard(ctx.workspace());
+        PathScope baseScope = tools.scope() != null ? tools.scope() : new PathScope(ctx.workspace());
+        SessionContext sc = ctx.sessionContext() != null ? ctx.sessionContext() : SessionContext.EMPTY;
+        Skill skill = ctx.skill();
+        boolean projectSkill = skill != null && skill.source() == Skill.Source.PROJECT;
+
+        Set<String> caps = new LinkedHashSet<>();
+        if (skill != null) {
+            caps.addAll(skill.tools());
+            if (isUiSkill(skill)) {
+                caps.add("read_image");
+                caps.add("read_document");
+                caps.add("ui_inspect");
+                caps.add("ui_critique");
+                if (!readOnly) caps.add("contact_sheet");
+            }
+        }
+        if (ctx.mode() == SubagentMode.RESEARCH) {
+            caps.add("web");
+            caps.add("rz");
+            caps.add("read_document");
+        }
+
+        for (String cap : caps) {
+            if (projectSkill && PRIVILEGED_CAPABILITIES.contains(cap)) continue;
+            switch (cap) {
+                case "read_image" -> tools.add(new ReadImageTool(baseScope));
+                case "read_document" -> tools.add(new ReadDocumentTool(baseScope));
+                case "contact_sheet" -> {
+                    if (!readOnly) tools.add(new ContactSheetTool(baseScope));
+                }
+                case "ui_inspect" -> tools.add(new UiInspectTool(ctx.workspace()));
+                case "ui_critique" -> tools.add(new UiCritiqueTool(ctx.workspace(), baseScope));
+                case "ledger" -> tools.add(new LedgerTool(ctx.projectRoot(), readOnly));
+                case "web" -> tools.add(new WebSearchTool().focus(ctx.fullTask()))
+                        .add(new WebFetchTool().focus(ctx.fullTask()));
+                case "rz" -> {
+                    LibraryRegistry reg = sc.libraryRegistry() != null ? sc.libraryRegistry() : new LibraryRegistry();
+                    if (reg.hasAnyBackend() || (skill != null && "rz-researcher".equals(skill.name()))) {
+                        List<Tool> rzTools = ctx.mode() == SubagentMode.EXPLORE
+                                ? RzTools.shelfOnly(reg)
+                                : RzTools.all(reg, sc.tasks());
+                        for (Tool t : rzTools) tools.add(t);
+                    }
+                }
+                case "fleet" -> {
+                    if (RemoteOutside.hasAny(ctx.projectRoot())) {
+                        tools.add(new FleetStatusTool(ctx.projectRoot()));
+                    }
+                }
+                case "remote" -> {
+                    if (RemoteOutside.hasAny(ctx.projectRoot())) {
+                        tools.add(new FleetStatusTool(ctx.projectRoot()))
+                                .add(new RemoteExecTool(ctx.projectRoot(), readOnly))
+                                .add(new RemoteReadTool(ctx.projectRoot()))
+                                .add(new RemoteReadImageTool(ctx.projectRoot()));
+                        if (!readOnly && sc.tasks() != null) {
+                            tools.add(new RemoteBackgroundTool(ctx.projectRoot(), sc.tasks()));
+                        }
+                    }
+                }
+                case "tasks" -> {
+                    if (sc.tasks() != null) tools.add(new ManageTaskTool(sc.tasks(), readOnly));
+                }
+                case "schedule" -> {
+                    if (!readOnly && sc.tasks() != null) tools.add(new ScheduleTool(sc.tasks(), baseScope));
+                }
+                default -> { /* exact tool names already present stay allowed; unknown names ignored cleanly */ }
+            }
+        }
+
+        if (AnalysisAwareness.detect(ctx.projectRoot()) != null) {
+            tools.add(new QueryRepoMapTool(ctx.projectRoot()))
+                    .add(new ImpactOfTool(ctx.projectRoot()));
+        }
+
+        // Enforce disallowed_tools denylist AND read-only mode invariant at schema + execution layers
+        if (skill != null) {
+            for (String denied : skill.disallowedTools()) {
+                tools.remove(denied);
+            }
+        }
+        if (readOnly) {
+            for (String m : MUTATING_TOOLS) tools.remove(m);
+        }
+        // Depth-cap invariant: a child subagent never receives delegation tools
+        tools.remove(SubagentTool.NAME);
+        tools.remove(SubagentMessageTool.NAME);
+        tools.remove("delegate");
+        return tools;
+    }
+
     private static boolean isUiSkill(Skill skill) {
         if (skill == null) return false;
         String n = skill.name();
@@ -468,36 +779,52 @@ public final class SubagentRunner {
         return false;
     }
 
-    private static LoopOutcome defaultExecute(ExecutionContext ctx) throws Exception {
+    private LoopOutcome defaultExecute(ExecutionContext ctx) throws Exception {
         long[] usage = new long[4];
         long startedAt = System.currentTimeMillis();
+        // Save and restore any outer thread-local token counter (e.g. ChatRepl's chatUsage) so
+        // synchronous subagents on the main thread never clear the parent session's /cost counter.
+        long[] prevUsage = DriveClient.counting();
         DriveClient.countInto(usage);
         SavedModels.Entry ledgerEntry = SavedModels.choose(ctx.driveUrl(), ctx.model()).entry();
         boolean ok = false;
-        try {
+        // Isolate subagent streaming from any outer ChatRepl ThreadLocal onDelta/onThink callbacks
+        // while keeping SSE active so long hosted reasoning turns do not idle-drop sockets.
+        try (AutoCloseable ignored = DriveClient.silentStreaming()) {
             DriveClient drive = new DriveClient(ctx.driveUrl(), ctx.model()).effort(ctx.effort());
             if (ctx.ceiling() != null) drive.ceiling(ctx.ceiling(), ctx.ceilingPrices());
             FamiliarLoop.Result r;
-            if (ctx.mode() == SubagentMode.RESEARCH) {
+            FamiliarLoop.Carried nextCarried = null;
+            if (ctx.mode() == SubagentMode.RESEARCH
+                    && (ctx.skill() == null || ctx.skill().tools().isEmpty())
+                    && ctx.priorState() == null) {
                 r = FamiliarMain.research(
                         ctx.fullTask() + "\n\nEnd with the URLs of the sources you actually used.",
                         "depth", drive, ctx.maxTurns(), null, ctx.workspace());
             } else {
-                ToolRegistry tools = ctx.mode().readOnly()
-                        ? ToolRegistry.readOnly(new PathScope(ctx.workspace()), null)
-                        : ToolRegistry.standard(ctx.workspace());
-                // Expose UI inspection and screenshot reading tools for UI designer / critic subagents
-                if (isUiSkill(ctx.skill())) {
-                    PathScope uiScope = tools.scope() != null ? tools.scope() : new PathScope(ctx.workspace());
-                    tools.add(new ReadImageTool(uiScope))
-                            .add(new UiInspectTool(ctx.workspace()));
+                ToolRegistry tools = composeTools(ctx);
+                if (progressSink != null) {
+                    tools.listener(new ToolRegistry.Listener() {
+                        @Override public void started(String callId, String tool, JsonNode args) {
+                            String d = formatToolDetail(tool, args);
+                            emitProgress("    [" + ctx.id() + "] · " + tool + (d.isEmpty() ? "" : "  " + d));
+                        }
+                        @Override public void finished(String callId, String tool, String result, boolean failed) {
+                            if (failed) {
+                                String first = result == null ? "" : result.strip().split("\\R", 2)[0];
+                                if (first.length() > 90) first = first.substring(0, 87) + "...";
+                                emitProgress("    [" + ctx.id() + "]   failed: " + first);
+                            }
+                        }
+                    });
                 }
-                // Expose read-only architectural map tools if an analysis exists for the project
-                if (AnalysisAwareness.detect(ctx.projectRoot()) != null) {
-                    tools.add(new QueryRepoMapTool(ctx.projectRoot()))
-                            .add(new ImpactOfTool(ctx.projectRoot()));
+                FamiliarLoop loop = new FamiliarLoop(drive, tools, ctx.workspace(), ctx.fullTask(), ctx.maxTurns(), new Library())
+                        .subagent(ctx.mode().readOnly());
+                if (ctx.priorState() != null && ctx.followUpMessage() != null && !ctx.followUpMessage().isBlank()) {
+                    loop.carryOn(ctx.priorState(), ctx.followUpMessage());
                 }
-                r = new FamiliarLoop(drive, tools, ctx.workspace(), ctx.fullTask(), ctx.maxTurns(), new Library()).run();
+                r = loop.run();
+                nextCarried = loop.carried();
             }
             ok = r.done();
             DriveClient.Tally tally = DriveClient.take(usage);
@@ -508,14 +835,32 @@ public final class SubagentRunner {
                             (System.currentTimeMillis() - startedAt) / 1000, ok ? "done" : "failed",
                             null, ctx.model(), null,
                             tally.servedBy() == null ? Map.of() : tally.servedBy(), tally.unreported());
-                } catch (IOException ignored) { }
+                } catch (IOException ignored2) { }
             }
             String summary = (ok ? "done in " + r.turns() + " turns: " : "INCOMPLETE after " + r.turns() + " turns: ")
                     + (r.summary() == null ? "" : r.summary());
-            return new LoopOutcome(ok, r.turns(), summary, cost);
+            return new LoopOutcome(ok, r.turns(), summary, cost, nextCarried);
         } finally {
-            DriveClient.stopCounting();
+            DriveClient.countInto(prevUsage);
         }
+    }
+
+    static String formatToolDetail(String tool, JsonNode args) {
+        if (args == null || args.isMissingNode()) return "";
+        String d;
+        if ("search_code".equals(tool) && args.hasNonNull("pattern")) {
+            String pat = args.get("pattern").asText("").strip();
+            String p = args.hasNonNull("path") ? args.get("path").asText("").strip() : "";
+            d = "\"" + pat + "\"" + (p.isEmpty() || ".".equals(p) ? "" : " in " + p);
+        } else {
+            d = args.hasNonNull("path") ? args.get("path").asText("")
+                    : args.hasNonNull("command") ? args.get("command").asText("")
+                    : args.hasNonNull("query") ? "\"" + args.get("query").asText("") + "\""
+                    : args.hasNonNull("pattern") ? "\"" + args.get("pattern").asText("") + "\""
+                    : args.hasNonNull("url") ? args.get("url").asText("") : "";
+        }
+        d = d.strip().replaceAll("\\s+", " ");
+        return d.length() > 80 ? d.substring(0, 77) + "..." : d;
     }
 
     private record ResolvedDrive(String driveUrl, String model, String effort, double[] ceilingPrices, String visionFallbackNote) { }
@@ -543,7 +888,7 @@ public final class SubagentRunner {
         Config.invalidate();
         if (!want.isEmpty()) {
             if (want.equalsIgnoreCase("vision")) {
-                SavedModels.Entry eyes = SavedModels.seeing(Auto.isPrivate(projectRoot));
+                SavedModels.Entry eyes = ModelRoles.resolve("vision", projectRoot);
                 if (eyes != null) {
                     chosen = eyes;
                     driveUrl = eyes.drive();
@@ -552,6 +897,15 @@ public final class SubagentRunner {
                     chosen = SavedModels.choose(driveUrl, model).entry();
                     visionFallbackNote = "No dedicated vision-capable model was found (" + SavedModels.noEyesGuidance()
                             + "). Proceed using deterministic DOM/contrast findings and any readable audit metrics, and state clearly if screenshots could not be visually inspected.";
+                }
+            } else if (ModelRoles.isRole(want)) {
+                SavedModels.Entry roleEntry = ModelRoles.resolve(want, projectRoot);
+                if (roleEntry != null) {
+                    chosen = roleEntry;
+                    driveUrl = roleEntry.drive();
+                    model = roleEntry.model();
+                } else {
+                    chosen = SavedModels.choose(driveUrl, model).entry();
                 }
             } else if (want.equalsIgnoreCase(Auto.NAME)) {
                 SavedModels.Choice pick = SavedModels.choose(Auto.Job.of(
@@ -566,6 +920,19 @@ public final class SubagentRunner {
                 }
                 driveUrl = chosen.drive();
                 model = chosen.model();
+            }
+            effort = chosen == null ? null : chosen.effort();
+        } else if (mode == SubagentMode.EXPLORE && !ModelRoles.configured("fast").isEmpty()) {
+            // When the operator explicitly bound the 'fast' role (e.g. a local LAN server),
+            // route unpinned read-only explore subagents to it automatically instead of keeping
+            // them on the slower/paid director model.
+            SavedModels.Entry roleEntry = ModelRoles.resolve("fast", projectRoot);
+            if (roleEntry != null) {
+                chosen = roleEntry;
+                driveUrl = roleEntry.drive();
+                model = roleEntry.model();
+            } else {
+                chosen = SavedModels.choose(driveUrl, model).entry();
             }
             effort = chosen == null ? null : chosen.effort();
         } else {

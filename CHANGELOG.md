@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.0
+
+What's new: reactive timers and autonomous wakeups, remote GPU fleet orchestration and heterogeneous model roles, a 9-tool ResearchZosho suite, 8 specialist skills with multi-turn subagents, direct multimodal UI critique and PDF inspection, and a persistent experiment ledger.
+
+### New
+
+- **Reactive background tasks, timers, and autonomous wakeups (`schedule`, `manage_task`, `/wakeup`).** Schedule one-shot timers (`duration_seconds`), bounded recurring check-ins (`every_seconds`), completion-triggered cancellation (`cancel_on`), and zero-cost file-change triggers (`probe_path`) instead of shell sleep loops. Local models wake autonomously at $0; hosted sessions enforce unattended wakeup and spend caps and can route routine check-ins to a free local watchdog model before escalating.
+- **Live milestone checklists and experiment lineage (`update_steps`, `/steps`, `ledger`, `/ledger`).** Track ordered step checklists live in CLI and `codezaiku web`, and record experiments and engineering decisions in `.codezaiku/ledger.jsonl` / `.codezaiku/LEDGER.md` with `parent_id` lineage, tracked metrics, git SHA stamps, and keep/discard outcomes.
+- **Compute fleet, detached remote jobs, and role-based model routing (`fleet_status`, `remote_background`, `remote_read_image`, `codezaiku model role`).** Inspect attached hosts' GPU utilization, VRAM, temperature, load, and running jobs; launch detached remote training or build jobs that survive SSH disconnects with tail/kill control; pull remote diagnostic images directly into vision turns; and assign saved models to `director`, `fast`, `vision`, `code`, and `watchdog` roles (strictly honoring `.codezaiku/private`).
+- **ResearchZosho tool suite and multi-instance registry (`rz_*`, `~/.codezaiku/libraries.json`).** Nine first-class library tools (`rz_status`, `rz_ask`, `rz_search`, `rz_get`, `rz_read`, `rz_established`, `rz_research`, `rz_job`, `rz_patents`) supporting multiple HTTP and MCP ResearchZosho instances (including patent backends) alongside a bundled `rz-researcher` skill.
+- **Multi-turn subagents and expanded specialist skills (`subagent_message`, 8 bundled skills).** Continue prior subagents with `subagent_message`, run background subagents with live inner tool progress narration, and invoke bundled specialist skills (`ml-engineer`, `data-scientist`, `sre`, `reviewer`, `rz-researcher`, `ui-designer`, `ui-critic`, and `verifier`).
+- **Direct multimodal UI critique, contact sheets, PDF reading, and WebChat media (`ui_critique`, `contact_sheet`, `read_document`, `/chat/upload`).** Score rendered desktop-light, desktop-dark, and mobile screenshots directly against a 6-dimension `/24` rubric with a Check-0 painted-content gate, optional mockup comparison, and pure-Java pixel diffs/contact sheets; inspect local PDF text and rendered pages; and drag-and-drop or paste images into `codezaiku web`.
+
+### Bug fixes
+
+- Large-window (>200k) hosted sessions requested up to 500k output tokens per turn and delayed compaction past 700k prompt tokens, reserving the entire `--max-usd` ceiling on a single call and starving concurrent delegates; per-turn output budget now defaults to `32,768` (`CODEZAIKU_MAX_OUTPUT_TOKENS`), hosted compaction defaults to `160,000` (`CODEZAIKU_HOSTED_COMPACT_TOKENS`), and transient in-flight budget contention no longer permanently stops a shared ceiling.
+- Inline base64 images in vision turns were counted as raw ASCII text by `DriveClient.promptTokensAsCounted` (inflating a 3.5 MB PNG to 1.7M tokens) and persisted in `.messages.jsonl` across later turns; inline media now counts at a fixed vision-token budget and already-answered image bytes are stripped automatically.
+- `remote_background` passed nested quotes inside `$(cat ...)` when polling remote exit codes, reporting blank `CZ_EXIT=` and marking successful jobs failed; it now reads exit codes cleanly and silences internal polling and image-read terminal output.
+- `remote_transfer` via `rsync` double-nested directories when local and remote directory basenames matched (`push src -> /remote/src` created `/remote/src/src`); matching directory basenames now normalize trailing slashes on both push and pull.
+- Read-only subagents ran outer plan-ahead, self-verify, and build gates and cleared the parent `/cost` counter; subagents now isolate streaming, preserve parent spend counters, auto-route unpinned `explore` tasks to `CODEZAIKU_ROLE_FAST`, and cap `subagent_message` follow-up turns.
+- Added `plugins-artifacts.gradle.org` to `NetRules.REGISTRIES` so Gradle Plugin Portal redirects succeed inside the closed-network sandbox, allowed existing top-level project directories past `PathScope` foreign-root rejections, retried provider-leaked raw tool-call markup in conversational mode, parsed fractional `nvidia-smi` temperatures cleanly, gave `delegate` visual tools for UI skills, and cropped/compressed tall full-page screenshots in `ui_critique` and `contact_sheet` to prevent upstream `413` payload rejections.
+
 ## 0.5.0
 
 What's new: deep codebase analysis with Focus Lenses and clean-room rebuild specs, parallel worktree-isolated subagents and specialist skills, multimodal vision routing, and native headless Chromium UI auditing.
